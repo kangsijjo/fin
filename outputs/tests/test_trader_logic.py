@@ -2464,3 +2464,21 @@ def test_paper_strength_portfolio_buys_exempt_low_score():
     closes = {d: {"000001": 110.0, "000002": 110.0} for d in cal}
     r = ap.simulate(sig, cal, cal, closes, "score_ic", min_score=5.7)
     assert [t["code"] for t in r["trades"]] == ["000001"], r["trades"]
+
+
+def test_daily_summary_virtual_lines():
+    """[2026-11-21] 하루요약에 강도·AI 가상매매 오늘 진입/청산이 실린다."""
+    import daily_summary as ds
+    res = {"updated": "2026-11-19 18:32", "portfolios": {
+        "strength": {"equity": 5316321, "ret_pct": -46.84, "n_pos": 1,
+                     "positions": [{"name": "아스플로", "entry_date": "20261119"}],
+                     "trades": [{"name": "우진엔텍", "entry_date": "20261016",
+                                 "exit_date": "20261119", "net_pct": -26.2}]},
+        "ai": {"equity": 6592426, "ret_pct": -34.08, "n_pos": 2, "positions": [], "trades": []}}}
+    lines = ds._virtual_lines(res, "20261119")
+    assert lines[0].startswith("• 강도 가상: 🟢진입 1(아스플로) / 🔴청산 1(우진엔텍 -26.2%)")
+    assert "자산 5,316,321원(-46.8%) 보유 1" in lines[0]
+    assert lines[1].startswith("• AI 가상: 체결 없음")
+    assert len(lines) == 2                                   # 오늘 갱신분 → 지연 안내 없음
+    assert "갱신 전" in ds._virtual_lines(res, "20261120")[-1]   # 어제 결과면 표시
+    assert ds._virtual_lines(None, "20261119") == ["• 강도·AI 가상: 결과 파일 없음"]

@@ -4,6 +4,7 @@ daily_summary.py — 장마감 후 '하루 요약'을 텔레그램으로 한 통
 매매코드를 건드리지 않고 산출 파일만 읽어 요약:
   - 오늘 신호 (paper_signals.csv, signal_date == 오늘)
   - 오늘 체결 (db/kiwoom/kis_orders_*.csv, orders_*.csv — 매수/매도 건수+종목)
+  - 강도·AI 가상매매 (db/ai_paper_result.json — 오늘 진입/청산 + 자산, 2026-11-21)
   - KIS 모의   (kis_snapshot.json — 총평가/예수금/평가손익/보유)
   - 키움 모의 (snapshot.json — 예수금/보유)
   - 손절 모니터 (kis_stop_monitor.json — 손절선 임박/도달)
@@ -71,6 +72,41 @@ def _today_fills(prefix, label):
     if sells:
         seg.append(f"🔴매도 {len(sells)}({', '.join(sells[:4])})")
     return f"• {label} 체결: " + " / ".join(seg)
+
+
+# ── 강도·AI 가상매매 (db/ai_paper_result.json) — 2026-11-21 신설 ──────────────
+# ai_paper_trader 가 18:31(run_kis_signal.bat)에 전체 이력을 재계산해 쓴다.
+# 가상매매 규약상 진입 = 신호일 종가, 청산 = 보유일째 종가 → '오늘 진입'은 entry_date==오늘,
+# '오늘 청산'은 exit_date==오늘. 브로커 체결이 아니라 장부 시뮬이므로 '가상'으로 표기한다.
+_VPORTS = (("strength", "강도 가상"), ("ai", "AI 가상"))
+
+
+def _virtual_lines(res, today8):
+    """강도/AI 가상매매의 오늘 진입·청산과 자산을 포트폴리오당 한 줄씩."""
+    if not res:
+        return ["• 강도·AI 가상: 결과 파일 없음"]
+    ports = res.get("portfolios") or {}
+    out = []
+    for key, label in _VPORTS:
+        p = ports.get(key)
+        if not p:
+            continue
+        ins = [x for x in (p.get("positions") or []) + (p.get("trades") or [])
+               if str(x.get("entry_date")) == today8]
+        outs = [x for x in (p.get("trades") or []) if str(x.get("exit_date")) == today8]
+        seg = []
+        if ins:
+            seg.append(f"🟢진입 {len(ins)}({', '.join(str(x.get('name', '?')) for x in ins[:4])})")
+        if outs:
+            items = [f"{x.get('name', '?')} {float(x.get('net_pct') or 0):+.1f}%" for x in outs[:4]]
+            seg.append(f"🔴청산 {len(outs)}({', '.join(items)})")
+        n_pos = p.get("n_pos", len(p.get("positions") or []))
+        out.append(f"• {label}: {' / '.join(seg) if seg else '체결 없음'}"
+                   f" · 자산 {_won(p.get('equity'))}원({float(p.get('ret_pct') or 0):+.1f}%) 보유 {n_pos}")
+    # 18:30 요약이 18:31 재계산보다 먼저 돌면 어제 결과다 — 숨기지 않고 표시한다
+    if out and not str(res.get("updated", "")).replace("-", "").startswith(today8):
+        out.append(f"  (가상매매 결과가 아직 오늘 갱신 전 — {res.get('updated', '?')} 기준)")
+    return out
 
 
 
@@ -153,6 +189,7 @@ def main():
         line = _today_fills(pre, lab)
         if line:
             parts.append(line)
+    parts.extend(_virtual_lines(_read_json(os.path.join(BASE, "db", "ai_paper_result.json")), TODAY8))
 
 
     # ── KIS 모의 (총평가/예수금/평가손익/보유) ──
