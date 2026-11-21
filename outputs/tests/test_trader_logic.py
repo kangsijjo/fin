@@ -1289,6 +1289,16 @@ def test_kill_switch_fails_open_on_unreadable_state(ks_tmp, monkeypatch):
     on, _, err = ks.status()
     assert on is False and err, "읽기 실패는 fail-open 이어야 한다"
     ks.guard_buy("테스트계좌")          # SystemExit 이 나면 안 된다
+    assert ks.buy_blocked("테스트계좌") is False
+
+
+def test_buy_blocked_returns_instead_of_exiting(ks_tmp):
+    """[2026-11-20] 트레이더용 게이트는 종료하지 않고 True 만 돌려준다 —
+    exit 하면 같은 실행의 뒤 단계(익절 지정가·잔고 스냅샷·완료 마커·체결 알림)까지 끊긴다."""
+    ks = ks_tmp
+    assert ks.buy_blocked("테스트계좌") is False
+    ks.engage("no_run", "테스트", notify=False)
+    assert ks.buy_blocked("테스트계좌") is True          # SystemExit 없이 반환
 
 
 def test_sell_paths_do_not_consult_kill_switch():
@@ -1300,7 +1310,9 @@ def test_sell_paths_do_not_consult_kill_switch():
     for mod, name in ((kt, "kiwoom"), (kx, "kis")):
         buy = inspect.getsource(mod.cmd_buy)
         sell = inspect.getsource(mod.cmd_sell)
-        assert "kill_switch.guard_buy" in buy, f"{name}: cmd_buy 에 스위치가 없다"
+        assert "kill_switch.buy_blocked" in buy, f"{name}: cmd_buy 에 스위치가 없다"
+        assert "kill_switch.guard_buy" not in buy, \
+            f"{name}: cmd_buy 가 guard_buy(sys.exit)를 쓴다 — 뒤 단계까지 끊긴다"
         assert "kill_switch" not in sell, \
             f"{name}: cmd_sell 이 스위치를 참조한다 — 청산은 막으면 안 된다"
 
@@ -1713,15 +1725,74 @@ def test_token_error_is_detected_from_body_not_status():
     assert kt._kis_msg(_FakeResp(500, None))                # 그래도 문구는 나와야 한다
 
 
-def test_order_retry_is_limited_to_token_errors():
-    """주문 재전송은 **토큰 오류일 때만**. 넓히면 이중주문이 난다."""
+def _order_harness(monkeypatch, replies):
+    """KISMockClient._order 를 가짜 응답 열로 돌린다 → (결과 또는 예외, 전송 횟수, 토큰 재발급 횟수)."""
+    import kis_trader as kt
+    sent, inval = [], []
+    seq = list(replies)
+
+    def fake_post(*a, **k):
+        sent.append(1)
+        return seq.pop(0)
+
+    monkeypatch.setattr(kt.requests, "post", fake_post)
+    monkeypatch.setattr(kt.time, "sleep", lambda s: None)
+    c = kt.KISMockClient()
+    monkeypatch.setattr(c, "_hdrs", lambda *a, **k: {})
+    monkeypatch.setattr(c, "_hashkey", lambda body: "")
+    monkeypatch.setattr(c, "invalidate_token", lambda: inval.append(1))
+    try:
+        out = c._order("VTTC0801U", "000001", 1, "매도")
+    except Exception as e:      # noqa: BLE001
+        out = e
+    return out, len(sent), len(inval)
+
+
+class _OkResp(_FakeResp):
+    def raise_for_status(self):
+        pass
+
+
+_OK = {"rt_cd": "0", "output": {"odno": "0000123"}}
+_RATE = {"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 거래건수를 초과하였습니다."}
+_TOKEN = {"rt_cd": "1", "msg_cd": "EGW00123", "msg1": "기간이 만료된 token 입니다."}
+_OUTAGE = {"rt_cd": "1", "msg_cd": "EGW00999", "msg1": "일시 오류"}
+
+
+def test_order_retries_rate_limit_then_succeeds(monkeypatch):
+    """[2026-11-21] 초당 한도는 게이트웨이 거부(미접수 확실) → 재전송. 11-20 손절 유실 회귀."""
+    out, n, _ = _order_harness(monkeypatch, [_OkResp(500, _RATE), _OkResp(500, _RATE),
+                                             _OkResp(200, _OK)])
+    assert out == "0000123" and n == 3
+
+
+def test_order_rate_limit_retry_is_capped(monkeypatch):
+    import kis_trader as kt
+    out, n, _ = _order_harness(monkeypatch, [_OkResp(500, _RATE)] * 10)
+    assert isinstance(out, kt.requests.exceptions.HTTPError)
+    assert n == 1 + kt._RATE_RETRY_MAX, "초당 한도 재전송이 상한을 넘는다"
+
+
+def test_order_does_not_retry_unknown_5xx(monkeypatch):
+    """일반 5xx 는 접수 여부를 모른다 — 재전송하면 이중주문. 한 번만 보내야 한다."""
+    import kis_trader as kt
+    out, n, inval = _order_harness(monkeypatch, [_OkResp(500, _OUTAGE)] * 5)
+    assert isinstance(out, kt.requests.exceptions.HTTPError) and n == 1 and inval == 0
+
+
+def test_order_token_retry_is_once(monkeypatch):
+    import kis_trader as kt
+    out, n, inval = _order_harness(monkeypatch, [_OkResp(500, _TOKEN)] * 5)
+    assert isinstance(out, kt.requests.exceptions.HTTPError)
+    assert n == 2 and inval == 1, "토큰 재발급 재전송이 1회를 넘는다"
+    out, n, inval = _order_harness(monkeypatch, [_OkResp(500, _TOKEN), _OkResp(200, _OK)])
+    assert out == "0000123" and n == 2
+
+
+def test_order_buy_and_sell_share_retry_path():
+    """매수/매도가 같은 경로를 쓰는지 — 한쪽만 고치면 다른 쪽이 남는다."""
     import inspect
     import kis_trader as kt
-    src = inspect.getsource(kt.KISMockClient._order)
-    assert "_is_token_error(r)" in src, "토큰 판정 없이 재전송하고 있다"
-    assert "_try == 0" in src, "재전송 횟수 제한이 없다"
-    assert "range(2)" in src, "재전송이 1회를 넘는다"
-    # 매수/매도가 같은 경로를 쓰는지 — 한쪽만 고치면 다른 쪽이 남는다
     for fn in (kt.KISMockClient.order_buy, kt.KISMockClient.order_sell):
         assert "_order(" in inspect.getsource(fn)
 
@@ -1853,12 +1924,43 @@ def test_indicator_coverage_flags_total_absence(monkeypatch):
     assert out[0][2] is False and "전섹터" in out[0][3]
 
 
-def test_indicator_coverage_does_not_trip_kill_switch(monkeypatch):
+def test_exit_fail_days_counts_only_real_sell_failures(monkeypatch, tmp_path):
+    """[2026-11-21] 11-19(수능 장시작전)·11-20(초당한도+정지 안내문 인용)이 '이틀 연속
+    청산 실패'로 집계돼 정지 스위치가 걸린 회귀. 진짜 매도 실패 줄만 세야 한다."""
+    import watchdog as w
+    logs, out_logs = tmp_path / "logs", tmp_path / "out_logs"
+    logs.mkdir()
+    out_logs.mkdir()
+    (logs / "kis_trader_20261119_0900.log").write_text(
+        "  [실패] 159010 아스플로: 매도 오류: 모의투자 장시작전 입니다.\n"
+        "⚠ [KIS] 청산 실패 1건 — 계획 밖 보유 연장\n", encoding="utf-8")
+    (logs / "kis_trader_20261120_0900.log").write_text(
+        "  [실패] 159010 아스플로: 500 EGW00201 초당 거래건수를 초과하였습니다. (매도)\n"
+        "⚠ [KIS] 청산 실패 1건 — 계획 밖 보유 연장\n"
+        "  사유: … 20261119 sell 아스플로 — 매도 오류: 모의투자 장시작전 입니다.\n",
+        encoding="utf-8")
+    (out_logs / "kiwoom_20261119.log").write_text(
+        "  [실패] 293490 카카오게임즈 익절지정가: 거부 (RC4057:모의투자 장시작전)\n",
+        encoding="utf-8")
+    (logs / "kis_trader_20261118_0900.log").write_text(
+        "  [실패] 000001 테스트: 매도 오류: 주문가능수량이 부족합니다\n", encoding="utf-8")
+    (out_logs / "kiwoom_20261117.log").write_text(
+        "    [실패] 000002 매수만실패: 매수 거부: return_code=20\n", encoding="utf-8")
+    monkeypatch.setattr(w, "_LOGS", str(logs))
+    monkeypatch.setattr(w, "_OUT_LOGS", str(out_logs))
+    assert w._exit_fail_days() == 1          # 11-18 진짜 매도 실패만
+
+
+def test_indicator_coverage_does_not_trip_kill_switch(monkeypatch, tmp_path):
     """강도 열화는 '안전한 방향'(매수 스킵)이라 신규매수를 정지시키면 안 된다."""
     import watchdog as w
     # check_kill_switch 는 account_blocked/trade_kis/trade_kiwoom 세 키만 본다
     rows = [("indicator_cov", "전섹터 지표", False, "전섹터 지표가 9영업일째 미갱신")]
     import kill_switch as ks
+    # [2026-11-21] 격리 — 종전엔 실제 db/kill_switch.json 과 실제 로그를 읽어서,
+    # 실로그에 청산 실패가 있으면 이 테스트가 **운영 정지 스위치를 걸었다**(11-21 실측).
+    monkeypatch.setattr(ks, "STATE_PATH", str(tmp_path / "kill_switch.json"))
+    monkeypatch.setattr(w, "_exit_fail_days", lambda *a, **k: 0)
     on, _st, _err = ks.status()
     out = w.check_kill_switch(rows)
     on2, _st2, _err2 = ks.status()

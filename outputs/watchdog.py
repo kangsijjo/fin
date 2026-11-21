@@ -418,6 +418,11 @@ def check_idle_buying(days=5):
     return out
 
 
+# 주문 원장 '전부 실패' 판정에서 빼는 일시적 거부 문구(계좌는 정상) — check_account_blocked ②
+_TRANSIENT_ORDER_MSGS = ("429", "EGW00201", "EGW00215", "초당",
+                         "장시작전", "장종료", "장마감")
+
+
 def check_account_blocked(days=3):
     """[2026-08-20 신설] '계좌 자체가 주문을 못 받는' 상태를 잡는다.
 
@@ -481,6 +486,10 @@ def check_account_blocked(days=3):
         pass   # 탐침 기록이 없거나 깨졌으면 아래 스캔으로 폴백
 
     # ── ② 결과 기반: 최근 days 거래일 주문 원장에서 '전부 실패' 판정 ──────────
+    # 계좌 사고가 아닌 '일시적·시간대' 거부는 판정에서 뺀다(그날 계좌는 멀쩡하다):
+    #   429/EGW00201/EGW00215·초당 = 초당 주문한도, 장시작전·장종료·장마감 = 거래시간 밖.
+    #   [2026-11-20] 11-19 수능일(10:00 지연개장)에 09:00 손절 1건이 '모의투자 장시작전'으로
+    #   거부됐는데, 그 1건이 '최근 3거래일 전부 실패'로 집계돼 신규매수 정지가 발동한 실사례.
     for label, pat in (("키움", "orders_{d}.csv"), ("KIS", "kis_orders_{d}.csv")):
         ok_n, bad = 0, []
         for d in _recent_trading_dates(days):
@@ -496,7 +505,7 @@ def check_account_blocked(days=3):
                         msg = (r.get("msg") or "")
                         if str(r.get("ok", "")).strip().lower() == "true":
                             ok_n += 1
-                        elif "429" not in msg:      # 429 = 초당한도(재시도 대상) — 제외
+                        elif not any(t in msg for t in _TRANSIENT_ORDER_MSGS):
                             bad.append(f"{d} {r.get('side','')} {r.get('name','')} — {msg[:90]}")
             except Exception:
                 return out                   # 읽기 실패 시 오탐 방지(판정 보류)
@@ -897,8 +906,18 @@ def _no_run_days(pattern, look=6):
 
 
 def _exit_fail_days(look=4):
-    """최근 로그에서 '청산 실패'가 관측된 거래일 수."""
-    words = ("청산 실패", "만기/손절 청산", "[실패]")
+    """최근 로그에서 '매도(청산) 주문 실패'가 관측된 거래일 수.
+
+    [2026-11-21] 줄 단위로 본다. 종전엔 파일 **어디든** '청산 실패'류와 '매도 오류'가
+    함께 있으면 셌는데, 11-21 실측으로 두 가지가 섞여 들어왔다:
+      ① 11-20 로그는 실패가 '초당한도'였는데도, 같은 파일에 찍힌 kill_switch 안내문
+         (사유에 전날의 '매도 오류' 문구를 인용)을 근거로 셌다 — 경보가 경보를 낳음.
+      ② 11-19 는 수능 지연개장('장시작전') 거부, 키움은 매도가 아닌 익절지정가 거부.
+    → '이틀 연속 청산 실패'로 정지 스위치가 걸렸다. 계좌·주문 경로는 정상이었다.
+    이제 '[실패]'로 시작하고 '매도'가 들어 있으며 일시 거부(_TRANSIENT_ORDER_MSGS)가
+    아닌 줄만 센다. (매수 실패 줄에는 '매수'만 들어 있어 섞이지 않는다.)
+    """
+    import re as _re
     days = set()
     for root in (_LOGS, _OUT_LOGS):
         for p in sorted(glob.glob(os.path.join(root, "*.log")),
@@ -906,15 +925,19 @@ def _exit_fail_days(look=4):
             base = os.path.basename(p)
             if not ("kis_trader" in base or "kiwoom_" in base):
                 continue
+            m = _re.search(r"(\d{8})", base)
+            if not m:
+                continue
             try:
-                t = open(p, encoding="utf-8", errors="replace").read()
+                lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
             except Exception:
                 continue
-            if any(w in t for w in words) and "매도 오류" in t:
-                import re as _re
-                m = _re.search(r"(\d{8})", base)
-                if m:
+            for line in lines:
+                s = line.strip()
+                if (s.startswith("[실패]") and "매도" in s
+                        and not any(t in s for t in _TRANSIENT_ORDER_MSGS)):
                     days.add(m.group(1))
+                    break
     return len(days)
 
 

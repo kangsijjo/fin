@@ -23,7 +23,8 @@ kill_switch.py — 계좌 단위 신규매수 차단 스위치 (3층 안전장�
      단, 침묵하지 않도록 반드시 경보한다.
 
 사용
-  트레이더:  from kill_switch import guard_buy;  guard_buy("키움 안C")  # 차단 시 SystemExit
+  트레이더:  if kill_switch.buy_blocked("키움 안C"): return   # 매수만 건너뛰고 나머지 단계는 계속
+             (guard_buy 는 하위호환용 — 차단 시 SystemExit 이라 뒤 단계까지 끊긴다)
   watchdog:  from kill_switch import engage;     engage("no_run", "...")
   사람:      python kill_switch.py status
              python kill_switch.py release "원인 확인함 - bat 수정 완료"
@@ -136,12 +137,16 @@ def release(note: str = "", notify: bool = True) -> bool:
     return True
 
 
-def guard_buy(account_label: str = ""):
-    """매수 진입점에서 호출. 걸려 있으면 프로세스를 정상 종료(exit 0)한다.
+def buy_blocked(account_label: str = "") -> bool:
+    """매수 진입점에서 호출. 걸려 있으면 안내를 찍고 True — 호출부는 매수만 return 한다.
 
-    exit 0 인 이유: 이것은 '실패'가 아니라 **의도된 정지**다. exit 1 로 끝내면
-    bat 재시도 루프가 5분 뒤 또 시도하고, 작업 스케줄러도 실패로 기록해
-    '고장'과 '의도된 정지'가 로그에서 구분되지 않는다.
+    [2026-11-20 신설] guard_buy 의 sys.exit(0) 은 '매수만 막는다'는 설계와 달리
+    **같은 실행의 뒤 단계까지 끊었다.** 실측(11-19): 키움 daily-pm 이 만기 매도 3건 뒤
+    매수 단계에서 종료 → watchdog 완료 마커 '오후 모드 완료'가 안 찍혀 "완주 흔적 없음"
+    오경보, 체결 묶음 알림(flush_fills)도 생략. 오전 경로였다면 익절 지정가 발주
+    (cmd_place_targets)까지 빠진다. 반환값 방식이면 매수만 건너뛰고 나머지는 그대로 돈다.
+
+    읽기 실패는 종전과 같이 fail-open(False) + 경보.
     """
     on, st, err = status()
     if err:
@@ -154,14 +159,25 @@ def guard_buy(account_label: str = ""):
             notifier.safe_send(warn)
         except Exception:
             pass
-        return
+        return False
     if not on:
-        return
-    print(f"\n[kill_switch] 신규매수 정지 상태 — {account_label} 매수를 건너뜁니다.")
+        return False
+    print(f"\n[kill_switch] 신규매수 정지 상태 — {account_label} 매수를 건너뜁니다(매도·익절·잔고 갱신은 계속).")
     print(f"  사유: {st.get('reason_text','?')} / {st.get('detail','')}")
     print(f"  발동: {st.get('engaged_at','?')}")
     print(f"  해제: python kill_switch.py release \"확인 내용\"")
-    sys.exit(0)
+    return True
+
+
+def guard_buy(account_label: str = ""):
+    """[하위호환] 걸려 있으면 프로세스를 정상 종료(exit 0)한다. 트레이더는 buy_blocked 를 쓴다.
+
+    exit 0 인 이유: 이것은 '실패'가 아니라 **의도된 정지**다. exit 1 로 끝내면
+    bat 재시도 루프가 5분 뒤 또 시도하고, 작업 스케줄러도 실패로 기록해
+    '고장'과 '의도된 정지'가 로그에서 구분되지 않는다.
+    """
+    if buy_blocked(account_label):
+        sys.exit(0)
 
 
 def _cli():

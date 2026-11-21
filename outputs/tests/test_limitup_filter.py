@@ -94,7 +94,7 @@ def test_trader_cmd_buy_drops_limitup_signals(monkeypatch, modname, nxt):
     m = importlib.import_module(modname)
     if hasattr(m, "guard_mock_only"):
         monkeypatch.setattr(m, "guard_mock_only", lambda *a, **k: None)
-    monkeypatch.setattr(m.kill_switch, "guard_buy", lambda *a, **k: None)
+    monkeypatch.setattr(m.kill_switch, "buy_blocked", lambda *a, **k: False)
     monkeypatch.setattr(SF, "limitup_codes", lambda d, base=None: {"000001"})
     monkeypatch.setattr(m, "SKIP_LIMITUP", {"s_on"})
     reached = []

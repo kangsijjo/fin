@@ -1095,8 +1095,8 @@ def cmd_buy():
     if REAL:
         if not _real_buy_allowed():
             return
-    else:
-        kill_switch.guard_buy(LABEL)
+    elif kill_switch.buy_blocked(LABEL):
+        return      # 매수만 건너뜀 — 익절 지정가·잔고 스냅샷·완료 마커는 그대로(2026-11-20)
     sigs = todays_signals()
     if not sigs:
         print("[buy] 오늘 신호 없음 — 종료")

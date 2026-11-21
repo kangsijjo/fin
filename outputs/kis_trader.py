@@ -327,6 +327,20 @@ def _is_token_error(resp):
         return False
 
 
+# KIS 게이트웨이 초당 한도 거부 — 토큰 오류와 같이 **게이트웨이 단계**에서 막힌 것이라
+# 주문이 접수되지 않은 것이 확실하다 → 잠깐 쉬고 재전송해도 이중주문이 나지 않는다.
+#   EGW00201 초당 거래건수 초과 / EGW00215 원장 초당 거래건수 초과
+_RATE_LIMIT_CODES = {"EGW00201", "EGW00215"}
+_RATE_RETRY_MAX = 3            # 1·2·3초 대기 — 최대 6초
+
+
+def _is_rate_limited(resp):
+    try:
+        return str(resp.json().get("msg_cd", "")) in _RATE_LIMIT_CODES
+    except Exception:
+        return False
+
+
 class KISMockClient:
     """항상 openapivts(모의) URL만 사용. 실전 계좌는 절대 접근 불가."""
 
@@ -535,36 +549,55 @@ class KISMockClient:
         했지만 주문은 그마저 없었다. 그날은 신호가 전부 강도 미달이라 주문이 0건
         이어서 안 터졌을 뿐, 매수가 있었으면 그대로 유실됐다.
 
-        재시도를 **토큰 오류로만** 한정하는 이유가 핵심이다:
+        재시도를 **게이트웨이 단계 거부로만** 한정하는 이유가 핵심이다:
           · 일반 5xx/타임아웃은 주문이 접수됐는지 알 수 없다 → 재전송은 곧 이중주문.
           · 토큰 오류는 KIS 게이트웨이가 **인증 단계에서** 거부한 것이라
-            주문이 접수되지 않은 것이 확실하다 → 재전송이 안전하다.
-        이 조건을 넓히면 이중주문이 난다. 절대 완화하지 말 것.
+            주문이 접수되지 않은 것이 확실하다 → 재전송이 안전하다(1회).
+          · [2026-11-21] 초당 한도(EGW00201/EGW00215)도 같은 게이트웨이 거부다 →
+            1·2·3초 쉬고 최대 3회 재전송. 11-16·11-20 09:00 에 KIS 매매가 다른 작업과
+            겹쳐 이 거부를 받았고, 11-20 은 아스플로 손절 매도가 그대로 유실됐다.
+        이 두 경우 밖으로 넓히면 이중주문이 난다. 절대 완화하지 말 것.
         """
         body = {
             "CANO": _CANO, "ACNT_PRDT_CD": _ACNT_PRDT_CD,
             "PDNO": code, "ORD_DVSN": "01", "ORD_QTY": str(qty), "ORD_UNPR": "0",
         }
-        for _try in range(2):
+        token_retried = False
+        rate_tries = 0
+        while True:
             r = requests.post(
                 f"{MOCK_URL}/uapi/domestic-stock/v1/trading/order-cash",
                 headers=self._hdrs(tr_id, self._hashkey(body)),
                 json=body, timeout=15,
             )
             if r.status_code >= 500:
-                if _try == 0 and _is_token_error(r):
+                if not token_retried and _is_token_error(r):
+                    token_retried = True
                     print(f"[KIS 모의] {label} 중 토큰 만료 — 재발급 후 재전송 "
                           f"({code} {qty}주, 주문 미접수 확인됨)")
                     self.invalidate_token()
+                    continue
+                if rate_tries < _RATE_RETRY_MAX and _is_rate_limited(r):
+                    rate_tries += 1
+                    print(f"[KIS 모의] {label} 초당 한도 거부({_kis_msg(r)}) — "
+                          f"{rate_tries}초 후 재전송 {rate_tries}/{_RATE_RETRY_MAX} "
+                          f"({code} {qty}주, 주문 미접수 확인됨)")
+                    time.sleep(rate_tries)
                     continue
                 raise requests.exceptions.HTTPError(
                     f"{r.status_code} {_kis_msg(r)} ({label})", response=r)
             r.raise_for_status()
             data = r.json()
             if data.get("rt_cd") != "0":
+                if (rate_tries < _RATE_RETRY_MAX
+                        and str(data.get("msg_cd", "")) in _RATE_LIMIT_CODES):
+                    rate_tries += 1
+                    print(f"[KIS 모의] {label} 초당 한도 거부({data.get('msg_cd')}) — "
+                          f"{rate_tries}초 후 재전송 {rate_tries}/{_RATE_RETRY_MAX}")
+                    time.sleep(rate_tries)
+                    continue
                 _raise_order_error(label, data)
             return data.get("output", {}).get("odno", "")
-        raise RuntimeError(f"{label} 실패 — 토큰 재발급 후에도 접수되지 않음")
 
     def order_buy(self, code: str, qty: int) -> str:
         """시장가 매수. 주문번호(odno) 반환."""
@@ -1301,7 +1334,8 @@ def cmd_reconcile():
 def cmd_buy():
     # [2026-08-27] 3층 안전장치 — 계좌 단위 정지 상태면 신규매수만 건너뛴다.
     #   매도·만기청산·손절은 이 게이트를 타지 않는다.
-    kill_switch.guard_buy("KIS 안D")
+    if kill_switch.buy_blocked("KIS 안D"):
+        return      # 매수만 건너뜀 — 잔고 스냅샷·체결 알림은 그대로(2026-11-20)
     sigs = todays_signals()
     if not sigs:
         print("[buy] 오늘 신호 없음 — 종료")
