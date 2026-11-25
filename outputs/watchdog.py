@@ -941,6 +941,26 @@ def _exit_fail_days(look=4):
     return len(days)
 
 
+def check_kis_account_expiry():
+    """KIS 모의계좌 3개월 자동 종료 예고(2026-11-25 신설) — kis_account.expiry_alert().
+
+    D-14·7·3·1·0·만료 후, 그리고 신규 매수 중단이 시작되는 날에만 '이상'으로 올린다.
+    키에 단계와 만료일이 들어 있어 같은 단계는 하루 한 번만 나간다(watchdog_state).
+    상태 파일이 없으면 점검 자체를 생략 — 정지 스위치 판정 대상도 아니다.
+    """
+    try:
+        import kis_account as _KA
+        hit = _KA.expiry_alert()
+        if _KA.load() is None:
+            return []
+    except Exception as e:
+        return [("kis_expiry", "KIS 모의계좌 만료", True, f"확인 생략({e})")]
+    if hit:
+        key, msg = hit
+        return [(key, "KIS 모의계좌 만료", False, msg)]
+    return [("kis_expiry", "KIS 모의계좌 만료", True, "")]
+
+
 def run_all_checks():
     results = []
     results.append(check_scheduler())
@@ -953,6 +973,7 @@ def run_all_checks():
     results += check_idle_buying()     # 연속 매수 0건(2026-08-09 신설)
     results += check_account_blocked() # 계좌 자체 주문불가(2026-08-20 신설)
     results += check_ai_pipeline()     # 주간 학습 완주 이력(2026-08-09 신설)
+    results += check_kis_account_expiry()  # KIS 모의 3개월 만료 예고(2026-11-25 신설)
     # 작업 스케줄러가 '무엇을 반환했는가'를 직접 읽는다.
     # 종전 감시는 결과물만 봐서, 결과물이 없는 작업은 감시할 수 없었다.
     # (\KIS_Monthly 가 없는 스크립트를 3개월간 실패 — 2026-08-30 신설)

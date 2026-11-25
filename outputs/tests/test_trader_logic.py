@@ -2482,3 +2482,51 @@ def test_daily_summary_virtual_lines():
     assert len(lines) == 2                                   # 오늘 갱신분 → 지연 안내 없음
     assert "갱신 전" in ds._virtual_lines(res, "20261120")[-1]   # 어제 결과면 표시
     assert ds._virtual_lines(None, "20261119") == ["• 강도·AI 가상: 결과 파일 없음"]
+
+
+# ── KIS 모의계좌 수명 관리 (2026-11-25) ───────────────────────────────────────
+@pytest.fixture
+def ka_tmp(tmp_path, monkeypatch):
+    import kis_account as ka
+    monkeypatch.setattr(ka, "STATE_PATH", str(tmp_path / "kis_account.json"))
+    return ka
+
+
+def test_kis_account_fail_open_without_state(ka_tmp):
+    ka = ka_tmp
+    assert ka.load() is None
+    assert ka.buy_frozen("20270220") == (False, "")
+    assert ka.expiry_alert("20270220") is None
+
+
+def test_kis_account_freeze_window(ka_tmp):
+    """개설 11-25 + 90일 = 2027-02-23 만료, 35일 전(01-19)부터 신규 매수 중단."""
+    ka = ka_tmp
+    ka.save({"account": "50225154", "opened": "20261125", "term_days": 90, "freeze_days": 35})
+    assert str(ka.expiry(ka.load())) == "2027-02-23"
+    assert ka.buy_frozen("20270118")[0] is False
+    assert ka.buy_frozen("20270119")[0] is True
+    assert ka.buy_frozen("20270301")[0] is True          # 만료 후에도 계속 중단
+
+
+def test_kis_account_alert_milestones(ka_tmp):
+    ka = ka_tmp
+    ka.save({"account": "50225154", "opened": "20261125", "term_days": 90, "freeze_days": 35})
+    assert ka.expiry_alert("20270119")[0].startswith("kis_expiry_freeze_")
+    assert ka.expiry_alert("20270209")[0].startswith("kis_expiry_D14_")
+    assert ka.expiry_alert("20270210") is None            # 사이 날은 조용히
+    assert ka.expiry_alert("20270223")[0].startswith("kis_expiry_D0_")
+    assert ka.expiry_alert("20270224")[0].startswith("kis_expiry_over_")
+
+
+def test_kis_cmd_buy_checks_account_expiry():
+    import inspect
+    import kis_trader as kt
+    src = inspect.getsource(kt.cmd_buy)
+    assert "buy_frozen" in src, "KIS 매수가 모의계좌 만료 구간을 확인하지 않는다"
+    assert src.index("buy_frozen") < src.index("todays_signals"), "신호를 읽기 전에 막아야 한다"
+
+
+def test_watchdog_kis_expiry_check_silent_without_state(ka_tmp):
+    import watchdog as w
+    assert w.check_kis_account_expiry() == []

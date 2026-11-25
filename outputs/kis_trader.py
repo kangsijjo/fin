@@ -1336,6 +1336,17 @@ def cmd_buy():
     #   매도·만기청산·손절은 이 게이트를 타지 않는다.
     if kill_switch.buy_blocked("KIS 안D"):
         return      # 매수만 건너뜀 — 잔고 스냅샷·체결 알림은 그대로(2026-11-20)
+    # [2026-11-25] 모의계좌 3개월 자동 종료 대비 — 만료 전 구간엔 신규 매수만 멈춰
+    # 보유분이 만기·손절로 정상 청산된 뒤 계좌가 끝나게 한다(11-23 종료 때 3종목 유실 재발 방지).
+    try:
+        import kis_account as _KA
+        _frozen, _why = _KA.buy_frozen()
+    except Exception as _e:                      # 수명 관리 고장이 매매를 막지 않게(fail-open)
+        _frozen, _why = False, ""
+        print(f"[warn] kis_account 확인 실패 — 매수 제한 없이 진행: {_e}")
+    if _frozen:
+        print(f"\n[buy] {_why} — 신규 매수 건너뜀")
+        return
     sigs = todays_signals()
     if not sigs:
         print("[buy] 오늘 신호 없음 — 종료")
