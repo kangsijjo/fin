@@ -2933,7 +2933,7 @@ def _ai_model_engines():
 
 
 def _lc_from_request(b):
-    """요청 본문 → 저장용 설정(보유일은 엔진 값으로 강제 — 화면 값은 믿지 않는다).
+    """요청 본문 → 저장용 설정(모의계좌 보유일은 엔진 값으로 강제 — 화면 값은 믿지 않는다. 본계좌는 화면 값, 비우면 엔진 값).
     [§96] 본계좌 칸은 요청에 있을 때만(화면에서 안 건드렸으면 빠짐 → 저장 안 함 = 계속 짝 모의계좌를 따름)."""
     import live_config as LC
     hold = {e["engine"]: e["holding"] for e in _lc_engine_list()}
@@ -2957,6 +2957,9 @@ def _lc_from_request(b):
             if a in LC.REAL_ACCOUNTS:               # [§96.6] 본계좌 전략 총액 상한(원) — 비우면 없음
                 c = num(x.get("cap"))
                 rows[-1]["cap"] = None if c is None else int(c)
+                h = num(x.get("holding"))           # [2026-12-04] 본계좌만 보유일 직접 지정(비우면 엔진 기본, 1~120은 validate 가 검사)
+                if h is not None:
+                    rows[-1]["holding"] = int(h)
                 rows[-1]["score"] = str(x.get("score") or "") or None    # [§96.9] 전략별 점수 방식(비우면 계좌 기본)
         new["accounts"][a] = {"min_strength": float(A.get("min_strength", 5.7)),
                               "slot_mode": str(A.get("slot_mode") or "slots"),
@@ -5953,7 +5956,8 @@ function lcRender(){
         <td><input type="number" step="1" min="1" max="300" placeholder="없음" value="${s.take==null?'':s.take}" style="${inp};width:64px" onchange="lcSet('${a}',${i},'take',this.value)"></td>
         <td style="text-align:center"><input type="checkbox" ${s.skip_limitup?'checked':''} onchange="lcSet('${a}',${i},'skip_limitup',this.checked)" title="체크하면 신호일 상한가 마감 종목의 이 전략 신호는 사지 않음"></td>
         ${a==='kiwoom_real'?`<td><input type="number" min="100000" step="100000" placeholder="균등" value="${s.cap==null?'':s.cap}" style="${inp};width:110px${s.cap!=null?';border-color:#38bdf8':''}" title="이 전략에 넣을 총액 상한(원) — 비우면 주문가능금액 ÷ 남은 빈 칸(균등). 넣으면 (상한 − 이미 산 금액) ÷ 이 전략 남은 빈 칸" onchange="lcSet('${a}',${i},'cap',this.value)"></td>`:''}
-        <td style="color:#94a3b8">${e.holding??s.holding}일</td>
+        ${_R?`<td><input type="number" min="1" max="120" step="1" placeholder="${e.holding??20}" value="${s.holding??''}" style="${inp};width:56px${(s.holding!=null&&s.holding!==e.holding)?';border-color:#38bdf8':''}" title="본계좌 보유일(영업일, 진입일 포함) — 비우면 백테스트 기본 ${e.holding??20}일. 바꾸면 그 뒤 새로 사는 종목부터 적용(이미 산 종목은 산 때 보유일대로)" onchange="lcSet('${a}',${i},'holding',this.value)">일</td>`
+          :`<td style="color:#94a3b8">${e.holding??s.holding}일</td>`}
         <td><button class="runbtn" style="padding:0 7px" title="빼기" onclick="lcDel('${a}',${i})">✕</button></td></tr>`; }).join('');
     const _kw=(a==='kiwoom'||a==='kiwoom_real');   // [§96] 본계좌도 키움 트레이더 규칙
     const stopSem=_kw?'15:21 평가손익 판정 → 마감 동시호가 매도':'전일 종가 판정 → 다음날 09:01 시가 매도';
@@ -6022,6 +6026,7 @@ function lcSet(a,i,k,v){
   else if(k==='skip_limitup') s.skip_limitup=!!v;                              // [§91] 상한가 마감 신호 제외
   else if(k==='score'){ s.score=v||null; s.min_strength=null; }               // [§96.9] 본계좌 전략별 매매 방식 — 척도가 달라 점수 칸은 비움(다시 넣기)
   else if(k==='engine'){ s.engine=v; const e=_lcEng(v); s.holding=e.holding; }
+  else if(k==='holding'){ const e=_lcEng(s.engine); s.holding=(v===''||v==null)?e.holding:(parseInt(v,10)||e.holding); }   // 본계좌 보유일(비우면 기본)
   lcRender();
 }
 function lcSetAcc(a,k,v){ _lcDraft[a][k]=(k==='min_strength')?Number(v):((k==='daily_loss_limit'||k==='min_ai')?((v===''||v==null)?null:Number(v)):v); lcRender(); }

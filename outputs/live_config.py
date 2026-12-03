@@ -349,9 +349,9 @@ def diff(old, new):
             if e in om:
                 def _v(x, k):
                     return bool(x.get(k)) if k == "skip_limitup" else x.get(k)     # 없음 = 끔
-                ch = [f"{ {'min_strength': '강도기준', 'skip_limitup': '상한가 제외', 'cap': '금액 상한'}.get(k, k)} "
+                ch = [f"{ {'min_strength': '강도기준', 'skip_limitup': '상한가 제외', 'cap': '금액 상한', 'holding': '보유일'}.get(k, k)} "
                       f"{_fmt(_v(om[e], k), k)}→{_fmt(_v(nm[e], k), k)}"
-                      for k in ("slots", "exempt", "stop", "take", "min_strength", "skip_limitup", "cap")
+                      for k in ("slots", "exempt", "stop", "take", "min_strength", "skip_limitup", "cap", "holding")
                       if _v(om[e], k) != _v(nm[e], k)]
                 if (om[e].get("score") or None) != (nm[e].get("score") or None):           # [§96.9]
                     _sl = lambda s: REAL_SCORE_VERSIONS[s["score"]] if s.get("score") else "계좌 기본"   # noqa: E731

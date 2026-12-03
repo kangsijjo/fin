@@ -1402,9 +1402,11 @@ def cmd_buy():
                 placed_per_strat[strat] += 1
                 already.add(code)
                 try:   # 진입가 원장 기록(참조가=신호 종가; 실체결 평균은 ensure 가 이후 보정) — [§96] 수량도(본계좌는 이 수량만 관리)
+                    # [2026-12-04] 본계좌는 설정의 전략별 보유일이 기준(신호를 만든 뒤 설정을 바꿨어도) — 원장에 남은 값으로 만기 매도
+                    _hold = _ACC["holding"].get(strat) if REAL else None
                     save_kiwoom_position(code, close, strat,
                                          str(sig.get("signal_date", "")),
-                                         _to_int(sig.get("holding_days"), 20), qty=qty)
+                                         int(_hold) if _hold else _to_int(sig.get("holding_days"), 20), qty=qty)
                 except Exception as e:
                     print(f"    [warn] 원장 기록 실패(무시): {e}")
             except Exception as e:

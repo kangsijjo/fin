@@ -399,6 +399,11 @@ def _real_account_signals(df, last_date, all_dates, name_cache, known, groups):
                 known2[ln] = (lambda rows: (lambda *a, **k: [dict(r) for r in rows]))(mock_rows[ln])
         rgroups, rskipped = ES.run_configured("kiwoom_real", df, str(last_date), [str(x) for x in all_dates],
                                               name_cache, known2, is_excluded, _offset_date)
+        for ln, rs in rgroups:                    # [2026-12-04] 모의에서 가져온 행도 본계좌 보유일로(본계좌만 보유일 지정 가능)
+            h = ra["holding"].get(ln)
+            if h:
+                for r in rs:
+                    r["holding_days"] = int(h)
         rows = [r for _, rs in rgroups for r in rs]
         existing = load_existing_signals(REAL_SIGNALS_CSV)
         new = [s for s in rows

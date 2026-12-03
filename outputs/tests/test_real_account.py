@@ -615,3 +615,77 @@ def test_live_config_per_strategy_score_and_two_defaults(tmp_path, monkeypatch):
     old["accounts"]["kiwoom_real"].pop("min_ai")
     old["accounts"]["kiwoom_real"]["strength_version"] = "ai"
     assert LC.min_ai_of(old["accounts"]["kiwoom_real"]) == 5.7, "예전 형식(계좌 전체 AI)은 그 기준을 AI 기본으로"
+
+
+# ── [2026-12-04] 본계좌 전략별 보유일 지정 ─────────────────────────────────────
+def test_real_buy_records_configured_holding(real_kt, monkeypatch):
+    """신호의 보유일(20)이 아니라 본계좌 설정의 보유일(15)이 원장에 남아야 만기 매도가 그 날짜에 난다."""
+    kt, RA, tmp = real_kt
+    kt.MODE, kt.DRY = "live", False
+    monkeypatch.setitem(kt._ACC["holding"], "high_500d_filt", 15)
+    _signals(tmp, [("111111", "high_500d_filt", 10_000)])
+    kt._API_BUNDLE = FakeApi(deposit=10_000_000, quotes={"111111": (10_000, 13_000)})
+    kt.cmd_buy()
+    assert kt.load_kiwoom_positions()["111111"]["holding_days"] == 15
+
+
+def test_mock_buy_keeps_signal_holding():
+    """모의계좌는 종전대로 신호의 보유일 — 본계좌 분기만 설정값을 쓴다."""
+    import inspect
+    import kiwoom_trader as kt
+    src = inspect.getsource(kt.cmd_buy)
+    assert '_ACC["holding"].get(strat) if REAL else None' in src
+
+
+def test_dashboard_real_holding_editable_mock_forced(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVE_CONFIG_PATH", str(tmp_path / "lc.json"))
+    import live_config as LC
+    import integrated_dashboard_server as dash
+    c = LC.load()
+    acc = {a: c["accounts"][a] for a in LC.ACCOUNTS}
+    R = {k: v for k, v in c["accounts"]["kiwoom_real"].items() if k != "_mirror"}
+    R["strategies"] = [dict(s) for s in R["strategies"]]
+    eng0, eng1 = R["strategies"][0]["engine"], R["strategies"][1]["engine"]
+    dflt = {e["engine"]: e["holding"] for e in dash._lc_engine_list()}
+    R["strategies"][0]["holding"] = 12
+    R["strategies"][1]["holding"] = ""                      # 비우면 엔진 기본
+    acc["kiwoom"] = dict(acc["kiwoom"], strategies=[dict(s, holding=99) for s in acc["kiwoom"]["strategies"]])
+    acc["kiwoom_real"] = R
+    new = dash._lc_from_request({"accounts": acc})
+    assert new["accounts"]["kiwoom_real"]["strategies"][0]["holding"] == 12
+    assert new["accounts"]["kiwoom_real"]["strategies"][1]["holding"] == dflt[eng1]
+    assert all(s["holding"] == dflt[s["engine"]] for s in new["accounts"]["kiwoom"]["strategies"]), "모의는 엔진 값 강제"
+    LC.save(new)
+    assert LC.account("kiwoom_real")["holding"][LC.live_name(eng0)] == 12
+    c2 = LC.load()
+    c2["accounts"]["kiwoom_real"]["strategies"][0]["holding"] = 15
+    assert any("보유일 12→15" in x for x in LC.diff(LC.load(), c2))
+    c2["accounts"]["kiwoom_real"]["strategies"][0]["holding"] = 0
+    assert LC.validate(c2), "보유일 0 은 거부(1~120)"
+
+
+def test_live_signal_real_rows_use_real_holding(tmp_path, monkeypatch):
+    """모의에서 가져온 같은 전략 신호도 본계좌 보유일로 적어야 한다(모의 행 자체는 그대로)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LIVE_CONFIG_PATH", str(tmp_path / "lc.json"))
+    import live_config as LC
+    import live_signal as ls
+    import real_account as RA
+    import engine_signals as ES
+    import strength_logger
+    c = LC.load()
+    R = {k: v for k, v in c["accounts"]["kiwoom_real"].items() if k != "_mirror"}
+    R["strategies"] = [dict(s, holding=15) if LC.live_name(s["engine"]) == "high_500d_filt" else dict(s)
+                       for s in R["strategies"]]
+    c["accounts"]["kiwoom_real"] = R
+    LC.save(c)
+    monkeypatch.setattr(RA, "REAL_DIR", str(tmp_path / "rd"))
+    monkeypatch.setattr(strength_logger, "log_strength", lambda *a, **k: None)
+    monkeypatch.setattr(ES, "_drop_ca_rows", lambda rows, *a, **k: rows)
+    row = {"signal_date": SIG_DATE, "code": "123456", "name": "X", "entry_price_close": 1000.0, "target_exit_date": "",
+           "lookback_high": 0.0, "market_strong": True, "strategy": "high_500d_filt", "holding_days": 20}
+    groups = [("high_500d_filt", [row]), ("high_52w_filt", [])]
+    ls._real_account_signals(pd.DataFrame(), SIG_DATE, [SIG_DATE], {}, {}, groups)
+    s = pd.read_csv(tmp_path / "db" / "kiwoom_real" / "signals.csv", dtype={"code": str})
+    assert list(s["holding_days"]) == [15]
+    assert row["holding_days"] == 20, "모의 신호 행은 건드리지 않는다"
