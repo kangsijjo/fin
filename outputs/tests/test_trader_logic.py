@@ -2530,3 +2530,28 @@ def test_kis_cmd_buy_checks_account_expiry():
 def test_watchdog_kis_expiry_check_silent_without_state(ka_tmp):
     import watchdog as w
     assert w.check_kis_account_expiry() == []
+
+
+# ── 본계좌 잔액 부족 통보 (2026-12-02) ─────────────────────────────────────────
+def test_real_cash_short_alert_message(monkeypatch):
+    import kiwoom_trader as kt
+    import notifier
+    sent = []
+    monkeypatch.setattr(notifier, "safe_send_once", lambda t, k: (sent.append((t, k)), (True, "ok"))[1])
+    monkeypatch.setattr(kt, "LABEL", "키움 본계좌")
+    monkeypatch.setattr(kt, "DRY", False)
+    kt._alert_cash_short([("005930", "삼성전자", "필요 150,000원 > 잔여 90,000원")], 90_000, 1)
+    assert len(sent) == 1
+    text, key = sent[0]
+    assert "잔액 부족" in text and "005930" in text and "90,000" in text and "주문 1건" in text
+    assert key.startswith("real_cash_short:"), "하루 한 번만 보내야 한다"
+
+
+def test_real_cash_short_collected_in_cmd_buy():
+    """잔액 때문에 건너뛴 후보는 모으고, 본계좌일 때만 통보한다. 전략 금액 상한 스킵은 제외."""
+    import inspect
+    import kiwoom_trader as kt
+    src = inspect.getsource(kt.cmd_buy)
+    assert src.count("cash_short.append") == 2, "예산 부족·잔고 부족 두 곳 모두 수집해야 한다"
+    assert "if REAL and cash_short" in src
+    assert "budget >= _cash_budget" in src, "금액 상한이 줄인 예산은 잔액 부족으로 치지 않는다"

@@ -1064,6 +1064,26 @@ def _alert_buy_failures(failures, n_placed):
         pass
 
 
+def _alert_cash_short(shorts, dep, n_placed):
+    """[2026-12-02] 본계좌 잔액 부족 통보 — 강도·칸을 다 통과했는데 주문가능금액이 모자라
+    '주문 전에' 건너뛴 후보. 증권사가 거부한 주문(_alert_buy_failures)과 달리 지금까진
+    콘솔 [skip] 한 줄뿐이라 '안 산 것'과 '못 산 것'이 구분되지 않았다. 하루 한 번만 보낸다."""
+    lines = [f"  {c} {n} — {m}" for c, n, m in shorts[:5]]
+    if len(shorts) > 5:
+        lines.append(f"  … 외 {len(shorts) - 5}건")
+    msg = (f"💰 [{LABEL}]{' (드라이런)' if DRY else ''} 잔액 부족으로 매수 못 한 종목 {len(shorts)}건"
+           f" (주문 {n_placed}건은 정상)\n"
+           f"  주문가능금액 {dep:,}원 · 최소 주문 {MIN_ORDER_AMOUNT:,}원\n"
+           + "\n".join(lines)
+           + "\n  입금하거나 칸 수(최대 보유 수)를 줄이면 살 수 있습니다.")
+    print(f"⚠ [{TAG}] 잔액 부족 {len(shorts)}건")
+    try:
+        import notifier
+        notifier.safe_send_once(msg, f"real_cash_short:{datetime.now():%Y%m%d}")
+    except Exception:
+        pass
+
+
 def _real_buy_allowed():
     """[§96] 본계좌 신규 매수 관문 — 본계좌 정지(손실 한도·수동·상태파일 이상) / 설정 파일 문제 / 전체 정지 스위치.
     막혀도 프로세스를 끝내지 않는다(익절 지정가·잔고 스냅샷은 그대로 — 모의의 guard_buy 는 exit 0)."""
@@ -1246,6 +1266,7 @@ def cmd_buy():
     # RC5006 으로 거부됐는데, [실패] 한 줄 + exit 0 이라 아무도 몰랐다. 강도 통과가
     # 드문 국면이라 '안 사는 것'과 '못 사는 것'이 겉으로 구분되지 않아 더 위험하다.
     buy_failures = []      # [(code, name, msg)]
+    cash_short = []        # [2026-12-02] 본계좌: 잔액이 모자라 주문 전에 건너뛴 후보 [(code, name, 사유)]
     # [§96.6] 전략 총액 상한용 — 이미 산 금액(프로그램 몫, 매입가 기준)과 이번 실행에서 주문한 금액
     invested, spent = {}, {}
     if STRATEGY_CAP:
@@ -1304,6 +1325,7 @@ def cmd_buy():
             if total_slots_remaining <= 0:
                 break
             budget = remaining_dep / total_slots_remaining
+            _cash_budget = budget          # 금액 상한 적용 전(잔액 기준) 예산 — 아래 '잔액 부족' 판정용
             _cap = STRATEGY_CAP.get(strat)
             if _cap is not None:   # [§96.6] 전략 총액 상한 — 남은 상한을 그 전략 남은 빈 칸으로(칸 없음 모드는 균등 몫과 남은 상한 중 작은 값)
                 room = _cap - invested.get(strat, 0) - spent.get(strat, 0)
@@ -1328,6 +1350,8 @@ def cmd_buy():
                 qty = int((budget * 0.97) // close)   # 갭상승 대비 3% 여유
             if qty < 1 or qty * px < MIN_ORDER_AMOUNT:
                 print(f"    [skip] {code} {name} — 예산 부족 ({budget:,.0f}원)")
+                if budget >= _cash_budget:   # 전략 금액 상한이 줄인 예산이면 잔액 부족이 아니다(사용자 설정)
+                    cash_short.append((code, name, f"종목당 예산 {budget:,.0f}원으로는 1주 {px:,.0f}원·최소 주문 미달"))
                 continue
 
             # 주문 직전 잔고 충분성 최종 확인(2026-07-21) — 슬롯 균등분배 예산은 계산값이라
@@ -1335,6 +1359,7 @@ def cmd_buy():
             _need = qty * px
             if _need > remaining_dep:
                 print(f"    [skip] {code} {name} — 잔고 부족(필요 {_need:,.0f} > 잔여 {remaining_dep:,.0f})")
+                cash_short.append((code, name, f"필요 {_need:,.0f}원 > 잔여 {remaining_dep:,.0f}원"))
                 continue
             print(f"    [verify] {code} {name} — {_why} / "
                   f"잔여 {remaining_dep:,.0f} ≥ 주문 {_need:,.0f} → 주문 실행" + (f" ({_lim_msg})" if _lim_msg else ""))
@@ -1400,6 +1425,8 @@ def cmd_buy():
     print(f"\n[buy] 주문 {n_placed}건 완료")
     if buy_failures:
         _alert_buy_failures(buy_failures, n_placed)
+    if REAL and cash_short:   # 모의계좌는 대상 아님(사용자 요청 2026-12-02: 본계좌만)
+        _alert_cash_short(cash_short, dep, n_placed)
 
 
 # ------------------------------------------------------------
