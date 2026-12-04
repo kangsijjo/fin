@@ -9,6 +9,10 @@ from src.logger import get_logger
 load_dotenv()
 logger = get_logger('kis_api')
 
+# [2026-12-04] 이 프로젝트의 .env (src/trader → 프로젝트 루트)
+_ENV_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), '.env')
+
 # 토큰 캐시 디렉터리 (DB 와 같은 data/ 폴더 사용)
 _TOKEN_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -30,7 +34,12 @@ _US_EXCHANGES = [('NAS', 'NASD'), ('NYS', 'NYSE'), ('AMS', 'AMEX')]
 class KISTrader:
     def __init__(self, mock=True):
         self.mock = mock
-        
+        # [2026-12-04] .env 를 다시 읽어 '덮어쓴다'. load_dotenv() 는 이미 있는 환경변수를 안 덮는데,
+        #   오래 떠 있는 scheduler.py·대시보드가 시작할 때 읽은 옛 KIS 키를 자식 프로세스에 물려줘
+        #   11-25 모의 키 교체 뒤 06:50 수급 수집이 매일 'EGW00103 유효하지 않은 AppKey' 로 멈췄다.
+        #   .env 가 유일한 기준 — 키를 바꾸면 재시작 없이 다음 실행부터 새 키.
+        load_dotenv(_ENV_PATH, override=True)
+
         if mock:
             self.app_key    = os.getenv('KIS_MOCK_APP_KEY')
             self.app_secret = os.getenv('KIS_MOCK_APP_SECRET')

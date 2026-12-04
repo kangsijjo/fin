@@ -36,6 +36,10 @@ logger = get_logger('supply_demand')
 SLEEP_BETWEEN_CALLS = 1
 RETRY_ON_EMPTY     = 2     # 한도 초과 등으로 빈 결과 시 재시도 횟수
 RETRY_WAIT_SEC     = 1.2
+# [2026-12-04] 연속 무응답 차단기 — 11-29(일) 03:00 KIS 점검 시간에 'MCI전송 오류'가 2,459번 나며
+#   이 단계만 2시간 → 주간 AI 파이프라인이 3시간 제한에 걸려 강도·AI 학습 전에 강제 종료됐다.
+#   이만큼 연속으로 아무 종목도 받지 못하면 API 쪽 장애로 보고 바로 멈춘다(다음 실행이 30일 창으로 다시 채움).
+MAX_CONSEC_EMPTY   = 30
 
 
 def _ensure_table(conn):
@@ -84,7 +88,7 @@ def collect_one(trader, ticker, conn):
         if attempt < RETRY_ON_EMPTY:
             time.sleep(RETRY_WAIT_SEC)
     if not rows:
-        return 0
+        return None          # 응답 없음(재시도 후에도) — 0행(받았지만 새 날짜 없음)과 구분
 
     inserts = []
     for r in rows:
@@ -126,6 +130,7 @@ def run(mock=True, max_tickers=None):
     logger.info(f"수급 수집 시작: 종목 {len(tickers)} (KIS 우회, 종목당 최근 30일)")
     total = 0
     skipped = 0
+    consec_empty = 0
     start_ts = time.time()
     # 결측치 우선 (2026-06-13 정책): KIS 는 최근 30일만 제공하므로
     # 30일 윈도우 안에서 거래일 대비 빠진 날짜가 있는 종목만 호출.
@@ -143,7 +148,17 @@ def run(mock=True, max_tickers=None):
                              logger=logger) is None:
                 skipped += 1
                 continue
-            total += collect_one(trader, t, conn)
+            n = collect_one(trader, t, conn)
+            if n is None:
+                consec_empty += 1
+                if consec_empty >= MAX_CONSEC_EMPTY:
+                    conn.commit()
+                    logger.error(f"KIS 가 {consec_empty}종목 연속 응답 없음 — 점검 시간/장애로 보고 중단 "
+                                 f"({i}/{len(tickers)}, 신규 {total}행). 다음 실행이 빈 날짜를 다시 채운다.")
+                    return False
+            else:
+                consec_empty = 0
+                total += n
             # 커밋 주기 10종목: 트랜잭션(쓰기 잠금)을 ~10초 이내로 유지해
             # 동시 실행 중인 키움 백필 등의 'database is locked' 를 예방.
             if i % 10 == 0:
