@@ -2555,3 +2555,51 @@ def test_real_cash_short_collected_in_cmd_buy():
     assert src.count("cash_short.append") == 2, "예산 부족·잔고 부족 두 곳 모두 수집해야 한다"
     assert "if REAL and cash_short" in src
     assert "budget >= _cash_budget" in src, "금액 상한이 줄인 예산은 잔액 부족으로 치지 않는다"
+
+
+# ── KRX 로그인 감시 (2026-12-07) ──────────────────────────────────────────────
+def _krx_logs(tmp_path, monkeypatch):
+    import watchdog as w
+    logs, out_logs = tmp_path / "logs", tmp_path / "out_logs"
+    logs.mkdir()
+    out_logs.mkdir()
+    monkeypatch.setattr(w, "_LOGS", str(logs))
+    monkeypatch.setattr(w, "_OUT_LOGS", str(out_logs))
+    return w, out_logs
+
+
+def _put(path, text, age_sec):
+    import time
+    path.write_text(text, encoding="utf-8")
+    t = time.time() - age_sec
+    os.utime(path, (t, t))
+
+
+def test_watchdog_krx_password_expired_alerts(tmp_path, monkeypatch):
+    """12-04 실사고 — 비밀번호 만료를 '유니버스 밀림'이 아니라 원인 그대로 알려야 한다."""
+    w, d = _krx_logs(tmp_path, monkeypatch)
+    _put(d / "krx_20261204.log", "KRX 로그인 시도...\n⚠️ KRX 비밀번호 변경이 필요합니다.\n   오류 메시지: 패스워드 변경 필요\n"
+                                 "KRX 로그인 실패: 자격 증명을 확인하세요.\n", 3600)
+    r = w.check_krx_login()
+    assert r[0][2] is False and "비밀번호 만료" in r[0][3] and "KRX_PW" in r[0][3]
+
+
+def test_watchdog_krx_login_recovers_after_fix(tmp_path, monkeypatch):
+    w, d = _krx_logs(tmp_path, monkeypatch)
+    _put(d / "krx_20261207.log", "오류 메시지: 패스워드 변경 필요\nKRX 로그인 실패: 자격 증명을 확인하세요.\n", 7200)
+    _put(d / "paper_20261207.log", "KRX 로그인 시도...\nKRX 로그인 완료.\n", 60)   # 비밀번호 바꾼 뒤 15:50 수집
+    assert w.check_krx_login()[0][2] is True
+
+
+def test_watchdog_krx_login_generic_failure_and_skip_unrelated(tmp_path, monkeypatch):
+    w, d = _krx_logs(tmp_path, monkeypatch)
+    _put(d / "paper_20261207.log", "KRX 로그인 실패: 자격 증명을 확인하세요.\n", 600)
+    _put(d / "krx_20261208.log", "로그인과 무관한 출력\n", 60)       # 로그인 흔적 없는 최신 파일은 건너뛴다
+    r = w.check_krx_login()
+    assert r[0][2] is False and "로그인 실패" in r[0][3] and "paper_20261207" in r[0][3]
+
+
+def test_watchdog_krx_login_ignores_old_logs(tmp_path, monkeypatch):
+    w, d = _krx_logs(tmp_path, monkeypatch)
+    _put(d / "krx_20261101.log", "패스워드 변경 필요\n", 10 * 86400)   # 창(3일) 밖의 옛 사고
+    assert w.check_krx_login()[0][2] is True

@@ -941,6 +941,52 @@ def _exit_fail_days(look=4):
     return len(days)
 
 
+_KRX_PW_EXPIRED = "패스워드 변경 필요"
+_KRX_LOGIN_FAIL = "KRX 로그인 실패"
+_KRX_LOGIN_OK = "KRX 로그인 완료"
+
+
+def check_krx_login(max_age_days=3):
+    """[2026-12-07 신설] KRX 로그인 실패(특히 비밀번호 만료)를 원인 그대로 알린다.
+
+    실사고: 12-04(금) 08:30 부터 KRX 가 '패스워드 변경 필요'로 로그인을 막아 그날 15:50 일봉
+    수집이 실패했다. 알림은 12-07 아침 '유니버스 1거래일 밀림 — 매수 건너뜀'(결과)만 왔고
+    원인은 로그를 열어야 알 수 있어 하루치 매수를 놓쳤다. KRX 는 주기적으로 비밀번호 변경을
+    요구하므로 다시 생긴다 → 08:30(krx_)·15:50(paper_) 로그의 로그인 결과를 직접 본다.
+
+    판정: 최근 max_age_days 안의 krx_/paper_ 로그 중 로그인 흔적이 있는 가장 최근 파일에서
+      마지막 실패가 마지막 성공보다 뒤면 이상. 고친 뒤 다음 실행이 성공하면 자동으로 해제.
+    """
+    cands = []
+    for root in (_LOGS, _OUT_LOGS):
+        for pat in ("krx_*.log", "paper_*.log"):
+            cands += glob.glob(os.path.join(root, pat))
+    limit = NOW.timestamp() - max_age_days * 86400
+    cands = sorted((f for f in set(cands) if os.path.getmtime(f) >= limit),
+                   key=os.path.getmtime, reverse=True)
+    for f in cands:
+        try:
+            txt = open(f, encoding="utf-8", errors="replace").read()
+        except Exception:
+            continue
+        i_exp, i_fail, i_ok = (txt.rfind(_KRX_PW_EXPIRED), txt.rfind(_KRX_LOGIN_FAIL),
+                               txt.rfind(_KRX_LOGIN_OK))
+        if max(i_exp, i_fail, i_ok) < 0:
+            continue                               # 로그인 흔적 없는 파일 — 더 예전 것을 본다
+        name = os.path.basename(f)
+        if i_exp > i_ok:
+            return [("krx_login", "KRX 로그인", False,
+                     f"KRX 비밀번호 만료(패스워드 변경 필요) — {name}. data.krx.co.kr 에서 변경 후 "
+                     f".env 두 곳(outputs·Stock_AI_Project)의 KRX_PW 수정. 그 전까지 일봉 수집 실패 → "
+                     f"다음 거래일 매수 건너뜀")]
+        if i_fail > i_ok:
+            return [("krx_login", "KRX 로그인", False,
+                     f"KRX 로그인 실패 — {name}. .env 의 KRX_ID/KRX_PW 또는 KRX 사이트 상태 확인. "
+                     f"그 전까지 일봉 수집 실패 → 다음 거래일 매수 건너뜀")]
+        break
+    return [("krx_login", "KRX 로그인", True, "")]
+
+
 def check_kis_account_expiry():
     """KIS 모의계좌 3개월 자동 종료 예고(2026-11-25 신설) — kis_account.expiry_alert().
 
@@ -965,6 +1011,7 @@ def run_all_checks():
     results = []
     results.append(check_scheduler())
     results += check_data()
+    results += check_krx_login()            # KRX 비밀번호 만료·로그인 실패(2026-12-07 신설)
     results += check_indicator_coverage()   # 전섹터 지표 붕괴(2026-09-04 신설)
     results += check_holiday_calendar()     # 휴장일 목록 누락(2026-10-09 신설)
     results += check_signals()
