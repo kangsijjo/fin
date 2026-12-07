@@ -54,6 +54,9 @@ CAPITAL0 = 10_000_000
 MIN_ORDER = 100_000
 POOL_MAX = 10
 UNI_LABEL = {"kosdaq": "코스닥만", "all": "국내 전체"}
+# [2026-12-07] 후보 고르는 방식 — 코스피엔 강도 v2·개선 AI 점수가 없어 두 유니버스 모두 거래대금 순으로 통일.
+#   결과·대시보드에 그대로 적어 '강도 v2 매매인지 개선 AI 매매인지' 헷갈리지 않게 한다.
+SELECTION = "거래대금 순(강도 v2·개선 AI 미사용)"
 
 
 def _cost_pct(costs, date):
@@ -123,7 +126,7 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, mkts, kospi_code
         cost = p["qty"] * p["entry_px"] * _cost_pct(costs, d) / 100
         cash += p["qty"] * price - cost
         trades.append({
-            "계좌": acc_label, "유니버스": uni_label, "전략": p["strategy"], "종목코드": code,
+            "계좌": acc_label, "유니버스": uni_label, "선정": SELECTION, "전략": p["strategy"], "종목코드": code,
             "종목명": names.get(code, ""), "시장": market_of(code),
             "신호일": p["signal_date"], "매수일": p["entry_date"], "매수가": round(p["entry_px"], 2), "수량": p["qty"],
             "매수금액": round(p["qty"] * p["entry_px"]), "매도일": d, "매도가": round(price, 2), "청산사유": reason,
@@ -204,7 +207,7 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, mkts, kospi_code
     for code, p in pos.items():                              # 아직 보유 중 — 마지막 종가로 평가만
         lc = last_close.get(code, p["entry_px"])
         trades.append({
-            "계좌": acc_label, "유니버스": uni_label, "전략": p["strategy"], "종목코드": code,
+            "계좌": acc_label, "유니버스": uni_label, "선정": SELECTION, "전략": p["strategy"], "종목코드": code,
             "종목명": names.get(code, ""), "시장": market_of(code),
             "신호일": p["signal_date"], "매수일": p["entry_date"], "매수가": round(p["entry_px"], 2), "수량": p["qty"],
             "매수금액": round(p["qty"] * p["entry_px"]), "매도일": "", "매도가": round(lc, 2), "청산사유": "보유중(평가)",
@@ -226,7 +229,7 @@ def summarize(trades, eq, capital):
         v = e["총자산"].astype(float)
         mdd = float(((v / v.cummax()) - 1).min() * 100) if len(v) else 0.0
         rows.append({
-            "계좌": acc, "유니버스": uni, "시작": e["날짜"].iloc[0], "끝": e["날짜"].iloc[-1],
+            "계좌": acc, "유니버스": uni, "선정": SELECTION, "시작": e["날짜"].iloc[0], "끝": e["날짜"].iloc[-1],
             "시작자산": capital, "최종자산": int(v.iloc[-1]), "수익률%": round((v.iloc[-1] / capital - 1) * 100, 2),
             "MDD%": round(mdd, 2), "청산 매매": len(closed),
             "승률%": round((closed["수익률%"] > 0).mean() * 100, 1) if len(closed) else None,
@@ -339,7 +342,7 @@ def main():
     if not tdf.empty:
         tdf = tdf.sort_values(["계좌", "유니버스", "매수일", "전략"])
 
-    print(f"\n{'=' * 100}\n요약 — {args.start} ~ (시작 {args.capital:,}원, 강도/AI 미사용·거래대금 순)\n{'=' * 100}")
+    print(f"\n{'=' * 100}\n요약 — {args.start} ~ (시작 {args.capital:,}원, 선정: {SELECTION})\n{'=' * 100}")
     if not summ.empty:
         with pd.option_context("display.width", 200, "display.max_columns", 30):
             print(summ.to_string(index=False))
@@ -377,7 +380,7 @@ def _records(df):
 def save_latest_json(summ, strat, tdf, edf, args, last_dates, path=os.path.join("results", "universe_replay_latest.json")):
     """[2026-12-07] 대시보드 '국내 전체 확장 검증' 패널용."""
     doc = {"generated": datetime.now().strftime("%Y-%m-%d %H:%M"), "start": args.start, "capital": args.capital,
-           "last_dates": last_dates,
+           "last_dates": last_dates, "selection": SELECTION,
            "note": "지금 설정으로 재현 · 강도/AI 미사용(거래대금 순) · 손절 종가 기준 · 왕복 0.33%",
            "summary": _records(summ), "by_strategy": _records(strat), "trades": _records(tdf), "equity": _records(edf)}
     tmp = path + ".tmp"

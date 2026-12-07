@@ -3690,9 +3690,11 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
              buy_price=t.get("매수가"), qty=t.get("수량"), sell_date=t.get("매도일") or "",
              sell_price=t.get("매도가") if not opened else "", pct=v,
              pnl=int(float(t.get("손익(원)") or 0)), status=("보유중" if opened else t.get("청산사유") or "청산"),
-             account=t.get("계좌", ""), market=t.get("시장", ""))
+             account=t.get("계좌", ""), market=t.get("시장", ""),
+             selection=t.get("선정") or (rp or {}).get("selection") or "거래대금 순")
     if rp:
-        nt = f"6/30~ 지금 설정 재현({rp.get('generated', '')}) · 3계좌 합 · 강도/AI 미사용 — 가정 매매라 합계 제외"
+        nt = (f"선정: {rp.get('selection') or '거래대금 순(강도 v2·개선 AI 미사용)'} · 6/30~ 지금 설정 재현"
+              f"({rp.get('generated', '')}) · 3계좌 합 — 가정 매매라 합계 제외")
     else:
         nt = "아직 없음 — 백테스트 탭 ③ 계좌 재현"
     notes.setdefault("replay_kosdaq", nt)
@@ -4423,7 +4425,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     <div style="font-size:12px;color:#94a3b8;margin:4px 0 10px;line-height:1.6">
       지금 매매 유니버스는 <b>코스닥만</b>입니다. 코스피까지 넓히기 전에 ① 코스피 일봉을 채우고 ② 전략마다 코스닥/코스피/전체 성적을 비교하고
       ③ 지금 계좌 설정 그대로 <b>6/30부터 국내 전체로 매매했다면</b>을 재현합니다(매매에는 영향 없음).<br>
-      ⚠ 재현은 강도·AI 점수를 쓰지 않습니다(코스피엔 점수가 없음 → 두 유니버스 모두 거래대금 큰 순) · 손절은 종가 기준 · 왕복 0.33% — 실제 계좌 성적과 다를 수 있고, '유니버스 차이'를 보는 용도입니다.
+      ⚠ <b style="color:#fbbf24">선정 방식 = 거래대금 순</b> — 강도 v2 매매도, 개선 AI 매매도 아닙니다(코스피엔 두 점수가 없음 → 두 유니버스 모두 신호일 거래대금 큰 순으로 칸을 채움) · 손절은 종가 기준 · 왕복 0.33% — 실제 계좌 성적과 다를 수 있고, '유니버스 차이'를 보는 용도입니다.
       버튼은 거래일 08:30~18:45 엔 막힙니다(수집·매매·신호 생성과 겹침).
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
@@ -4452,9 +4454,9 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <input id="uni-f-q" oninput="uniTrades()" placeholder="종목·전략 검색" style="width:130px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:3px 6px;font-size:12px">
       </div>
       <div style="overflow-x:auto;max-height:520px;overflow-y:auto"><table><thead><tr>
-        <th>계좌</th><th>유니버스</th><th>시장</th><th>종목</th><th>전략</th><th class="r">매수일</th><th class="r">매수가</th><th class="r">수량</th>
+        <th>계좌</th><th>유니버스</th><th>선정</th><th>시장</th><th>종목</th><th>전략</th><th class="r">매수일</th><th class="r">매수가</th><th class="r">수량</th>
         <th class="r">매도일</th><th class="r">매도가</th><th>사유</th><th class="r">보유일</th><th class="r">수익률%</th><th class="r">손익(원)</th>
-      </tr></thead><tbody id="uni-trades-rows"><tr><td colspan="14" style="color:#8b949e;text-align:center">③ 계좌 재현을 돌리면 여기에 나옵니다</td></tr></tbody></table></div>
+      </tr></thead><tbody id="uni-trades-rows"><tr><td colspan="15" style="color:#8b949e;text-align:center">③ 계좌 재현을 돌리면 여기에 나옵니다</td></tr></tbody></table></div>
     </details>
     <h3 style="font-size:14px;color:#e2e8f0;margin:14px 0 6px">② 시장 비교 — 전략별 CAGR / MDD / 최근2년 CAGR (10칸 단독 자본 시뮬) <span id="uni-cmp-meta" style="color:#64748b;font-size:11px;font-weight:400"></span></h3>
     <div style="overflow-x:auto"><table><thead><tr id="uni-cmp-head"></tr></thead>
@@ -4811,7 +4813,7 @@ function _chpRender(tr, eng, place){
   const all=tr._chpTrades||[]; const cnt={}; all.forEach(t=>{cnt[t.place]=(cnt[t.place]||0)+1;});
   const rows=place?all.filter(t=>t.place===place):all;
   const opts=`<option value="">매매처 전체 (${all.length})</option>`+Object.keys(cnt).map(k=>`<option value="${E(k)}"${k===place?' selected':''}>${E(_chpPlaces[k]||k)} (${cnt[k]})</option>`).join('');
-  const body=rows.map(t=>`<tr><td style="white-space:nowrap">${E(_chpPlaces[t.place]||t.place)}${t.account?' <span style="color:#64748b">'+E(t.account)+'</span>':''}</td>
+  const body=rows.map(t=>`<tr><td style="white-space:nowrap">${E(_chpPlaces[t.place]||t.place)}${t.account?' <span style="color:#64748b">'+E(t.account)+'</span>':''}${t.selection?'<div style="font-size:10px;color:#fbbf24">'+E(String(t.selection).replace(/\\(.*\\)/,''))+'</div>':''}</td>
     <td>${E(t.name||'')} <span style="color:#64748b">${E(t.code||'')}</span>${t.market?' <span style="color:'+(t.market==='코스피'?'#f472b6':'#93c5fd')+'">'+E(t.market)+'</span>':''}</td>
     <td class="r">${D(t.buy_date)}</td><td class="r">${N(t.buy_price)}</td><td class="r">${N(t.qty)}</td>
     <td class="r">${D(t.sell_date)||'-'}</td><td class="r">${t.sell_price===''?'-':N(t.sell_price)}</td>
@@ -5400,12 +5402,14 @@ function uniReplay(){
     setHtml('uni-chart',''); setHtml('uni-strat',''); setHtml('uni-rep-meta',''); return;
   }
   const ld=R.last_dates||{}; const lv=Object.values(ld);
-  setHtml('uni-rep-meta',`— ${_uniEsc(R.generated)} 계산 · ${_uniD(R.start)}~ · 시작 ${Number(R.capital||0).toLocaleString()}원 · ${_uniEsc(R.note||'')}`+
+  const SEL=R.selection||'거래대금 순(강도 v2·개선 AI 미사용)';
+  setHtml('uni-rep-meta',`— ${_uniEsc(R.generated)} 계산 · ${_uniD(R.start)}~ · 시작 ${Number(R.capital||0).toLocaleString()}원 · `+
+    `<span style="background:#422006;color:#fbbf24;border-radius:4px;padding:1px 6px">선정 방식: ${_uniEsc(SEL)}</span>`+
     (new Set(lv).size>1?' <b style="color:#f59e0b">· 유니버스 끝 날짜가 다름(코스피 일봉 부족)</b>':''));
   const S=R.summary;
-  setHtml('uni-sum',`<table><thead><tr><th>계좌</th><th>유니버스</th><th class="r">최종자산</th><th class="r">수익률%</th><th class="r">MDD%</th>
+  setHtml('uni-sum',`<table><thead><tr><th>계좌</th><th>유니버스</th><th>선정</th><th class="r">최종자산</th><th class="r">수익률%</th><th class="r">MDD%</th>
     <th class="r">청산 매매</th><th class="r">승률%</th><th class="r">평균수익%</th><th class="r">보유중</th><th class="r">코스피</th><th class="r">코스닥</th></tr></thead><tbody>`+
-    S.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td>${_uniEsc(r['유니버스'])}</td><td class="r">${Number(r['최종자산']||0).toLocaleString()}</td>
+    S.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td>${_uniEsc(r['유니버스'])}</td><td style="font-size:11px;color:#fbbf24">${_uniEsc(r['선정']||SEL)}</td><td class="r">${Number(r['최종자산']||0).toLocaleString()}</td>
       <td class="r" style="${_uniC(r['수익률%'])}">${_uniN(r['수익률%'],2)}</td><td class="r" style="color:#ef4444">${_uniN(r['MDD%'],2)}</td>
       <td class="r">${r['청산 매매']??'-'}</td><td class="r">${_uniN(r['승률%'])}</td><td class="r" style="${_uniC(r['평균수익%'])}">${_uniN(r['평균수익%'],2)}</td>
       <td class="r">${r['보유중']??'-'}</td><td class="r">${r['코스피 매매']??'-'}</td><td class="r">${r['코스닥 매매']??'-'}</td></tr>`).join('')+'</tbody></table>');
@@ -5447,21 +5451,22 @@ function uniTrades(){
     (!fq||`${t['종목명']||''} ${t['종목코드']||''} ${t['전략']||''}`.toLowerCase().includes(fq)));
   setHtml('uni-tr-count',`${rows.length.toLocaleString()} / ${tr.length.toLocaleString()}건`);
   if(!tr.length) return;
-  setHtml('uni-trades-rows',rows.map(t=>`<tr><td>${_uniEsc(t['계좌'])}</td><td>${_uniEsc(t['유니버스'])}</td>
+  const SEL=(_uni&&_uni.replay&&_uni.replay.selection)||'거래대금 순';
+  setHtml('uni-trades-rows',rows.map(t=>`<tr><td>${_uniEsc(t['계좌'])}</td><td>${_uniEsc(t['유니버스'])}</td><td style="font-size:11px;color:#fbbf24">${_uniEsc((t['선정']||SEL).replace(/\\(.*\\)/,''))}</td>
     <td style="${t['시장']==='코스피'?'color:#f472b6':'color:#93c5fd'}">${_uniEsc(t['시장'])}</td>
     <td>${_uniEsc(t['종목명']||'')} <span style="color:#64748b">${_uniEsc(t['종목코드'])}</span></td><td>${_uniEsc(t['전략'])}</td>
     <td class="r">${_uniD(t['매수일'])}</td><td class="r">${Number(t['매수가']||0).toLocaleString()}</td><td class="r">${t['수량']}</td>
     <td class="r">${_uniD(t['매도일'])||'-'}</td><td class="r">${Number(t['매도가']||0).toLocaleString()}</td><td>${_uniEsc(t['청산사유'])}</td>
     <td class="r">${t['보유일']}</td><td class="r" style="${_uniC(t['수익률%'])}" data-v="${t['수익률%']}">${_uniN(t['수익률%'],2)}</td>
     <td class="r" style="${_uniC(t['손익(원)'])}" data-v="${t['손익(원)']}">${Number(t['손익(원)']||0).toLocaleString()}</td></tr>`).join('')||
-    '<tr><td colspan="14" style="color:#8b949e;text-align:center">조건에 맞는 매매 없음</td></tr>');
+    '<tr><td colspan="15" style="color:#8b949e;text-align:center">조건에 맞는 매매 없음</td></tr>');
 }
 function uniCompare(){
   const C=_uni&&_uni.compare;
   if(!C||C.error||!(C.rows||[]).length){ setHtml('uni-cmp-meta',C&&C.error?_uniEsc(C.error):''); return; }
   const U=C.universes||['kosdaq','kospi','all']; const L={kosdaq:'코스닥',kospi:'코스피',all:'전체'};
   const P=C.periods||{}; const p0=P[U[0]]||{};
-  setHtml('uni-cmp-meta',`— ${_uniEsc(C.generated)} 계산 · ${_uniD(p0.start)} ~ ${_uniD(p0.end)} · 종목 수 `+U.map(u=>`${L[u]} ${(P[u]||{}).n_codes||'-'}`).join(' / '));
+  setHtml('uni-cmp-meta',`— ${_uniEsc(C.generated)} 계산 · 선정: 거래대금 순(10칸 단독, 강도·AI 미사용) · ${_uniD(p0.start)} ~ ${_uniD(p0.end)} · 종목 수 `+U.map(u=>`${L[u]} ${(P[u]||{}).n_codes||'-'}`).join(' / '));
   setHtml('uni-cmp-head',`<th>전략</th><th>사용처</th>`+U.map(u=>`<th class="r">${L[u]} CAGR</th><th class="r">MDD</th><th class="r">최근2년</th>`).join(''));
   setHtml('uni-cmp-rows',C.rows.map(r=>`<tr><td>${r.live?'★ ':''}${_uniEsc(r.strategy)}</td><td style="color:#94a3b8;font-size:12px">${_uniEsc(r.live||'')}</td>`+
     U.map(u=>`<td class="r" style="${_uniC(r[u+'_real_cagr_pct'])}">${_uniN(r[u+'_real_cagr_pct'])}</td><td class="r" style="color:#ef4444">${_uniN(r[u+'_real_mdd_pct'])}</td>

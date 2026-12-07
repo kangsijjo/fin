@@ -143,3 +143,14 @@ def test_universe_scripts_write_json_with_null_for_nan(tmp_path):
                         {"kosdaq": ("20180614", "20261204", 1800)}, ["kosdaq"], 2.0, path=str(p))
     d = json.loads(p.read_text(encoding="utf-8"))
     assert d["rows"][0]["kosdaq_real_cagr_pct"] is None and d["periods"]["kosdaq"]["n_codes"] == 1800
+
+
+def test_universe_replay_labels_selection_method():
+    """[2026-12-07] 재현이 강도 v2·개선 AI 중 무엇으로 골랐는지 헷갈림 — 결과마다 '선정' 칸을 단다."""
+    import universe_replay as UR
+    assert "거래대금" in UR.SELECTION and "미사용" in UR.SELECTION
+    tr = [{"계좌": "a", "유니버스": "국내 전체", "선정": UR.SELECTION, "청산사유": "만기", "수익률%": 1.0, "시장": "코스피"}]
+    eq = [{"계좌": "a", "유니버스": "국내 전체", "날짜": "20260630", "총자산": 10_000_000}]
+    assert UR.summarize(tr, eq, 10_000_000).iloc[0]["선정"] == UR.SELECTION
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert "선정 방식: ${_uniEsc(SEL)}" in src and "<th>선정</th>" in src

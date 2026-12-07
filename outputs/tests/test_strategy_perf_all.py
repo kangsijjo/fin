@@ -122,6 +122,8 @@ def test_perf_all_trades_for_lists_every_place(dash, tmp_path):
     assert j["trades"][0]["buy_date"] == "20261203" and j["trades"][0]["status"] == "보유중", "최근 진입 먼저"
     kp = [t for t in j["trades"] if t.get("market") == "코스피"][0]
     assert kp["account"] == "KIS 안D" and kp["pct"] == 9.67
+    assert kp["selection"].startswith("거래대금 순"), "재현 매매는 선정 방식(강도·AI 아님)을 함께 보여준다"
+    assert j["places"][-1]["note"].startswith("선정: 거래대금 순")
     k = dash.get_strategy_perf_all(trades_for="high_500d_filt")       # 라이브 별칭으로 불러도 엔진으로 맞춤
     assert k["engine"] == "star_high_500d_20" and {t["status"] for t in k["trades"]} >= {"보유중"}
     assert "trades" not in dash.get_strategy_perf_all(), "평소 표 요청엔 목록을 안 싣는다"
