@@ -81,3 +81,24 @@ def test_wired_into_api_all_and_tab():
     src = open(Path(__file__).resolve().parents[1] / "integrated_dashboard_server.py", encoding="utf-8").read()
     assert '"ai_jobs":    _safe(get_ai_jobs_status)' in src and "_r(fillAIJobs, d.ai_jobs);" in src
     assert src.index('id="ai-jobs-rows"') > src.index('id="tab-datalogs"')
+
+
+def test_learn_after_backtest_rotated_log_is_not_failure(env):
+    """[2026-12-07] 11-04 정상 학습의 로그가 정리돼 지워지자 12-07 에 '실패'로 떴다 — 기록 없음일 뿐 실패가 아니다."""
+    d, base, fl = env
+    pb = base / "db" / "period_bt"
+    (pb / "pbt_20261104_070000.json").write_text(json.dumps({"finished": "2026-11-04 08:05:00",
+                                                           "ai_learn": {"started": True, "n_new": 3}}), encoding="utf-8")
+    os.utime(pb / "pbt_20261104_070000.json", (1, 1_000_000))
+    (pb / "pbt_20261106_080000.json").write_text(json.dumps({"finished": "2026-11-06 09:00:00",
+                                                           "ai_learn": {"started": False, "why": "모두 이미 학습됨"}}), encoding="utf-8")
+    r = _row(d.get_ai_jobs_status()["rows"], "백테스트 뒤")          # run_ai_learn.log 없음
+    assert r["status"] == "ok" and "기록 정리됨" in r["detail"] and "모두 이미 학습됨" in r["detail"]
+
+
+def test_learn_after_backtest_fresh_job_without_log_is_running(env):
+    d, base, fl = env
+    pb = base / "db" / "period_bt"
+    (pb / "pbt_20261207_140000.json").write_text(json.dumps({"finished": "2026-12-07 14:00:00",
+                                                           "ai_learn": {"started": True, "n_new": 2}}), encoding="utf-8")
+    assert _row(d.get_ai_jobs_status()["rows"], "백테스트 뒤")["status"] == "run"

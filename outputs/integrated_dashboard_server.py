@@ -1700,7 +1700,15 @@ def get_ai_jobs_status(now=None):
                     r["took"] = f"{int((lp.stat().st_mtime - jp.stat().st_mtime) // 60)}분" if lp.exists() else ""
                 except Exception:
                     r["status"], r["detail"] = "fail", "결과를 읽지 못함 — 로그 확인"
-            elif lp.exists() and age_days(lp.stat().st_mtime) < 0.25:
+            elif not lp.exists():
+                if age_days(jp.stat().st_mtime) < 0.25:
+                    r["status"], r["detail"] = "run", f"학습표 만들기·학습 준비 중(새 전략 {al.get('n_new')}개)"
+                else:
+                    # [2026-12-07] 오래된 로그가 정리돼 지워진 것 — 종전엔 '끝 표시 없음 → 실패'로 떠
+                    #   11-04 의 정상 학습이 12-07 에 빨간 '실패'로 보였다(실패가 아니라 기록이 없을 뿐).
+                    r["status"] = "ok" if skip_note else "none"
+                    r["detail"] = "기록 정리됨 — 로그가 지워져 결과 확인 불가"
+            elif age_days(lp.stat().st_mtime) < 0.25:
                 r["status"], r["detail"] = "run", f"학습표 만들기·학습 중(새 전략 {al.get('n_new')}개)"
             else:
                 r["status"], r["detail"] = "fail", "끝 표시 없음 — 로그 확인"
@@ -2492,7 +2500,10 @@ _RUN_TASKS = {
 # 같은 키로 동시에 호출돼 서로 실패한다(10-22 07:14 신용 버튼 → 09:02~09:15 '네트워크 실패' 146건, 키움 토큰 재발급은
 # 트레이더 토큰도 무효로 만들 수 있음). 이 시간엔 버튼을 막고 이유를 알려 준다.
 # [§96] market_grid·real_status 추가 — 키움 데이터키(=실서버 키)를 쓰는데, 같은 키로 본계좌 자동매매가 09:00·15:21 에 돈다
-_BROKER_TASKS = {"backfill", "supply_demand", "credit", "program", "after_market", "recheck", "market_grid", "real_status"}
+# [2026-12-07] ai_pipeline 추가 — 2단계 수집(run_backfill)이 KIS 모의 키로 수급을 부른다. 12-07 14:26 에 눌려
+#   15:05 손절·15:21 만기 매도와 겹칠 뻔했다(개별 '수급' 버튼은 막히는데 파이프라인 버튼은 열려 있던 구멍).
+_BROKER_TASKS = {"backfill", "supply_demand", "credit", "program", "after_market", "recheck", "market_grid", "real_status",
+                 "ai_pipeline"}
 _RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"}}   # [§96] 작업별 환경변수(본계좌 프로필)
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 
@@ -4407,7 +4418,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('recheck','데이터 재검증')">재검증</button>
         <button class="runbtn" title="백테스트용 보조 데이터(가격·외국인·기관 → 개인 순매수 → 공매도 → 신용) 빈 날만, 끝나면 텔레그램 보고 — 백테스트 탭의 '부족분 한 번에 수집'과 같음" onclick="pbtCollect('all')">보조데이터 부족분</button>
       </div>
-      <div style="color:#64748b;font-size:11px;margin:-2px 0 2px 78px">증권사 키를 쓰는 수집(전체·수급·신용/대차·프로그램매매·시간외·재검증)은 거래일 08:40~09:25·15:00~15:45 엔 막힙니다(자동매매와 키 충돌)</div>
+      <div style="color:#64748b;font-size:11px;margin:-2px 0 2px 78px">증권사 키를 쓰는 수집(전체·수급·신용/대차·프로그램매매·시간외·재검증·AI 파이프라인)은 거래일 08:40~09:25·15:00~15:45 엔 막힙니다(자동매매와 키 충돌)</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
         <span style="color:#8b949e;font-size:12px;min-width:72px">신호·매매</span>
         <button class="runbtn" data-sig="1" onclick="runTask('live_signal','키움 신호감지')">키움 신호</button>

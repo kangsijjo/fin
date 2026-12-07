@@ -48,6 +48,9 @@ def test_trade_window_blocks_broker_tasks_only(dash):
     assert dash._trade_window_block("credit", datetime(2026, 10, 26, 10, 0)) == ""
     assert dash._trade_window_block("macro", mon_0905) == "", "증권사 키 안 쓰는 수집은 언제나"
     assert dash._trade_window_block("credit", datetime(2026, 10, 25, 9, 5)) == "", "휴일은 막지 않음"
+    # [2026-12-07] AI 파이프라인도 2단계 수집이 KIS 키를 쓴다 — 매매 시간엔 막고, 그 밖엔 연다
+    assert dash._trade_window_block("ai_pipeline", datetime(2026, 12, 7, 15, 10))
+    assert dash._trade_window_block("ai_pipeline", datetime(2026, 12, 7, 14, 26)) == ""
 
 
 def test_date_placeholders_resolved_at_click_time(dash):
