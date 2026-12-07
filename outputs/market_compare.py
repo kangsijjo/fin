@@ -20,10 +20,11 @@ market_compare.py — 같은 전략을 코스닥 / 코스피 / 국내 전체(코
   python backfill_kospi_daily.py --start 20210101     # 코스피 일봉을 최신까지(멱등, 이어받기)
   python market_compare.py                           # 전 전략 × 3유니버스
   python market_compare.py --names gc_for3d,gc_for3d_mkt,rsi_reversal
-저장: results/market_compare_YYYYMMDD.csv
+저장: results/market_compare_YYYYMMDD.csv + results/market_compare_latest.json(대시보드 백테스트 탭이 읽음)
 """
 import argparse
 import gc
+import json
 import os
 import sys
 import time
@@ -150,7 +151,19 @@ def main():
     tmp = out + ".tmp"
     merged.to_csv(tmp, index=False, encoding="utf-8-sig")
     os.replace(tmp, out)
+    save_latest_json(merged, periods, unis, args.oos_years)
     print(f"\n저장: {out}  (총 {(time.time() - t0) / 60:.0f}분)")
+
+
+def save_latest_json(merged, periods, unis, oos_years, path=os.path.join("results", "market_compare_latest.json")):
+    """[2026-12-07] 대시보드 '국내 전체 확장 검증' 패널용 — NaN 은 null 로."""
+    doc = {"generated": datetime.now().strftime("%Y-%m-%d %H:%M"), "universes": unis, "oos_years": oos_years,
+           "periods": {u: {"start": v[0], "end": v[1], "n_codes": int(v[2])} for u, v in periods.items()},
+           "rows": json.loads(merged.to_json(orient="records", force_ascii=False))}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
 if __name__ == "__main__":

@@ -83,7 +83,7 @@ def test_perf_all_period_filter_by_entry_date(dash):
 
 def test_wiring_ui():
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert 'id="ch-perf"' in src and "function chPerfLoad" in src and "'ch-perf'];" in src
+    assert 'id="ch-perf"' in src and "function chPerfLoad" in src and "'ch-perf'," in src
     assert "function _useBadge" in src and "${_useBadge(r.used_elsewhere)}" in src and "${_useBadge(x.used_elsewhere)}" in src
     sr = open(os.path.join(HERE, "strategy_reco.py"), encoding="utf-8").read()
     assert '"slots": u.get("slots")' in sr

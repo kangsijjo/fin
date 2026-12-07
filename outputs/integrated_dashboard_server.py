@@ -2494,6 +2494,10 @@ _RUN_TASKS = {
                       "--since", "{SINCE30}", "--force"],                            # 프로그램매매(키움 ka90013) 30일 공백
     "foreign_ratio": [_STOCK_AI_PY, "foreign_ratio_collector.py", "--backfill"],     # 외국인 지분율(KRX) 미수집 날짜
     "news":          [_STOCK_AI_PY, "-m", "src.processor.news", "historical", "all"],  # 뉴스/공시(DART) 전 섹터
+    # ── [2026-12-07] 국내 전체(코스피+코스닥) 확장 검증 — 백테스트 탭 패널 ──
+    "kospi_backfill":  [_VENV_PYTHON, str(BASE / "backfill_kospi_daily.py"), "--start", "20180614"],  # 코스피 일봉(빈 날짜만, 1~1.5시간)
+    "market_compare":  [_VENV_PYTHON, str(BASE / "market_compare.py")],                # 전 전략 × 코스닥/코스피/전체(약 1시간)
+    "universe_replay": [_VENV_PYTHON, str(BASE / "universe_replay.py")],               # 6/30~ 계좌 규칙 재현(코스닥만 vs 전체)
 }
 
 # [2026-10-26 §77] 증권사 API 키를 쓰는 수집 — 매매가 도는 시간(장전 예열·09:00 매수·15:05 손절·15:21 만기)에 누르면
@@ -2506,6 +2510,10 @@ _BROKER_TASKS = {"backfill", "supply_demand", "credit", "program", "after_market
                  "ai_pipeline"}
 _RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"}}   # [§96] 작업별 환경변수(본계좌 프로필)
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
+# [2026-12-07] 국내 전체 확장 검증 작업 — 오래 걸리고(최대 1.5시간) KRX·메모리를 많이 쓴다. 거래일 08:30~18:45 엔
+#   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막고, 셋끼리도 동시에 돌리지 않는다.
+_HEAVY_TASKS = {"kospi_backfill", "market_compare", "universe_replay"}
+_HEAVY_WINDOW = ("0830", "1845")
 
 
 def _trade_window_block(task, now=None):
@@ -2523,6 +2531,23 @@ def _trade_window_block(task, now=None):
         if td and a <= hm < b:
             return (f"지금({now:%H:%M})은 자동매매가 증권사 API 를 쓰는 시간({a[:2]}:{a[2:]}~{b[:2]}:{b[2:]})이라 "
                     f"막았습니다 — 같은 키로 동시에 부르면 매매와 수집이 서로 실패합니다. 이 시간이 지난 뒤 다시 누르세요.")
+    return ""
+
+
+def _heavy_window_block(task, now=None):
+    """[2026-12-07] 국내 전체 확장 검증 작업이 거래일 낮(08:30~18:45)이면 막는 이유 문구, 아니면 ''."""
+    if task not in _HEAVY_TASKS:
+        return ""
+    now = now or datetime.now()
+    try:
+        from market_calendar import is_trading_day
+        td = is_trading_day(now)
+    except Exception:
+        td = now.weekday() < 5
+    a, b = _HEAVY_WINDOW
+    if td and a <= now.strftime("%H%M") < b:
+        return (f"지금({now:%H:%M})은 거래일 {a[:2]}:{a[2:]}~{b[:2]}:{b[2:]} — 수집·매매·18:30 신호 생성과 겹쳐 "
+                f"막았습니다(오래 걸리고 KRX·메모리를 많이 씀). {b[:2]}:{b[2:]} 이후나 휴일에 눌러 주세요.")
     return ""
 
 
@@ -2595,7 +2620,7 @@ def api_run(task):
 
     if task not in _RUN_TASKS:
         return jsonify({"ok": False, "msg": f"알 수 없는 작업: {task}"}), 400
-    _blk = _trade_window_block(task)
+    _blk = _trade_window_block(task) or _heavy_window_block(task)
     if _blk:
         return jsonify({"ok": False, "msg": _blk}), 423
 
@@ -2607,6 +2632,11 @@ def api_run(task):
     if prev is not None and prev.poll() is None:
         return jsonify({"ok": False,
                         "msg": f"{task} 이미 실행 중(PID {prev.pid}) — 완료 후 다시 시도"})
+    if task in _HEAVY_TASKS:                       # [2026-12-07] 셋 다 일봉 전체를 메모리에 올린다 — 한 번에 하나만
+        for other in _HEAVY_TASKS - {task}:
+            p = _RUN_PROCS.get(other)
+            if p is not None and p.poll() is None:
+                return jsonify({"ok": False, "msg": f"{other} 실행 중(PID {p.pid}) — 끝난 뒤 실행하세요"})
     if task in _AI_GROUP:
         for other in _AI_GROUP - {task}:
             p = _RUN_PROCS.get(other)
@@ -2632,6 +2662,56 @@ def api_run(task):
         return jsonify({"ok": True, "msg": f"시작됨 (PID {proc.pid}) → logs/run_{task}.log 에 기록"})
     except Exception as e:
         return jsonify({"ok": False, "msg": str(e)})
+
+
+# ── 9a. 국내 전체 확장 검증 (2026-12-07) ─────────────────────────────────────────
+KOSPI_DAILY = BASE / "macro_data" / "daily_kospi"
+
+
+def _read_json_safe(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8")) if Path(path).exists() else None
+    except Exception as e:
+        return {"error": f"{Path(path).name} 읽기 실패: {e}"}
+
+
+def _daily_range(folder):
+    """일봉 폴더의 (첫 날, 마지막 날, 일수) — 파일 이름만 본다."""
+    try:
+        ds = sorted(f[:8] for f in os.listdir(folder) if f[:8].isdigit() and f.endswith(".csv"))
+    except Exception:
+        ds = []
+    return {"first": ds[0] if ds else "", "last": ds[-1] if ds else "", "n": len(ds)}
+
+
+def get_universe_status():
+    """[2026-12-07] 백테스트 탭 '국내 전체 확장 검증' — 데이터 범위 · 작업 상태 · 최신 결과 2종."""
+    tasks = {}
+    for t in ("kospi_backfill", "market_compare", "universe_replay"):
+        p = _RUN_PROCS.get(t)
+        lp = BASE / "logs" / f"run_{t}.log"
+        tail = ""
+        if lp.exists():
+            try:
+                lines = [x for x in lp.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+                tail = "\n".join(lines[-3:])
+            except Exception:
+                pass
+        tasks[t] = {"running": p is not None and p.poll() is None, "pid": p.pid if p is not None else None,
+                    "log_tail": tail[-600:],
+                    "log_mtime": datetime.fromtimestamp(lp.stat().st_mtime).strftime("%m-%d %H:%M") if lp.exists() else "",
+                    "blocked": _heavy_window_block(t)}
+    return {"kospi": _daily_range(KOSPI_DAILY), "kosdaq": _daily_range(MACRO_DAILY), "tasks": tasks,
+            "compare": _read_json_safe(RESULTS_DIR / "market_compare_latest.json"),
+            "replay": _read_json_safe(RESULTS_DIR / "universe_replay_latest.json")}
+
+
+@app.route("/api/universe")
+def api_universe():
+    try:
+        return jsonify(get_universe_status())
+    except Exception as e:
+        return jsonify({"error": str(e)[:200]})
 
 
 # ── 9b. 기간 백테스트 테스트기 (2026-10-18) ─────────────────────────────────────
@@ -4263,6 +4343,48 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     <div id="pbt-res" style="margin-top:8px;overflow-x:auto"></div>
     <div id="pbt-luckbox" style="margin-top:10px"></div>
   </div>
+  <div class="section" id="uni-sec">
+    <h2>국내 전체 확장 검증 — 코스닥만 vs 코스피+코스닥 <span id="uni-meta" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
+    <div style="font-size:12px;color:#94a3b8;margin:4px 0 10px;line-height:1.6">
+      지금 매매 유니버스는 <b>코스닥만</b>입니다. 코스피까지 넓히기 전에 ① 코스피 일봉을 채우고 ② 전략마다 코스닥/코스피/전체 성적을 비교하고
+      ③ 지금 계좌 설정 그대로 <b>6/30부터 국내 전체로 매매했다면</b>을 재현합니다(매매에는 영향 없음).<br>
+      ⚠ 재현은 강도·AI 점수를 쓰지 않습니다(코스피엔 점수가 없음 → 두 유니버스 모두 거래대금 큰 순) · 손절은 종가 기준 · 왕복 0.33% — 실제 계좌 성적과 다를 수 있고, '유니버스 차이'를 보는 용도입니다.
+      버튼은 거래일 08:30~18:45 엔 막힙니다(수집·매매·신호 생성과 겹침).
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+      <button class="runbtn" onclick="uniRun('kospi_backfill','① 코스피 일봉 채우기',this)">① 코스피 일봉 채우기(1~1.5시간)</button>
+      <button class="runbtn" onclick="uniRun('market_compare','② 시장 비교',this)">② 시장 비교 — 전 전략(약 1시간)</button>
+      <button class="runbtn" style="background:#2563eb;color:#fff" onclick="uniRun('universe_replay','③ 6/30~ 계좌 재현',this)">③ 6/30~ 계좌 재현(10~20분)</button>
+      <button class="runbtn" onclick="uniLoad(true)">새로고침</button>
+      <span id="uni-run-status" style="font-size:12px"></span>
+    </div>
+    <div id="uni-data" style="font-size:12px;color:#cbd5e1;margin-bottom:6px"></div>
+    <div id="uni-tasks" style="font-size:12px;margin-bottom:10px"></div>
+    <h3 style="font-size:14px;color:#e2e8f0;margin:12px 0 6px">③ 6/30~ 계좌 재현 — 요약 <span id="uni-rep-meta" style="color:#64748b;font-size:11px;font-weight:400"></span></h3>
+    <div id="uni-sum" style="overflow-x:auto"></div>
+    <div id="uni-chart" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:10px;margin-top:8px"></div>
+    <details style="margin-top:10px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px 10px">
+      <summary style="cursor:pointer;font-size:13px;color:#cbd5e1">전략별 성적</summary>
+      <div id="uni-strat" style="margin-top:8px;overflow-x:auto"></div>
+    </details>
+    <details open style="margin-top:8px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px 10px">
+      <summary style="cursor:pointer;font-size:13px;color:#cbd5e1">매매내역 <span id="uni-tr-count" style="color:#64748b;font-size:12px"></span></summary>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0">
+        <select id="uni-f-acc" onchange="uniTrades()" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:3px 6px;font-size:12px"></select>
+        <select id="uni-f-uni" onchange="uniTrades()" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:3px 6px;font-size:12px"></select>
+        <select id="uni-f-mkt" onchange="uniTrades()" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:3px 6px;font-size:12px">
+          <option value="">시장 전체</option><option value="코스피">코스피</option><option value="코스닥">코스닥</option></select>
+        <input id="uni-f-q" oninput="uniTrades()" placeholder="종목·전략 검색" style="width:130px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:3px 6px;font-size:12px">
+      </div>
+      <div style="overflow-x:auto;max-height:520px;overflow-y:auto"><table><thead><tr>
+        <th>계좌</th><th>유니버스</th><th>시장</th><th>종목</th><th>전략</th><th class="r">매수일</th><th class="r">매수가</th><th class="r">수량</th>
+        <th class="r">매도일</th><th class="r">매도가</th><th>사유</th><th class="r">보유일</th><th class="r">수익률%</th><th class="r">손익(원)</th>
+      </tr></thead><tbody id="uni-trades-rows"><tr><td colspan="14" style="color:#8b949e;text-align:center">③ 계좌 재현을 돌리면 여기에 나옵니다</td></tr></tbody></table></div>
+    </details>
+    <h3 style="font-size:14px;color:#e2e8f0;margin:14px 0 6px">② 시장 비교 — 전략별 CAGR / MDD / 최근2년 CAGR (10칸 단독 자본 시뮬) <span id="uni-cmp-meta" style="color:#64748b;font-size:11px;font-weight:400"></span></h3>
+    <div style="overflow-x:auto"><table><thead><tr id="uni-cmp-head"></tr></thead>
+      <tbody id="uni-cmp-rows"><tr><td colspan="11" style="color:#8b949e;text-align:center">② 시장 비교를 돌리면 여기에 나옵니다</td></tr></tbody></table></div>
+  </div>
   <div class="section">
     <h2>&#xBC31;&#xD14C;&#xC2A4;&#xD2B8; &#xC694;&#xC57D; &mdash; <span id="bt-src" style="color:#58a6ff;font-weight:400"></span></h2>
     <div class="stats-row" id="bt-stats">
@@ -4521,6 +4643,7 @@ function showTab(id){
   document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','mock','real','strength','cutmon','backtest','aimodel','datalogs','intraday'][i]===id));
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.toggle('active',t.id==='tab-'+id));
   if(id==='backtest' && typeof pbtInit==='function') pbtInit();   // 기간 백테스트 테스트기(2026-10-18) — 처음 열 때 1회 로드
+  if(id==='backtest' && typeof uniLoad==='function') uniLoad();   // [2026-12-07] 국내 전체 확장 검증 — 열 때마다 새로
   if(id==='real' && typeof realLoad==='function') realLoad();     // [§96] 본계좌 — 열 때마다 새로
 }
 
@@ -5105,6 +5228,123 @@ function pbtExplain(name){
 const _pbtEsc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const _pbtD=s=>s?`${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}`:'';
 function _pbtCount(){ const n=document.querySelectorAll('#pbt-list input:checked').length; setTxt('pbt-count', `${n}개 선택`+(n>15?' · 많으면 수 분~수십 분':'')); }
+// ── [2026-12-07] 국내 전체 확장 검증(코스닥만 vs 코스피+코스닥) ───────────────────────────
+let _uni=null, _uniTimer=null;
+const _uniEsc=v=>String(v==null?'':v).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const _uniN=(v,d=1)=>(v==null||v===''||isNaN(Number(v)))?'-':Number(v).toFixed(d);
+const _uniC=v=>(v==null||isNaN(Number(v)))?'':(Number(v)>0?'color:#10b981':(Number(v)<0?'color:#ef4444':''));
+const _uniD=d=>d?String(d).replace(/^(\\d{4})(\\d{2})(\\d{2})$/,'$1-$2-$3'):'';
+const _UNI_TASK={kospi_backfill:'① 코스피 일봉',market_compare:'② 시장 비교',universe_replay:'③ 계좌 재현'};
+function uniRun(task,label,btn){
+  if(btn && !btn.dataset.armed){
+    btn.dataset.armed='1'; btn.dataset.orig=btn.textContent;
+    btn.textContent='한번 더 클릭=실행'; btn.style.background='#f59e0b'; btn.style.color='#0b0f19';
+    setTimeout(()=>{ if(btn.dataset.armed){ delete btn.dataset.armed; btn.textContent=btn.dataset.orig; btn.style.background=''; btn.style.color=''; } },3000);
+    return;
+  }
+  if(btn){ delete btn.dataset.armed; btn.textContent=btn.dataset.orig||btn.textContent; btn.style.background=''; btn.style.color=''; }
+  const el=document.getElementById('uni-run-status');
+  fetch('/api/run/'+task,{method:'POST',headers:{'X-Dashboard-Action':'1'}}).then(r=>r.json()).then(d=>{
+    if(el) el.innerHTML=`<span style="${d.ok?'color:#10b981':'color:#ef4444'}">[${_uniEsc(label)}] ${_uniEsc(d.msg||(d.ok?'시작됨':'실패'))}</span>`;
+    setTimeout(()=>uniLoad(true),1500);
+  }).catch(e=>{ if(el) el.innerHTML=`<span style="color:#ef4444">[${_uniEsc(label)}] 오류: ${_uniEsc(e.message)}</span>`; });
+}
+async function uniLoad(force){
+  try{ _uni=await fetch('/api/universe').then(r=>r.json()); }
+  catch(e){ setHtml('uni-data',`<span style="color:#ef4444">불러오기 실패: ${_uniEsc(e.message)}</span>`); return; }
+  if(_uni.error){ setHtml('uni-data',`<span style="color:#ef4444">${_uniEsc(_uni.error)}</span>`); return; }
+  const k=_uni.kospi||{}, q=_uni.kosdaq||{};
+  const behind=k.last && q.last && k.last<q.last;
+  setHtml('uni-data',`일봉 — 코스닥 ${_uniD(q.first)} ~ ${_uniD(q.last)} (${(q.n||0).toLocaleString()}일) · 코스피 `+
+    (k.n?`${_uniD(k.first)} ~ ${_uniD(k.last)} (${k.n.toLocaleString()}일)`:'<b style="color:#ef4444">없음</b>')+
+    (behind?` <b style="color:#f59e0b">— 코스피가 ${_uniD(k.last)} 에서 멈춤: ① 먼저</b>`:'')+
+    (k.first && q.first && k.first>q.first?` <span style="color:#94a3b8">(코스피 시작이 코스닥보다 늦음 — ① 은 2018-06-14 부터 채움)</span>`:''));
+  const T=_uni.tasks||{}; let anyRun=false;
+  setHtml('uni-tasks',Object.keys(_UNI_TASK).map(t=>{
+    const x=T[t]||{}; if(x.running) anyRun=true;
+    const st=x.running?`<span style="color:#38bdf8">⏳ 진행 중(PID ${x.pid})</span>`:(x.log_mtime?`<span style="color:#94a3b8">마지막 실행 ${_uniEsc(x.log_mtime)}</span>`:'<span style="color:#64748b">실행 기록 없음</span>');
+    const tail=x.log_tail?`<div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:#64748b;white-space:pre-wrap;margin:2px 0 4px 14px">${_uniEsc(x.log_tail)}</div>`:'';
+    return `<div><b>${_UNI_TASK[t]}</b> ${st}${x.blocked&&!x.running?' <span style="color:#f59e0b">· 지금은 막힘(거래일 08:30~18:45)</span>':''}${tail}</div>`;
+  }).join(''));
+  uniReplay(); uniCompare();
+  clearTimeout(_uniTimer);
+  if(anyRun) _uniTimer=setTimeout(()=>uniLoad(true),10000);   // 도는 동안만 10초마다
+}
+function uniReplay(){
+  const R=_uni&&_uni.replay;
+  if(!R||R.error||!(R.summary||[]).length){
+    setHtml('uni-sum',`<div style="color:#8b949e;font-size:12px">${R&&R.error?_uniEsc(R.error):'아직 결과 없음 — ③ 6/30~ 계좌 재현을 누르세요'}</div>`);
+    setHtml('uni-chart',''); setHtml('uni-strat',''); setHtml('uni-rep-meta',''); return;
+  }
+  const ld=R.last_dates||{}; const lv=Object.values(ld);
+  setHtml('uni-rep-meta',`— ${_uniEsc(R.generated)} 계산 · ${_uniD(R.start)}~ · 시작 ${Number(R.capital||0).toLocaleString()}원 · ${_uniEsc(R.note||'')}`+
+    (new Set(lv).size>1?' <b style="color:#f59e0b">· 유니버스 끝 날짜가 다름(코스피 일봉 부족)</b>':''));
+  const S=R.summary;
+  setHtml('uni-sum',`<table><thead><tr><th>계좌</th><th>유니버스</th><th class="r">최종자산</th><th class="r">수익률%</th><th class="r">MDD%</th>
+    <th class="r">청산 매매</th><th class="r">승률%</th><th class="r">평균수익%</th><th class="r">보유중</th><th class="r">코스피</th><th class="r">코스닥</th></tr></thead><tbody>`+
+    S.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td>${_uniEsc(r['유니버스'])}</td><td class="r">${Number(r['최종자산']||0).toLocaleString()}</td>
+      <td class="r" style="${_uniC(r['수익률%'])}">${_uniN(r['수익률%'],2)}</td><td class="r" style="color:#ef4444">${_uniN(r['MDD%'],2)}</td>
+      <td class="r">${r['청산 매매']??'-'}</td><td class="r">${_uniN(r['승률%'])}</td><td class="r" style="${_uniC(r['평균수익%'])}">${_uniN(r['평균수익%'],2)}</td>
+      <td class="r">${r['보유중']??'-'}</td><td class="r">${r['코스피 매매']??'-'}</td><td class="r">${r['코스닥 매매']??'-'}</td></tr>`).join('')+'</tbody></table>');
+  // 계좌별 자산 곡선 — 코스닥만(파랑) vs 국내 전체(초록)
+  const E=R.equity||[]; const accs=[...new Set(E.map(e=>e['계좌']))];
+  const COL={'코스닥만':'#60a5fa','국내 전체':'#10b981'};
+  setHtml('uni-chart',accs.map(a=>{
+    const rows=E.filter(e=>e['계좌']===a); const unis=[...new Set(rows.map(e=>e['유니버스']))];
+    const dates=[...new Set(rows.map(e=>e['날짜']))].sort(); if(dates.length<2) return '';
+    const vals=rows.map(e=>Number(e['총자산'])); const lo=Math.min(...vals), hi=Math.max(...vals), span=(hi-lo)||1;
+    const W=320,H=130,P=6, X=i=>P+i*(W-2*P)/(dates.length-1), Y=v=>H-P-(v-lo)*(H-2*P)/span;
+    const di=Object.fromEntries(dates.map((d,i)=>[d,i]));
+    const lines=unis.map(u=>{ const pts=rows.filter(e=>e['유니버스']===u).map(e=>`${X(di[e['날짜']]).toFixed(1)},${Y(Number(e['총자산'])).toFixed(1)}`).join(' ');
+      return `<polyline fill="none" stroke="${COL[u]||'#eab308'}" stroke-width="1.6" points="${pts}"/>`; }).join('');
+    const base=Number(R.capital||0); const yb=(base>=lo&&base<=hi)?`<line x1="${P}" x2="${W-P}" y1="${Y(base).toFixed(1)}" y2="${Y(base).toFixed(1)}" stroke="#334155" stroke-dasharray="3,3"/>`:'';
+    const leg=unis.map(u=>{ const last=rows.filter(e=>e['유니버스']===u).slice(-1)[0]; const r=last?(Number(last['총자산'])/base-1)*100:0;
+      return `<span style="color:${COL[u]||'#eab308'}">● ${_uniEsc(u)} ${r>=0?'+':''}${r.toFixed(1)}%</span>`; }).join(' &nbsp;');
+    return `<div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px"><div style="font-size:12px;color:#cbd5e1;margin-bottom:4px"><b>${_uniEsc(a)}</b> &nbsp;${leg}</div>
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">${yb}${lines}</svg>
+      <div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b"><span>${_uniD(dates[0])}</span><span>${_uniD(dates[dates.length-1])}</span></div></div>`;
+  }).join(''));
+  const B=R.by_strategy||[];
+  setHtml('uni-strat',B.length?`<table><thead><tr><th>계좌</th><th>유니버스</th><th>전략</th><th class="r">매매</th><th class="r">승률%</th><th class="r">평균수익%</th><th class="r">손익합(원)</th><th class="r">코스피 매매</th></tr></thead><tbody>`+
+    B.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td>${_uniEsc(r['유니버스'])}</td><td>${_uniEsc(r['전략'])}</td><td class="r">${r['매매']}</td><td class="r">${_uniN(r['승률%'])}</td>
+      <td class="r" style="${_uniC(r['평균수익%'])}">${_uniN(r['평균수익%'],2)}</td><td class="r" style="${_uniC(r['손익합(원)'])}">${Number(r['손익합(원)']||0).toLocaleString()}</td><td class="r">${r['코스피 매매']??0}</td></tr>`).join('')+'</tbody></table>'
+    :'<div style="color:#8b949e;font-size:12px">매매 없음</div>');
+  const tr=R.trades||[];
+  const fill=(id,lab,vals)=>{ const el=document.getElementById(id); if(!el) return; const cur=el.value;
+    el.innerHTML=`<option value="">${lab} 전체</option>`+vals.map(v=>`<option value="${_uniEsc(v)}">${_uniEsc(v)}</option>`).join(''); el.value=vals.includes(cur)?cur:''; };
+  fill('uni-f-acc','계좌',[...new Set(tr.map(t=>t['계좌']))]);
+  fill('uni-f-uni','유니버스',[...new Set(tr.map(t=>t['유니버스']))]);
+  uniTrades();
+}
+function uniTrades(){
+  const tr=((_uni&&_uni.replay&&_uni.replay.trades)||[]);
+  const fa=(document.getElementById('uni-f-acc')||{}).value||'', fu=(document.getElementById('uni-f-uni')||{}).value||'';
+  const fm=(document.getElementById('uni-f-mkt')||{}).value||'', fq=((document.getElementById('uni-f-q')||{}).value||'').trim().toLowerCase();
+  const rows=tr.filter(t=>(!fa||t['계좌']===fa)&&(!fu||t['유니버스']===fu)&&(!fm||t['시장']===fm)&&
+    (!fq||`${t['종목명']||''} ${t['종목코드']||''} ${t['전략']||''}`.toLowerCase().includes(fq)));
+  setHtml('uni-tr-count',`${rows.length.toLocaleString()} / ${tr.length.toLocaleString()}건`);
+  if(!tr.length) return;
+  setHtml('uni-trades-rows',rows.map(t=>`<tr><td>${_uniEsc(t['계좌'])}</td><td>${_uniEsc(t['유니버스'])}</td>
+    <td style="${t['시장']==='코스피'?'color:#f472b6':'color:#93c5fd'}">${_uniEsc(t['시장'])}</td>
+    <td>${_uniEsc(t['종목명']||'')} <span style="color:#64748b">${_uniEsc(t['종목코드'])}</span></td><td>${_uniEsc(t['전략'])}</td>
+    <td class="r">${_uniD(t['매수일'])}</td><td class="r">${Number(t['매수가']||0).toLocaleString()}</td><td class="r">${t['수량']}</td>
+    <td class="r">${_uniD(t['매도일'])||'-'}</td><td class="r">${Number(t['매도가']||0).toLocaleString()}</td><td>${_uniEsc(t['청산사유'])}</td>
+    <td class="r">${t['보유일']}</td><td class="r" style="${_uniC(t['수익률%'])}" data-v="${t['수익률%']}">${_uniN(t['수익률%'],2)}</td>
+    <td class="r" style="${_uniC(t['손익(원)'])}" data-v="${t['손익(원)']}">${Number(t['손익(원)']||0).toLocaleString()}</td></tr>`).join('')||
+    '<tr><td colspan="14" style="color:#8b949e;text-align:center">조건에 맞는 매매 없음</td></tr>');
+}
+function uniCompare(){
+  const C=_uni&&_uni.compare;
+  if(!C||C.error||!(C.rows||[]).length){ setHtml('uni-cmp-meta',C&&C.error?_uniEsc(C.error):''); return; }
+  const U=C.universes||['kosdaq','kospi','all']; const L={kosdaq:'코스닥',kospi:'코스피',all:'전체'};
+  const P=C.periods||{}; const p0=P[U[0]]||{};
+  setHtml('uni-cmp-meta',`— ${_uniEsc(C.generated)} 계산 · ${_uniD(p0.start)} ~ ${_uniD(p0.end)} · 종목 수 `+U.map(u=>`${L[u]} ${(P[u]||{}).n_codes||'-'}`).join(' / '));
+  setHtml('uni-cmp-head',`<th>전략</th><th>사용처</th>`+U.map(u=>`<th class="r">${L[u]} CAGR</th><th class="r">MDD</th><th class="r">최근2년</th>`).join(''));
+  setHtml('uni-cmp-rows',C.rows.map(r=>`<tr><td>${r.live?'★ ':''}${_uniEsc(r.strategy)}</td><td style="color:#94a3b8;font-size:12px">${_uniEsc(r.live||'')}</td>`+
+    U.map(u=>`<td class="r" style="${_uniC(r[u+'_real_cagr_pct'])}">${_uniN(r[u+'_real_cagr_pct'])}</td><td class="r" style="color:#ef4444">${_uniN(r[u+'_real_mdd_pct'])}</td>
+      <td class="r" style="${_uniC(r[u+'_oos_cagr_pct'])}">${_uniN(r[u+'_oos_cagr_pct'])}</td>`).join('')+'</tr>').join(''));
+}
+
 async function pbtInit(){
   _pbtTipInit();
   if(_pbtMeta) return;
@@ -5788,7 +6028,7 @@ const SORTABLE_TBODIES = [
   'sfull-rows',                     // [§95] 백테스트: 전체 전략 과거 백테스트
   'dl-files',                       // 데이터+로그: 파일 목록
 ];
-const DYN_SORT_TBODIES = ['ap-trades-ai','ap-trades-strength','pbt-res-rows','ch-perf'];   // [§95] 나중에 그려지는 표(정렬만) · [§98] 천억이 전략별 성과
+const DYN_SORT_TBODIES = ['ap-trades-ai','ap-trades-strength','pbt-res-rows','ch-perf','uni-trades-rows','uni-cmp-rows'];   // [§95] 나중에 그려지는 표(정렬만) · [§98] 천억이 전략별 성과
 const _tblSort = {};      // tbodyId -> {idx, asc}
 const _tblFilter = {};    // tbodyId -> 소문자 검색어
 let _tblSorting = false;

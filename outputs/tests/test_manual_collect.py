@@ -84,3 +84,62 @@ def test_scheduler_restart_stops_old_copy_first():
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
     body = src[src.index('if task == "scheduler_restart":'):src.index('if task not in _RUN_TASKS:')]
     assert "start_scheduler.bat" in body and "run_scheduler.bat\"" not in body
+
+
+# ── [2026-12-07] 국내 전체 확장 검증 패널(백테스트 탭) ──────────────────────────────────
+HEAVY = ("kospi_backfill", "market_compare", "universe_replay")
+
+
+def test_universe_tasks_registered_and_scripts_exist(dash):
+    for t in HEAVY:
+        assert t in dash._RUN_TASKS and t in dash._HEAVY_TASKS, t
+        script = dash._RUN_TASKS[t][1]
+        assert os.path.exists(os.path.join(HERE, os.path.basename(script))), script
+    assert dash._RUN_TASKS["kospi_backfill"][-2:] == ["--start", "20180614"], "코스닥 데이터 시작일과 맞춘다"
+
+
+def test_universe_tasks_blocked_in_trading_daytime(dash):
+    mon = datetime(2026, 12, 7)                                   # 월요일(거래일)
+    assert dash._heavy_window_block("market_compare", mon.replace(hour=10))
+    assert dash._heavy_window_block("universe_replay", mon.replace(hour=18, minute=40)), "18:30 신호 생성과 겹침"
+    assert dash._heavy_window_block("kospi_backfill", mon.replace(hour=19)) == ""
+    assert dash._heavy_window_block("market_compare", datetime(2026, 12, 6, 10)) == "", "휴일은 막지 않음"
+    assert dash._heavy_window_block("strategy_full", mon.replace(hour=10)) == "", "다른 작업엔 영향 없음"
+
+
+def test_universe_api_reads_latest_results(dash, tmp_path, monkeypatch):
+    import json
+    res, kospi, kosdaq = tmp_path / "results", tmp_path / "kospi", tmp_path / "kosdaq"
+    for p in (res, kospi, kosdaq):
+        p.mkdir()
+    for d in ("20180614", "20261204"):
+        (kospi / f"{d}.csv").write_text("code\n", encoding="utf-8")
+    (kosdaq / "20261207.csv").write_text("code\n", encoding="utf-8")
+    (res / "universe_replay_latest.json").write_text(json.dumps({"summary": [{"계좌": "KIS 안D"}], "trades": []},
+                                                                ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(dash, "RESULTS_DIR", res)
+    monkeypatch.setattr(dash, "KOSPI_DAILY", kospi)
+    monkeypatch.setattr(dash, "MACRO_DAILY", kosdaq)
+    r = dash.app.test_client().get("/api/universe").get_json()
+    assert r["kospi"] == {"first": "20180614", "last": "20261204", "n": 2}
+    assert r["kosdaq"]["last"] == "20261207"
+    assert r["replay"]["summary"][0]["계좌"] == "KIS 안D" and r["compare"] is None
+    assert set(r["tasks"]) == set(HEAVY)
+
+
+def test_universe_panel_wired():
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    for t in HEAVY:
+        assert f"uniRun('{t}'" in src, t
+    assert "id=\"uni-sec\"" in src and "uniLoad();" in src and "'uni-trades-rows'" in src
+
+
+def test_universe_scripts_write_json_with_null_for_nan(tmp_path):
+    import json
+    import pandas as pd
+    import market_compare as MC
+    p = tmp_path / "mc.json"
+    MC.save_latest_json(pd.DataFrame([{"strategy": "x", "live": "", "kosdaq_real_cagr_pct": float("nan")}]),
+                        {"kosdaq": ("20180614", "20261204", 1800)}, ["kosdaq"], 2.0, path=str(p))
+    d = json.loads(p.read_text(encoding="utf-8"))
+    assert d["rows"][0]["kosdaq_real_cagr_pct"] is None and d["periods"]["kosdaq"]["n_codes"] == 1800
