@@ -34,7 +34,9 @@ def dash(tmp_path, monkeypatch):
     import real_account as RA
     import virtual_config as VC
     monkeypatch.setattr(d, "REAL_DIR", tmp_path / "real")
+    monkeypatch.setattr(d, "RESULTS_DIR", tmp_path / "results")      # 재현 결과는 테스트마다 따로(2026-12-07)
     (tmp_path / "real").mkdir()
+    (tmp_path / "results").mkdir()
     (tmp_path / "real" / "dryrun_20261105.csv").write_text(
         "time,side,code,name,strategy,qty,price,msg\n09:00:01,buy,000001,a,gc_for3d,1,100,x\n"
         "09:00:02,tp_sell,000001,a,gc_for3d,1,110,x\n", encoding="utf-8-sig")
@@ -78,7 +80,7 @@ def test_perf_all_period_filter_by_entry_date(dash):
     with dash.app.test_client() as c:
         j = c.get("/api/strategy_perf_all?from=20261101", environ_base=LOCAL).get_json()
     assert j["ok"] and j["from"] == "20261101" and [p["key"] for p in j["places"]] == \
-        ["kiwoom", "kis", "kiwoom_real", "ai", "strength"]
+        ["kiwoom", "kis", "kiwoom_real", "ai", "strength", "replay_kosdaq", "replay_all"]
 
 
 def test_wiring_ui():
@@ -87,3 +89,45 @@ def test_wiring_ui():
     assert "function _useBadge" in src and "${_useBadge(r.used_elsewhere)}" in src and "${_useBadge(x.used_elsewhere)}" in src
     sr = open(os.path.join(HERE, "strategy_reco.py"), encoding="utf-8").read()
     assert '"slots": u.get("slots")' in sr
+
+
+# ── [2026-12-07] 재현 2칸 + 전략 클릭 매매내역 ───────────────────────────────────────────
+def _replay(dash, tmp_path):
+    import json
+    t = lambda uni, code, bd, pct, pnl, why: {"계좌": "KIS 안D", "유니버스": uni, "전략": "gc_for3d", "종목코드": code,  # noqa: E731
+                                            "종목명": "x", "시장": "코스피" if code == "005930" else "코스닥", "매수일": bd,
+                                            "매수가": 1000, "수량": 10, "매도일": "" if why == "보유중(평가)" else "20261120",
+                                            "매도가": 1100, "청산사유": why, "보유일": 15, "수익률%": pct, "손익(원)": pnl}
+    (tmp_path / "results" / "universe_replay_latest.json").write_text(json.dumps({"generated": "2026-12-07 23:00", "trades": [
+        t("국내 전체", "005930", "20260801", 9.67, 967, "만기"), t("국내 전체", "000004", "20261203", -1.0, -100, "보유중(평가)"),
+        t("코스닥만", "000005", "20260805", -5.0, -500, "손절(-26%)")]}, ensure_ascii=False), encoding="utf-8")
+
+
+def test_perf_all_replay_places_not_in_total(dash, tmp_path):
+    _replay(dash, tmp_path)
+    r = dash.get_strategy_perf_all()
+    g = {x["engine"]: x for x in r["rows"]}["gc_for3d"]
+    assert g["cells"]["replay_all"]["n"] == 1 and g["cells"]["replay_all"]["open_n"] == 1
+    assert g["cells"]["replay_kosdaq"]["n"] == 1 and g["cells"]["replay_kosdaq"]["avg_pct"] == -5.0
+    assert g["total"]["n"] == 1, "재현(가정 매매)은 실제·가상 합계에 넣지 않는다"
+    assert "3계좌 합" in {p["key"]: p["note"] for p in r["places"]}["replay_all"]
+
+
+def test_perf_all_trades_for_lists_every_place(dash, tmp_path):
+    _replay(dash, tmp_path)
+    with dash.app.test_client() as c:
+        j = c.get("/api/strategy_perf_all?trades=gc_for3d", environ_base=LOCAL).get_json()
+    places = [t["place"] for t in j["trades"]]
+    assert j["engine"] == "gc_for3d" and set(places) == {"ai", "replay_all", "replay_kosdaq"}
+    assert j["trades"][0]["buy_date"] == "20261203" and j["trades"][0]["status"] == "보유중", "최근 진입 먼저"
+    kp = [t for t in j["trades"] if t.get("market") == "코스피"][0]
+    assert kp["account"] == "KIS 안D" and kp["pct"] == 9.67
+    k = dash.get_strategy_perf_all(trades_for="high_500d_filt")       # 라이브 별칭으로 불러도 엔진으로 맞춤
+    assert k["engine"] == "star_high_500d_20" and {t["status"] for t in k["trades"]} >= {"보유중"}
+    assert "trades" not in dash.get_strategy_perf_all(), "평소 표 요청엔 목록을 안 싣는다"
+
+
+def test_wiring_trade_dropdown():
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert "function chPerfToggle" in src and "chPerfToggle(this.closest('tr').dataset.eng)" in src
+    assert "&trades=${encodeURIComponent(eng)}" in src and "d.dataset.detailOf" in src, "정렬 뒤에도 펼침 행 유지"

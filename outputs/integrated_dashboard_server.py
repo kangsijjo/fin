@@ -3532,7 +3532,9 @@ def _sweep_advice(sw, engine, place, fam):
 
 
 _PERF_PLACES = (("kiwoom", "키움 모의"), ("kis", "KIS 모의"), ("kiwoom_real", "본계좌"),
-                ("ai", "AI 가상"), ("strength", "강도 가상"))
+                ("ai", "AI 가상"), ("strength", "강도 가상"),
+                ("replay_kosdaq", "재현·코스닥만"), ("replay_all", "재현·국내 전체"))   # [2026-12-07] universe_replay 결과
+_REPLAY_PLACES = {"코스닥만": "replay_kosdaq", "국내 전체": "replay_all"}
 
 
 def _perf_cell():
@@ -3546,8 +3548,10 @@ def _perf_out(c):
             "open_n": c["open_n"], "open_avg_pct": round(c["open_sum"] / k, 2) if k else None}
 
 
-def get_strategy_perf_all(date_from="", date_to=""):
+def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
     """[§98] 전략 × 매매처 성과 — 진입일이 [date_from, date_to] 인 매매만(빈칸 = 전체).
+    [2026-12-07] 재현 2칸(universe_replay_latest.json — 3계좌 합, 가정 매매라 '합계'엔 안 넣음) ·
+    trades_for=엔진 이름이면 그 전략의 매매 한 줄씩(모든 매매처)도 'trades' 로 돌려준다(천억이 탭 펼침 목록).
     모의·본계좌: 주문 로그 FIFO 왕복 매매, 수익률·손익은 매매비용(수수료·거래세) 뺀 값(_net_pnl — 가상매매와 같은 기준).
     보유: 지금 잔고(비용 뺀 평가 %), 본계좌는 프로그램이 산 종목만. 가상: ai_paper_result.json(비용 0.33% 뺀 값).
     전략 이름은 엔진 이름으로 맞춘다(라이브 별칭 → 엔진)."""
@@ -3556,10 +3560,18 @@ def get_strategy_perf_all(date_from="", date_to=""):
     hi = str(date_to or "").replace("-", "")[:8]
     inr = lambda d: bool(d) and (not lo or str(d)[:8] >= lo) and (not hi or str(d)[:8] <= hi)   # noqa: E731
     cells, notes = {}, {}
+    want = (LC.engine_name(str(trades_for).strip()) or str(trades_for).strip()) if trades_for else ""
+    items = []
+
+    def eng_of(s):
+        return LC.engine_name(str(s or "").strip()) or "기타"
 
     def cell(eng, pl):
-        e = LC.engine_name(str(eng or "").strip()) or "기타"
-        return cells.setdefault(e, {}).setdefault(pl, _perf_cell())
+        return cells.setdefault(eng_of(eng), {}).setdefault(pl, _perf_cell())
+
+    def item(pl, eng, **kw):
+        if want and eng_of(eng) == want:
+            items.append(dict({"place": pl}, **kw))
 
     def from_account(pl, data, bot_only=False):
         for t in data.get("trades") or []:
@@ -3573,6 +3585,19 @@ def get_strategy_perf_all(date_from="", date_to=""):
             c["wins"] += 1 if r["net"] > 0 else 0
             c["sum_pct"] += r["pct"]
             c["pnl"] += r["net"]
+            item(pl, t.get("strategy"), code=t.get("code", ""), name=t.get("name", ""), buy_date=t.get("buy_date"),
+                 buy_price=t.get("buy_price"), qty=t.get("qty"), sell_date=t.get("sell_date"),
+                 sell_price=t.get("sell_price"), pct=round(r["pct"], 2), pnl=int(r["net"]),
+                 status=t.get("reason") or "청산")
+        if want:                                 # 보유 중인 로트(주문 로그) — 평가 %는 잔고에서
+            pp = {str(p.get("code", "")).zfill(6): p.get("pnl_pct") for p in data.get("positions") or [] if p.get("code")}
+            for t in data.get("trades") or []:
+                if not t.get("open") or ((lo or hi) and not inr(t.get("buy_date"))):
+                    continue
+                item(pl, t.get("strategy"), code=t.get("code", ""), name=t.get("name", ""),
+                     buy_date=t.get("buy_date"), buy_price=t.get("buy_price"), qty=t.get("qty"),
+                     sell_date="", sell_price="", pct=pp.get(str(t.get("code", "")).zfill(6)), pnl="",
+                     status="보유중")
         for p in data.get("positions") or []:
             if bot_only and not p.get("bot"):
                 continue
@@ -3623,6 +3648,10 @@ def get_strategy_perf_all(date_from="", date_to=""):
             c["wins"] += 1 if v > 0 else 0
             c["sum_pct"] += v
             c["pnl"] += int(float(t.get("pnl") or 0))
+            item(pl, t.get("strategy"), code=t.get("code", ""), name=t.get("name", ""), buy_date=t.get("entry_date"),
+                 buy_price=t.get("entry_px"), qty=t.get("qty", ""), sell_date=t.get("exit_date"),
+                 sell_price=t.get("exit_px"), pct=round(v, 2), pnl=int(float(t.get("pnl") or 0)),
+                 status=t.get("reason") or "청산")
         for p in P.get("positions") or []:
             if (lo or hi) and not inr(p.get("entry_date")):
                 continue
@@ -3630,6 +3659,44 @@ def get_strategy_perf_all(date_from="", date_to=""):
             c["open_n"] += 1
             if p.get("pnl_pct") is not None:
                 c["open_sum"] += float(p["pnl_pct"]); c["open_k"] += 1
+            item(pl, p.get("strategy"), code=p.get("code", ""), name=p.get("name", ""), buy_date=p.get("entry_date"),
+                 buy_price=p.get("entry_px", ""), qty=p.get("qty", ""), sell_date="", sell_price="",
+                 pct=p.get("pnl_pct"), pnl="", status="보유중")
+    # [2026-12-07] 6/30~ 계좌 규칙 재현(universe_replay) — 3계좌 합, 코스닥만 / 국내 전체
+    rp = None
+    try:
+        f = RESULTS_DIR / "universe_replay_latest.json"
+        rp = json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    except Exception as e:
+        notes["replay_all"] = notes["replay_kosdaq"] = f"읽기 실패: {type(e).__name__}"
+    for t in (rp or {}).get("trades") or []:
+        pl = _REPLAY_PLACES.get(t.get("유니버스"))
+        if not pl or not inr(t.get("매수일")):
+            continue
+        try:
+            v = float(t.get("수익률%"))
+        except (TypeError, ValueError):
+            continue
+        c = cell(t.get("전략"), pl)
+        opened = t.get("청산사유") == "보유중(평가)"
+        if opened:
+            c["open_n"] += 1; c["open_sum"] += v; c["open_k"] += 1
+        else:
+            c["n"] += 1
+            c["wins"] += 1 if v > 0 else 0
+            c["sum_pct"] += v
+            c["pnl"] += int(float(t.get("손익(원)") or 0))
+        item(pl, t.get("전략"), code=t.get("종목코드", ""), name=t.get("종목명", ""), buy_date=t.get("매수일"),
+             buy_price=t.get("매수가"), qty=t.get("수량"), sell_date=t.get("매도일") or "",
+             sell_price=t.get("매도가") if not opened else "", pct=v,
+             pnl=int(float(t.get("손익(원)") or 0)), status=("보유중" if opened else t.get("청산사유") or "청산"),
+             account=t.get("계좌", ""), market=t.get("시장", ""))
+    if rp:
+        nt = f"6/30~ 지금 설정 재현({rp.get('generated', '')}) · 3계좌 합 · 강도/AI 미사용 — 가정 매매라 합계 제외"
+    else:
+        nt = "아직 없음 — 백테스트 탭 ③ 계좌 재현"
+    notes.setdefault("replay_kosdaq", nt)
+    notes.setdefault("replay_all", nt)
     if ap:
         notes.setdefault("ai", f"가상(1천만원·{ap.get('start', '')}~, 갱신 {ap.get('updated', '')})")
         notes.setdefault("strength", notes["ai"])
@@ -3642,21 +3709,29 @@ def get_strategy_perf_all(date_from="", date_to=""):
     for e in sorted(set(cells) | set(usage)):
         cs = {pl: dict(_perf_out(c), **({"dry": c["dry"]} if c.get("dry") else {})) for pl, c in cells.get(e, {}).items()}
         tot = _perf_cell()
-        for c in cells.get(e, {}).values():
+        for pl, c in cells.get(e, {}).items():
+            if pl.startswith("replay_"):          # 재현은 가정 매매 — 실제·가상 매매 합계에 섞지 않는다
+                continue
             for k in ("n", "wins", "sum_pct", "pnl", "open_n", "open_sum", "open_k"):
                 tot[k] += c[k]
         rows.append({"engine": e, "cells": cs, "total": _perf_out(tot),
                      "uses": [{"place": u["place"], "label": u["label"], "slots": u.get("slots")} for u in usage.get(e, [])]})
     rows.sort(key=lambda r: (-(r["total"]["n"] + r["total"]["open_n"]), r["engine"]))
-    return {"places": [{"key": k, "label": lab, "note": notes.get(k, "")} for k, lab in _PERF_PLACES],
-            "rows": rows, "from": lo, "to": hi}
+    out = {"places": [{"key": k, "label": lab, "note": notes.get(k, "")} for k, lab in _PERF_PLACES],
+           "rows": rows, "from": lo, "to": hi}
+    if want:
+        items.sort(key=lambda x: (str(x.get("buy_date") or ""), str(x.get("sell_date") or "99999999")), reverse=True)
+        out["trades"] = items
+        out["engine"] = want
+    return out
 
 
 @app.route("/api/strategy_perf_all")
 def api_strategy_perf_all():
-    """[§98] 읽기 전용 — 천억이 탭 '전략별 성과(모든 매매)'."""
+    """[§98] 읽기 전용 — 천억이 탭 '전략별 성과(모든 매매)'. ?trades=엔진 이면 그 전략 매매 목록도(2026-12-07)."""
     try:
-        return jsonify({"ok": True, **get_strategy_perf_all(request.args.get("from", ""), request.args.get("to", ""))})
+        return jsonify({"ok": True, **get_strategy_perf_all(request.args.get("from", ""), request.args.get("to", ""),
+                                                            request.args.get("trades", ""))})
     except Exception as e:
         return jsonify({"ok": False, "msg": f"{type(e).__name__}: {str(e)[:200]}"})
 
@@ -4037,7 +4112,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </div>
     <div style="overflow-x:auto"><table style="font-size:12px"><thead id="chp-head"></thead>
       <tbody id="ch-perf"><tr><td style="color:#8b949e;text-align:center">불러오는 중…</td></tr></tbody></table></div>
-    <div style="font-size:11px;color:#64748b;margin-top:4px">칸 = 완료 건수 · 승률 · 평균 수익률(매매비용 뺀 값) / 손익(원) / 보유 수(평균 평가 %). 모의·본계좌는 실제 체결가 기준(FIFO), 가상은 1천만원 가상 계좌라 손익(원) 크기는 계좌끼리 비교하지 마세요 — 비교는 수익률로. 📍 = 지금 그 전략을 쓰는 곳.</div>
+    <div style="font-size:11px;color:#64748b;margin-top:4px">칸 = 완료 건수 · 승률 · 평균 수익률(매매비용 뺀 값) / 손익(원) / 보유 수(평균 평가 %). 모의·본계좌는 실제 체결가 기준(FIFO), 가상은 1천만원 가상 계좌라 손익(원) 크기는 계좌끼리 비교하지 마세요 — 비교는 수익률로. 📍 = 지금 그 전략을 쓰는 곳. <b>재현</b> 2칸 = 백테스트 탭 ③(6/30~ 지금 설정·3계좌 합·강도/AI 미사용) 가정 매매라 합계엔 안 넣음. <b>전략 이름 클릭</b> = 모든 매매처 매매내역 펼치기.</div>
   </div>
   <div class="section">
     <h2>&#xB204;&#xC801; &#xC131;&#xACFC; (trades_history_v3.csv)</h2>
@@ -4697,12 +4772,60 @@ async function chPerfLoad(){
   const rows=d.rows||[];
   setHtml('ch-perf',rows.length?rows.map(r=>{
     const uses=(r.uses||[]).map(u=>E(u.label)+(u.slots!=null&&u.slots!==''?' '+E(u.slots)+(typeof u.slots==='number'?'칸':''):'')).join(' · ');
-    return `<tr><td style="font-weight:600">${E(r.engine)}</td>
+    return `<tr data-eng="${E(r.engine)}"><td style="font-weight:600;cursor:pointer;white-space:nowrap" data-v="${E(r.engine)}" title="클릭 = 이 전략의 매매내역 펼치기/접기"
+        onclick="chPerfToggle(this.closest('tr').dataset.eng)"><span class="chp-arrow" style="color:#64748b">▸</span> ${E(r.engine)}</td>
       <td style="font-size:11px;color:#fcd34d" data-v="${E(uses)}">${uses?'📍 '+uses:'<span style="color:#64748b">지금 안 씀</span>'}</td>
       ${PL.map(p=>cellHtml((r.cells||{})[p.key],true)).join('')}${cellHtml(r.total,false)}</tr>`;}).join('')
     :`<tr><td colspan="${PL.length+3}" style="color:#9ca3af;text-align:center">이 기간 매매 없음</td></tr>`);
-  setTxt('chp-info', `${rows.length}전략 · ${d.from||d.to?(d.from||'처음')+' ~ '+(d.to||'오늘'):'전체 기간'}`);
+  setTxt('chp-info', `${rows.length}전략 · ${d.from||d.to?(d.from||'처음')+' ~ '+(d.to||'오늘'):'전체 기간'} · 전략 이름 클릭 = 매매내역`);
+  _chpPlaces=Object.fromEntries(PL.map(p=>[p.key,p.label]));
   _tblReapply(['ch-perf']);
+  [..._chpOpen].forEach(e=>_chpDetail(e));          // 다시 그린 뒤에도 펼쳐 둔 전략은 그대로
+}
+// [2026-12-07] 천억이 탭 — 전략을 누르면 그 전략의 모든 매매처 매매내역을 표 아래로 펼친다
+let _chpPlaces={}; const _chpOpen=new Set();
+function _chpRow(eng){ const tb=document.getElementById('ch-perf'); return tb?[...tb.children].find(r=>r.dataset&&r.dataset.eng===eng):null; }
+function _chpDet(eng){ const tb=document.getElementById('ch-perf'); return tb?[...tb.children].find(r=>r.dataset&&r.dataset.detailOf===eng):null; }
+function chPerfToggle(eng){
+  const ex=_chpDet(eng), row=_chpRow(eng);
+  if(ex){ ex.remove(); _chpOpen.delete(eng); const a=row&&row.querySelector('.chp-arrow'); if(a) a.textContent='▸'; return; }
+  _chpOpen.add(eng); _chpDetail(eng);
+}
+async function _chpDetail(eng){
+  const row=_chpRow(eng); if(!row) return;
+  let tr=_chpDet(eng);
+  if(!tr){ tr=document.createElement('tr'); tr.dataset.detailOf=eng; tr.dataset.pin='1'; row.after(tr); }
+  const a=row.querySelector('.chp-arrow'); if(a) a.textContent='▾';
+  tr.innerHTML=`<td colspan="${row.children.length}" style="background:#0b1220;padding:6px 10px;color:#94a3b8">${eng} 매매내역 불러오는 중…</td>`;
+  const q=id=>(document.getElementById(id)||{}).value||'';
+  let d; try{ d=await fetch(`/api/strategy_perf_all?from=${encodeURIComponent(q('chp-from'))}&to=${encodeURIComponent(q('chp-to'))}&trades=${encodeURIComponent(eng)}`).then(r=>r.json()); }
+  catch(e){ tr.firstChild.textContent='불러오기 실패: '+e.message; return; }
+  if(!d||!d.ok){ tr.firstChild.textContent=(d&&d.msg)||'오류'; return; }
+  tr._chpTrades=d.trades||[]; _chpRender(tr, eng, '');
+}
+function _chpRender(tr, eng, place){
+  const E=v=>String(v==null?'':v).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const D=v=>v?String(v).replace(/^(\\d{4})(\\d{2})(\\d{2}).*$/,'$1-$2-$3'):'';
+  const N=v=>(v===''||v==null||isNaN(Number(v)))?'-':Number(v).toLocaleString();
+  const C=v=>(v===''||v==null||isNaN(Number(v)))?'#9ca3af':(Number(v)>=0?'#10b981':'#f87171');
+  const all=tr._chpTrades||[]; const cnt={}; all.forEach(t=>{cnt[t.place]=(cnt[t.place]||0)+1;});
+  const rows=place?all.filter(t=>t.place===place):all;
+  const opts=`<option value="">매매처 전체 (${all.length})</option>`+Object.keys(cnt).map(k=>`<option value="${E(k)}"${k===place?' selected':''}>${E(_chpPlaces[k]||k)} (${cnt[k]})</option>`).join('');
+  const body=rows.map(t=>`<tr><td style="white-space:nowrap">${E(_chpPlaces[t.place]||t.place)}${t.account?' <span style="color:#64748b">'+E(t.account)+'</span>':''}</td>
+    <td>${E(t.name||'')} <span style="color:#64748b">${E(t.code||'')}</span>${t.market?' <span style="color:'+(t.market==='코스피'?'#f472b6':'#93c5fd')+'">'+E(t.market)+'</span>':''}</td>
+    <td class="r">${D(t.buy_date)}</td><td class="r">${N(t.buy_price)}</td><td class="r">${N(t.qty)}</td>
+    <td class="r">${D(t.sell_date)||'-'}</td><td class="r">${t.sell_price===''?'-':N(t.sell_price)}</td>
+    <td class="r" style="color:${C(t.pct)};font-weight:600">${t.pct==null||t.pct===''?'-':((Number(t.pct)>=0?'+':'')+Number(t.pct).toFixed(2)+'%')}</td>
+    <td class="r" style="color:${C(t.pnl)}">${t.pnl===''||t.pnl==null?'-':N(t.pnl)}</td>
+    <td style="color:${t.status==='보유중'?'#93c5fd':'#cbd5e1'}">${E(t.status||'')}</td></tr>`).join('');
+  tr.innerHTML=`<td colspan="${(_chpRow(eng)||{children:[1]}).children.length}" style="background:#0b1220;padding:6px 10px">
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;font-size:12px;color:#cbd5e1"><b>${E(eng)}</b> 매매내역
+      <select onchange="_chpRender(this.closest('tr'),'${E(eng)}',this.value)" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:1px 4px;font-size:12px">${opts}</select>
+      <span style="color:#64748b">진입일 기준 · 수익률은 매매비용 뺀 값 · 재현 = 가정 매매</span>
+      <button class="runbtn" style="padding:0 6px;margin-left:auto" onclick="chPerfToggle('${E(eng)}')">접기</button></div>
+    <div style="max-height:360px;overflow:auto"><table style="font-size:12px;width:100%"><thead><tr><th>매매처</th><th>종목</th><th class="r">매수일</th><th class="r">매수가</th><th class="r">수량</th>
+      <th class="r">매도일</th><th class="r">매도가</th><th class="r">수익률</th><th class="r">손익(원)</th><th>상태·사유</th></tr></thead>
+      <tbody>${body||'<tr><td colspan="10" style="color:#9ca3af;text-align:center">매매 없음</td></tr>'}</tbody></table></div></td>`;
 }
 function fillCheonok(ch){
   if(!ch)return;
@@ -6067,6 +6190,9 @@ function _applyTblSort(id){
   if(rows.every((r,i)=>r===orig[i])) return;
   _tblSorting=true;
   rows.forEach(r=>tb.appendChild(r));
+  // [2026-12-07] 펼침 행(천억이 탭 전략 매매내역)은 정렬 뒤에도 자기 전략 바로 아래로
+  Array.from(tb.children).filter(r=>r.dataset&&r.dataset.detailOf).forEach(d=>{
+    const p=Array.from(tb.children).find(r=>r.dataset&&r.dataset.eng===d.dataset.detailOf); if(p) p.after(d); });
   _tblSorting=false;
 }
 
