@@ -133,3 +133,18 @@ def test_wiring_trade_dropdown():
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
     assert "function chPerfToggle" in src and "chPerfToggle(this.closest('tr').dataset.eng)" in src
     assert "&trades=${encodeURIComponent(eng)}" in src and "d.dataset.detailOf" in src, "정렬 뒤에도 펼침 행 유지"
+
+
+def test_perf_all_replay_uses_account_mode_only(dash, tmp_path):
+    """[2026-12-07] 재현이 4가지 선정 방식으로 돌아도 천억이 칸은 '계좌 설정 그대로'(라이브와 같은 판단)만."""
+    import json
+    t = lambda mode, pct: {"계좌": "KIS 안D", "유니버스": "국내 전체", "모드": mode, "선정": mode, "전략": "gc_for3d",  # noqa: E731
+                           "종목코드": "000001", "종목명": "x", "시장": "코스닥", "매수일": "20260801", "매수가": 1000,
+                           "수량": 1, "매도일": "20260820", "매도가": 1000, "청산사유": "만기", "수익률%": pct, "손익(원)": 0}
+    (tmp_path / "results" / "universe_replay_latest.json").write_text(json.dumps(
+        {"mode_labels": {"account": "계좌 설정(강도 v2)"}, "trades": [t("account", 5.0), t("tv", -9.0), t("ai", 1.0)]},
+        ensure_ascii=False), encoding="utf-8")
+    r = dash.get_strategy_perf_all()
+    c = {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]["replay_all"]
+    assert c["n"] == 1 and c["avg_pct"] == 5.0
+    assert {p["key"]: p["note"] for p in r["places"]}["replay_all"].startswith("선정: 계좌 설정(강도 v2)")

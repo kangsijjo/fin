@@ -153,4 +153,39 @@ def test_universe_replay_labels_selection_method():
     eq = [{"계좌": "a", "유니버스": "국내 전체", "날짜": "20260630", "총자산": 10_000_000}]
     assert UR.summarize(tr, eq, 10_000_000).iloc[0]["선정"] == UR.SELECTION
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert "선정 방식: ${_uniEsc(SEL)}" in src and "<th>선정</th>" in src
+    assert 'id="uni-f-sel"' in src and "<th>선정</th>" in src and "점수를 매긴 신호 비율" in src
+
+
+def _view():
+    return {"priority": ["a", "b"], "engine": {"a": "ea", "b": "eb"}, "slots": {"a": 1, "b": 1},
+            "stop": {}, "take": {}, "holding": {"a": 2, "b": 2}, "strength_version": "v2", "min_strength": 5.7,
+            "min_ai": 5.0, "score_by": {"a": "v2", "b": "v2"}, "min_strength_by": {"a": 5.7, "b": 5.7}, "exempt": {"b"}}
+
+
+def test_universe_replay_selection_rules():
+    """[2026-12-07] 재현도 강도·AI 로 판단 — 계좌 설정 / 모두 v2 / 모두 AI / 거래대금(비교용)."""
+    import universe_replay as UR
+    r, lab = UR.selection_rules(_view(), "account")
+    assert r["a"] == ("v2", 5.7, False) and r["b"][2] is True and lab == "계좌 설정(강도 v2)"
+    r, lab = UR.selection_rules(_view(), "ai")
+    assert r["a"] == ("ai", 5.0, False) and lab == "개선 AI 순", "AI 강제 줄은 AI 기준(기본 5)"
+    r, lab = UR.selection_rules(_view(), "tv")
+    assert r["a"][0] is None and lab.startswith("거래대금 순")
+
+
+def test_universe_replay_account_mode_filters_and_orders_by_score():
+    import universe_replay as UR
+    cal = ["20260630", "20260701", "20260702", "20260703"]
+    px = {d: {c: (1000.0, 1000.0, 1000.0) for c in ("000001", "000002", "000003", "000004")} for d in cal}
+    sigs = {"ea": {"by": {"20260630": [("000001", 9e9), ("000002", 1e9)]}, "trades": []},
+            "eb": {"by": {"20260630": [("000003", 9e9), ("000004", 1e9)]}, "trades": []}}
+    sc = {"v2": {("ea", "000001", "20260630"): 3.0, ("ea", "000002", "20260630"): 8.0,   # 000001 은 기준 미달
+                 ("eb", "000004", "20260630"): 9.0}}                                         # 000003 은 점수 없음(면제)
+    tr, eq = UR.simulate(_view(), sigs, px, cal, {"fee_pct": 0, "slip_pct": 0, "tax_pct": 0}, 10_000_000, {}, {}, set(),
+                         "acc", "국내 전체", mode="account", scores=sc)
+    got = {t["전략"]: (t["종목코드"], t["점수"], t["선정"]) for t in tr}
+    assert got["a"] == ("000002", 8.0, "계좌 설정(강도 v2)"), "기준(5.7) 미달 000001 은 거래대금이 커도 버림"
+    assert got["b"][0] == "000004", "면제 전략도 점수 높은 순 — 점수 없는 000003 은 뒤"
+    tr2, _ = UR.simulate(_view(), sigs, px, cal, {"fee_pct": 0, "slip_pct": 0, "tax_pct": 0}, 10_000_000, {}, {}, set(),
+                         "acc", "국내 전체", mode="tv", scores=sc)
+    assert {t["종목코드"] for t in tr2} == {"000001", "000003"}, "거래대금 순이면 점수와 무관"
