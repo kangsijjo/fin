@@ -5476,7 +5476,7 @@ const _PBT_TIPS={
 function _pbtTipInit(){
   if(document.getElementById('pbt-tipbox')) return;
   const box=document.createElement('div'); box.id='pbt-tipbox';
-  box.style.cssText='position:fixed;z-index:9999;display:none;max-width:340px;padding:8px 11px;background:#0b1220;border:1px solid #334155;border-radius:8px;color:#e2e8f0;font-size:12px;line-height:1.6;box-shadow:0 6px 18px rgba(0,0,0,.45);pointer-events:none';
+  box.style.cssText='position:fixed;z-index:10001;display:none;max-width:340px;padding:8px 11px;background:#0b1220;border:1px solid #334155;border-radius:8px;color:#e2e8f0;font-size:12px;line-height:1.6;box-shadow:0 6px 18px rgba(0,0,0,.45);pointer-events:none';
   document.body.appendChild(box);
   document.addEventListener('mouseover',e=>{ const t=e.target.closest&&e.target.closest('.pbt-tip'); if(!t) return;
     const lines=String(t.getAttribute('data-tip')||'').split('|');
@@ -6496,6 +6496,27 @@ function _tblHints(){
       if(!(th.title||'').includes(hint)) th.title=(th.title?th.title+' · ':'')+hint; });
   });
 }
+// [2026-12-08] 지표 설명 — 대시보드 어디든 머리글·카드 이름이 CAGR / MDD / 샤프 이면 마우스를 올렸을 때 뜻을 보여 준다.
+//   기간 백테스트의 설명(_PBT_TIPS)과 같은 문구·같은 말풍선(pbt-tip). 이미 설명이 붙은 곳은 건드리지 않는다.
+//   정렬 안내(title)가 있던 머리글은 말풍선 끝 줄로 옮긴다(기본 툴팁과 두 개가 겹쳐 뜨지 않게).
+const _METRIC_TIP_RULES=[[/CAGR/i,'cagr'],[/MDD|최대\\s*낙폭/i,'mdd'],[/샤프|sharpe/i,'sharpe']];
+function _metricTips(){
+  if(typeof _PBT_TIPS==='undefined') return;
+  document.querySelectorAll('th, .stat .l').forEach(el=>{
+    if(el.dataset.mt){                     // 정렬 안내가 나중에 붙었으면 말풍선으로 옮긴다
+      if(el.title){ const t=el.getAttribute('data-tip')||''; if(!t.includes(el.title)) el.setAttribute('data-tip',t+'|'+el.title); el.removeAttribute('title'); }
+      return; }
+    if(el.classList.contains('pbt-tip')||el.querySelector('.pbt-tip')) return;
+    const txt=(el.textContent||'').replace(/[▲▼]/g,'').trim(); if(!txt||txt.length>24) return;
+    const hit=_METRIC_TIP_RULES.find(([re])=>re.test(txt)); if(!hit) return;
+    el.dataset.mt='1';
+    let tip=_PBT_TIPS[hit[1]]||''; if(!tip) return;
+    if(/최근\\s*2년/.test(txt)) tip+='|이 칸은 최근 2년만으로 계산한 값(과거에만 좋았던 전략 가려내기)';
+    if(/슬롯/.test(txt)) tip+='|이 칸은 칸 제약(같은 날 점수 높은 순)으로 실제 담긴 매매만의 자본곡선 기준';
+    if(el.title){ tip+='|'+el.title; el.removeAttribute('title'); }
+    el.classList.add('pbt-tip'); el.setAttribute('data-tip',tip);
+  });
+}
 let _tblObsT=null;
 function _tblWatchAll(){
   if(!window.MutationObserver||!document.body) return;
@@ -6504,9 +6525,12 @@ function _tblWatchAll(){
     _tblObsT=setTimeout(()=>{ _tblObsT=null;
       Object.keys(_tblSort).forEach(id=>{ const tb=_tbFind(id); if(!tb) return; _markTblHeaders(tb.closest('table'),id); _applyTblSort(id); });
       _tblHints();
+      _metricTips();
     },80);
   }).observe(document.body,{childList:true,subtree:true});
   _tblHints();
+  if(typeof _pbtTipInit==='function') _pbtTipInit();   // [2026-12-08] 말풍선은 백테스트 탭을 안 열어도 어디서나
+  _metricTips();
 }
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',_tblWatchAll); else _tblWatchAll();
 
