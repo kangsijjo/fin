@@ -23,6 +23,11 @@ backfill_kospi_daily.py — KOSPI 일봉 + 수급(외국인/기관 순매수거�
   · 멱등: 이미 있는 날짜/휴장마커는 건너뜀 → 중단 후 재실행하면 이어서 수집.
   · 장중 대량 REST 는 틱수집을 방해(2026-09-04 교훈) → 마감 후(>=15:40) 실행 권장.
 
+[2026-12-07] 국내 전체 통합 이후
+  · unify_market.py merge 가 이 폴더를 macro_data/daily 에 합친 뒤 백업으로 옮긴다. 그 뒤로는 매일 수집(pykrx_collector)이
+    코스피도 같은 파일에 받으므로 **이 스크립트는 통합 직전 빈 날짜 채우기(merge 가 --for-unify 로 부름)에만 쓴다.**
+  · 통합 표시(macro_data/daily/_UNIFIED.json)가 있으면 아무것도 하지 않고 끝난다(코스피만 따로 쌓이는 것 방지).
+
 사용
   python backfill_kospi_daily.py                 # 기본 2021-01-01 ~ 오늘
   python backfill_kospi_daily.py --start 20210101 --end 20260908
@@ -112,7 +117,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="20210101")
     ap.add_argument("--end", default=datetime.today().strftime("%Y%m%d"))
+    ap.add_argument("--for-unify", action="store_true", help="unify_market merge 가 부를 때(통합 진행 중에도 실행)")
     a = ap.parse_args()
+
+    try:
+        import json as _json
+        with open(os.path.join(_HERE, "macro_data", "daily", "_UNIFIED.json"), encoding="utf-8") as f:
+            _st = (_json.load(f) or {}).get("state")
+    except Exception:
+        _st = None
+    if _st in ("merged", "retrained") or (_st == "merging" and not a.for_unify):
+        print("[KOSPI] 이미 국내 전체로 통합됨 — 매일 수집(pykrx_collector)이 코스피도 macro_data/daily 에 받습니다. 종료.")
+        return
 
     today_str = datetime.today().strftime("%Y%m%d")
     now_hm = datetime.now().strftime("%H%M")

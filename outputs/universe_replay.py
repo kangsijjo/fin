@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-universe_replay.py — "6/30부터 국내 전체(코스피+코스닥)로 매매했다면?" 계좌 규칙 재현 시뮬. (2026-12-07)
+universe_replay.py — "6/30부터 지금 설정으로 매매했다면?" 계좌 규칙 재현 시뮬 — 국내 전체(코스피+코스닥). (2026-12-07)
 
 무엇을 하나
   키움 안C · KIS 안D · 키움 본계좌의 **지금 설정**(전략·전략별 칸/칸 없음·보유일·손절·익절·본계좌 금액 상한·
   강도 기준·면제·점수 방식)을 그대로 써서, 2026-06-30 부터 오늘까지 하루씩 장부를 굴린다.
-    유니버스 ① 코스닥만(지금)   ② 국내 전체(코스피+코스닥)
+    유니버스 = macro_data/daily 그대로(unify_market.py merge 뒤엔 국내 전체 — 코스닥·코스피 구분 없음)
     선정 방식(--modes, 기본 전부)
       account = 계좌 설정 그대로 — 전략마다 그 계좌의 점수 방식(강도 v1/v2 · 본계좌는 전략별 개선 AI 가능)으로
                 기준 미달은 버리고(면제 전략은 안 버림) 점수 높은 순으로 칸을 채운다 = 라이브 트레이더와 같은 판단
@@ -17,9 +17,9 @@ universe_replay.py — "6/30부터 국내 전체(코스피+코스닥)로 매매�
 점수 계산(기간 백테스트 테스트기와 같은 방식 — period_backtest.run_job)
   · 강도 v2: 전략마다 db/strength_v2/<전략>_train.pkl(그 전략의 과거 매매)로 해마다 그 이전 매매만 학습해 채점
   · 개선 AI: 저장된 모든 전략 학습표 + 가격 피처(ai_features)로 해마다 풀링 학습해 채점
-  · 학습표는 **코스닥 매매로만** 만들어져 있다 → 코스피 신호 점수는 '코스닥에서 배운 기준을 코스피에 적용'한 값.
-    또 수급·신용 피처는 stock.db 에 그 종목 자료가 있어야 채워진다(없으면 결측 → 모델이 결측 그대로 처리).
-    → 콘솔·대시보드에 '점수를 매긴 신호 비율'을 시장별로 보여준다(코스피가 낮으면 결과 해석 주의).
+  · 학습표는 일봉 유니버스 그대로(통합 뒤 unify_market.py retrain = 국내 전체 매매로 학습).
+    수급·신용 피처는 stock.db 에 그 종목 자료가 있어야 채워진다(없으면 결측 → 모델이 결측 그대로 처리).
+    → 콘솔·대시보드에 '점수를 매긴 신호 비율'을 보여준다.
   · 점수를 못 매긴 신호: 기준이 있는 전략에선 빠지고(라이브와 같음), 면제 전략에선 거래대금 순으로 뒤에 선다.
 
 매매 규칙(라이브 트레이더와 맞춤)
@@ -35,8 +35,8 @@ universe_replay.py — "6/30부터 국내 전체(코스피+코스닥)로 매매�
   · 손절은 종가 기준(KIS 장중 손절 감시는 더 빨리 끊는다), 상한가 제외·일일 손실 한도·킬스위치 미반영.
   · 지금 설정을 6/30 부터 적용(그동안 설정을 바꾼 이력은 무시).
 
-실행 (코스피 일봉을 최신까지 채운 뒤 — python backfill_kospi_daily.py --start 20180614)
-  python universe_replay.py                       # 3계좌 × 2유니버스 × 4선정
+실행
+  python universe_replay.py                       # 3계좌 × 선정 방식
   python universe_replay.py --modes account,tv --accounts kis
 저장: results/universe_replay_YYYYMMDD.xlsx (요약·전략별·매매내역·일별자산) — openpyxl 없으면 CSV 4개
       + results/universe_replay_latest.json (대시보드 백테스트 탭 패널 · 천억이 탭 '재현' 칸이 읽음)
@@ -66,7 +66,6 @@ START = "20260630"
 CAPITAL0 = 10_000_000
 MIN_ORDER = 100_000
 POOL_MAX = 10
-UNI_LABEL = {"kosdaq": "코스닥만", "all": "국내 전체"}
 MODES = ("account", "v2", "ai", "tv")
 VER_NAME = {"v1": "강도 v1", "v2": "강도 v2", "ai": "개선 AI"}
 TV_LABEL = "거래대금 순(강도·AI 미사용)"
@@ -81,17 +80,15 @@ def _cost_pct(costs, date):
 
 def _load_names():
     p = os.path.join(HERE, "name_cache.csv")
-    names, mkts = {}, {}
+    names = {}
     if os.path.exists(p):
         try:
             d = pd.read_csv(p, dtype={"code": str}, encoding="utf-8-sig")
             d["code"] = d["code"].astype(str).str.zfill(6)
             names = dict(zip(d["code"], d["name"].astype(str)))
-            if "market" in d.columns:
-                mkts = dict(zip(d["code"], d["market"].astype(str)))
         except Exception as e:
             print(f"[warn] name_cache.csv 읽기 실패: {e}")
-    return names, mkts
+    return names
 
 
 # ── 신호 ──────────────────────────────────────────────────────────────────────
@@ -117,8 +114,8 @@ def build_signals(strat_objs, df, costs, start, log=print):
 
 
 # ── 점수(강도 v1/v2 · 개선 AI) ─────────────────────────────────────────────────
-def score_signals(versions, sigs, df, kospi_codes, log=print):
-    """→ ({ver: {(engine, code, entry_date): 점수}}, {ver: {"코스닥": [매김, 전체], "코스피": [...]}}, 경고 목록)"""
+def score_signals(versions, sigs, df, log=print):
+    """→ ({ver: {(engine, code, entry_date): 점수}}, {ver: [점수 매긴 신호, 전체 신호]}, 경고 목록)"""
     scores, cov, warns = {}, {}, []
     engs = [e for e in sigs if sigs[e]["trades"]]
     allt = [t for e in engs for t in sigs[e]["trades"]]
@@ -169,14 +166,8 @@ def score_signals(versions, sigs, df, kospi_codes, log=print):
         gc.collect()
         sc = np.asarray(sc, dtype=float)
         scores[ver] = {k: float(v) for k, v in zip(keys, sc) if v == v}
-        c = {"코스닥": [0, 0], "코스피": [0, 0]}
-        for (e, code, d), v in zip(keys, sc):
-            m = "코스피" if code in kospi_codes else "코스닥"
-            c[m][1] += 1
-            c[m][0] += 1 if v == v else 0
-        cov[ver] = c
-        log(f"    {VER_NAME.get(ver, ver)} 점수: 코스닥 {c['코스닥'][0]:,}/{c['코스닥'][1]:,}"
-            f" · 코스피 {c['코스피'][0]:,}/{c['코스피'][1]:,} 신호 ({time.time() - t1:.0f}s)")
+        cov[ver] = [int(np.isfinite(sc).sum()), len(sc)]
+        log(f"    {VER_NAME.get(ver, ver)} 점수: {cov[ver][0]:,}/{cov[ver][1]:,} 신호 ({time.time() - t1:.0f}s)")
     return scores, cov, warns
 
 
@@ -211,10 +202,24 @@ def selection_rules(view, mode):
     return rules, label
 
 
+def dedupe_modes(modes, views):
+    """[2026-12-07] 모든 계좌에서 앞 모드와 고르는 규칙이 똑같은 모드는 빼기 — 같은 결과가 두 번 나와 중복처럼 보임.
+    (예: 세 계좌가 다 강도 v2 를 쓰면 '강도 v2 순' = '계좌 설정 그대로') → (남은 모드, {뺀 모드: 이유})"""
+    keep, notes = [], {}
+    for m in modes:
+        same = next((k for k in keep if all(selection_rules(v, m)[0] == selection_rules(v, k)[0] for v in views.values())), None)
+        if same is None:
+            keep.append(m)
+        else:
+            notes[m] = f"모든 계좌에서 '{selection_rules(next(iter(views.values())), same)[1]}'와 고르는 규칙이 같아 생략"
+    return keep, notes
+
+
 # ── 장부 ─────────────────────────────────────────────────────────────────────
-def simulate(acc_view, signals, px, cal, costs, capital, names, mkts, kospi_codes, acc_label, uni_label,
-             mode="tv", scores=None):
-    """하루씩 장부를 굴린다 → (trades, equity rows)."""
+def simulate(acc_view, signals, px, cal, costs, capital, names, acc_label, mode="tv", scores=None, max_hold=0):
+    """하루씩 장부를 굴린다 → (trades, equity rows).
+    max_hold>0 — [2026-12-07] 계좌 전체 보유 한도: 그만큼 차 있으면 매도로 빌 때까지 새로 안 삼(돈도 그 칸 수로 나눔).
+    전략별 칸은 그대로 지키고, 같은 날 빈 칸이 모자라면 라이브처럼 우선순위 높은 전략부터."""
     prio = list(acc_view["priority"])                      # 라이브 이름, 우선순위 순
     eng_of = acc_view["engine"]
     slots = acc_view["slots"]
@@ -228,12 +233,6 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, mkts, kospi_code
     trades, eq = [], []
     last_close = {}
     idx = {d: i for i, d in enumerate(cal)}
-
-    def market_of(code):
-        if code in kospi_codes:
-            return "코스피"
-        m = mkts.get(code, "")
-        return "코스피" if m.upper().startswith("KOSPI") else "코스닥"
 
     def cands_for(ln, d):
         """그 전략의 그날 후보 → [(점수|nan, 거래대금, code)] — 기준 미달 제외, 점수 높은 순(같으면 거래대금)."""
@@ -251,9 +250,9 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, mkts, kospi_code
     def row(p, code, d, price, reason, closed):
         sc = p.get("score")
         return {
-            "계좌": acc_label, "유니버스": uni_label, "모드": mode, "선정": sel_label, "전략": p["strategy"],
+            "계좌": acc_label, "모드": mode, "선정": sel_label, "전략": p["strategy"],
             "점수": None if sc is None or sc != sc else round(sc, 2), "종목코드": code,
-            "종목명": names.get(code, ""), "시장": market_of(code),
+            "종목명": names.get(code, ""),
             "신호일": p["signal_date"], "매수일": p["entry_date"], "매수가": round(p["entry_px"], 2), "수량": p["qty"],
             "매수금액": round(p["qty"] * p["entry_px"]), "매도일": d if closed else "", "매도가": round(price, 2),
             "청산사유": reason, "보유일": idx[d] - idx[p["entry_date"]] + 1,
@@ -276,13 +275,15 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, mkts, kospi_code
         for p in pos.values():
             held_by[p["strategy"]] += 1
         if pool:
-            total_free = max(0, POOL_MAX - len(pos))
+            total_free = max(0, (min(POOL_MAX, max_hold) if max_hold else POOL_MAX) - len(pos))
             allc = [(s, tv, ln, code) for ln in prio for s, tv, code in cands_for(ln, d)]
             allc.sort(key=lambda x: (-(x[0] if x[0] == x[0] else -1e9), -x[1]))
             groups = [(total_free, [(ln, code, s) for s, tv, ln, code in allc])]
         else:
             plan = [(ln, max(0, slots.get(ln, 0) - held_by[ln])) for ln in prio]
             total_free = sum(a for _, a in plan)
+            if max_hold:
+                total_free = min(total_free, max(0, max_hold - len(pos)))
             groups = [(avail, [(ln, code, s) for s, tv, code in cands_for(ln, d)]) for ln, avail in plan]
         placed = 0
         for avail, cands in groups:
@@ -326,7 +327,7 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, mkts, kospi_code
             elif i >= p["exit_idx"] and c and c > 0:
                 close_pos(code, d, c, "만기")
         mv = sum(p["qty"] * last_close.get(code, p["entry_px"]) for code, p in pos.items())
-        eq.append({"계좌": acc_label, "유니버스": uni_label, "모드": mode, "선정": sel_label, "날짜": d,
+        eq.append({"계좌": acc_label, "모드": mode, "선정": sel_label, "날짜": d,
                    "현금": round(cash), "평가금액": round(mv), "총자산": round(cash + mv), "보유종목수": len(pos)})
 
     d = cal[-1]
@@ -344,21 +345,19 @@ def summarize(trades, eq, capital):
         edf["선정"] = SELECTION
     if not tdf.empty and "선정" not in tdf.columns:
         tdf["선정"] = SELECTION
-    for (acc, uni, sel), e in edf.groupby(["계좌", "유니버스", "선정"], sort=False):
-        t = tdf[(tdf["계좌"] == acc) & (tdf["유니버스"] == uni) & (tdf["선정"] == sel)] if not tdf.empty else tdf
+    for (acc, sel), e in edf.groupby(["계좌", "선정"], sort=False):
+        t = tdf[(tdf["계좌"] == acc) & (tdf["선정"] == sel)] if not tdf.empty else tdf
         closed = t[t["청산사유"] != "보유중(평가)"] if not t.empty else t
         v = e["총자산"].astype(float)
         mdd = float(((v / v.cummax()) - 1).min() * 100) if len(v) else 0.0
         rows.append({
-            "계좌": acc, "유니버스": uni, "모드": e["모드"].iloc[0] if "모드" in e.columns else "tv", "선정": sel,
+            "계좌": acc, "모드": e["모드"].iloc[0] if "모드" in e.columns else "tv", "선정": sel,
             "시작": e["날짜"].iloc[0], "끝": e["날짜"].iloc[-1],
             "시작자산": capital, "최종자산": int(v.iloc[-1]), "수익률%": round((v.iloc[-1] / capital - 1) * 100, 2),
             "MDD%": round(mdd, 2), "청산 매매": len(closed),
             "승률%": round((closed["수익률%"] > 0).mean() * 100, 1) if len(closed) else None,
             "평균수익%": round(closed["수익률%"].mean(), 2) if len(closed) else None,
             "보유중": int((t["청산사유"] == "보유중(평가)").sum()) if not t.empty else 0,
-            "코스피 매매": int((t["시장"] == "코스피").sum()) if not t.empty else 0,
-            "코스닥 매매": int((t["시장"] == "코스닥").sum()) if not t.empty else 0,
         })
     return pd.DataFrame(rows)
 
@@ -369,41 +368,52 @@ def by_strategy(trades):
         return t
     if "선정" not in t.columns:
         t["선정"] = SELECTION
-    g = t.groupby(["계좌", "유니버스", "선정", "전략"], sort=False)
+    if "모드" not in t.columns:
+        t["모드"] = "tv"
+    g = t.groupby(["계좌", "모드", "선정", "전략"], sort=False)
     out = g.agg(매매=("수익률%", "size"), 승률=("수익률%", lambda x: round((x > 0).mean() * 100, 1)),
-                평균수익=("수익률%", lambda x: round(x.mean(), 2)), 손익합=("손익(원)", "sum"),
-                코스피=("시장", lambda x: int((x == "코스피").sum()))).reset_index()
-    return out.rename(columns={"승률": "승률%", "평균수익": "평균수익%", "손익합": "손익합(원)", "코스피": "코스피 매매"})
+                평균수익=("수익률%", lambda x: round(x.mean(), 2)), 손익합=("손익(원)", "sum")).reset_index()
+    return out.rename(columns={"승률": "승률%", "평균수익": "평균수익%", "손익합": "손익합(원)"})
+
+
+def universe_label():
+    """일봉 유니버스 이름 — unify_market merge 표시가 있으면 '국내 전체', 없으면 '코스닥(통합 전)'."""
+    try:
+        with open(os.path.join(HERE, "macro_data", "daily", "_UNIFIED.json"), encoding="utf-8") as f:
+            if (json.load(f) or {}).get("state") in ("merged", "retrained"):
+                return "국내 전체"
+    except Exception:
+        pass
+    return "코스닥(통합 전)"
 
 
 def main():
-    ap = argparse.ArgumentParser(description="6/30~ 계좌 규칙 재현: 코스닥만 vs 국내 전체 × 선정 방식")
+    ap = argparse.ArgumentParser(description="6/30~ 계좌 규칙 재현(국내 전체) × 선정 방식")
     ap.add_argument("--accounts", default="kiwoom,kis,kiwoom_real")
     ap.add_argument("--start", default=START)
     ap.add_argument("--capital", type=int, default=CAPITAL0)
-    ap.add_argument("--universes", default="kosdaq,all")
     ap.add_argument("--modes", default=",".join(MODES), help="account(계좌 설정)·v2·ai·tv(거래대금) 중 쉼표로")
+    ap.add_argument("--max-hold", type=int, default=0,
+                    help="계좌 전체 최대 보유 종목 수(가득 차면 매도 전까지 매수 안 함) — 0=계좌 설정 그대로")
     args = ap.parse_args()
+    args.max_hold = max(0, min(int(args.max_hold or 0), 20))
+    if args.max_hold:
+        print(f"[보유 한도] 계좌마다 최대 {args.max_hold}종목 — 가득 차면 매도로 빌 때까지 새로 안 삼")
 
     os.chdir(HERE)
     import live_config as LC
     import strategy_engine as SE
-    from market_compare import load_universe, KOSPI_DIR
+    from strategies.daily_loader import load_macro_daily
 
     accs = [a.strip() for a in args.accounts.split(",") if a.strip() in LC.ALL_ACCOUNTS]
-    unis = [u.strip() for u in args.universes.split(",") if u.strip() in UNI_LABEL]
     modes = [m.strip() for m in args.modes.split(",") if m.strip() in MODES] or ["account"]
     cfg = LC.load()
     views = {a: LC.account(a, cfg) for a in accs}
+    modes, mode_notes = dedupe_modes(modes, views)
+    for m, why in mode_notes.items():
+        print(f"[선정 방식] {VER_NAME.get(m, m)} 순 — {why}")
     engines = {s.name: s for s in SE.ALL_STRATEGIES}
-
-    if "all" in unis:
-        kf = sorted(f for f in os.listdir(KOSPI_DIR) if f[:8].isdigit() and f.endswith(".csv")) \
-            if os.path.isdir(KOSPI_DIR) else []
-        if not kf:
-            print(f"[ERROR] {KOSPI_DIR} 에 코스피 일봉이 없습니다 — python backfill_kospi_daily.py --start 20180614 먼저")
-            sys.exit(1)
-        print(f"[코스피 일봉] {kf[0][:8]} ~ {kf[-1][:8]}")
+    uni = universe_label()
 
     # 필요한 점수 방식: 계좌 설정이 쓰는 것 + 강제 모드
     need_vers = set()
@@ -415,88 +425,71 @@ def main():
     need_vers = [x for x in ("v1", "v2", "ai") if x in need_vers]
     print(f"[선정 방식] {', '.join(modes)} · 점수 계산: {', '.join(VER_NAME[v] for v in need_vers) or '없음'}")
 
-    names, mkts = _load_names()
+    names = _load_names()
     t0 = time.time()
-    all_trades, all_eq = [], []
-    last_dates, coverage, warnings = {}, {}, []
-    for u in unis:
-        print(f"\n=== [{UNI_LABEL[u]}] 일봉 로딩 ===")
-        df = load_universe(u, None, None)
-        df["date"] = df["date"].astype(str)
-        last_dates[u] = str(df["date"].max())
-        kospi_codes = set()
-        if u == "all":                                     # 시작일 이후 코스피 파일의 종목코드만 빠르게
-            for f in sorted(os.listdir(KOSPI_DIR)):
-                if f[:8].isdigit() and f.endswith(".csv") and f[:8] >= args.start:
-                    try:
-                        kospi_codes |= set(pd.read_csv(os.path.join(KOSPI_DIR, f), usecols=["code"], dtype={"code": str},
-                                                       encoding="utf-8-sig")["code"].str.zfill(6))
-                    except Exception:
-                        pass
-        print(f"    {len(df):,}행 · {df['code'].nunique():,}종목 · ~{last_dates[u]}")
-        cal = sorted(x for x in df["date"].unique() if x >= args.start)
-        sub = df[df["date"] >= args.start]
-        px = defaultdict(dict)
-        for code, d, o, h, c in zip(sub["code"].astype(str), sub["date"],
-                                    sub["open"].astype(float), sub["high"].astype(float), sub["close"].astype(float)):
-            px[d][code] = (o, h, c)
-        del sub
-        need = {}
-        for a, v in views.items():
-            for ln, eng in v["engine"].items():
-                if eng not in engines:
-                    print(f"    [warn] {LC.ACCOUNT_LABEL[a]}: 엔진에 없는 전략 {eng} — 건너뜀")
-                    continue
-                s = copy.copy(engines[eng])
-                if hasattr(s, "holding_days"):
-                    s.holding_days = int(v["holding"].get(ln, getattr(s, "holding_days", 20)))
-                need[eng] = s                                   # 신호(진입)는 보유일과 무관 — 엔진당 1회
-        print(f"    신호 만들기: {len(need)}개 전략")
-        sigs = build_signals(need, df, SE.DEFAULT_COSTS, args.start)
-        scores, cov, w = score_signals(need_vers, sigs, df, kospi_codes)
-        coverage[u] = cov
-        warnings += [f"[{UNI_LABEL[u]}] {x}" for x in w]
-        for x in w:
-            print(f"    [warn] {x}")
-        del df
-        gc.collect()
-        for a, v in views.items():
-            lab = LC.ACCOUNT_LABEL[a]
-            v2 = dict(v)
-            v2["priority"] = [ln for ln in v["priority"] if v["engine"][ln] in sigs]
-            for m in modes:
-                tr, eq = simulate(v2, sigs, px, cal, SE.DEFAULT_COSTS, args.capital, names, mkts, kospi_codes,
-                                  lab, UNI_LABEL[u], mode=m, scores=scores)
-                all_trades += tr
-                all_eq += eq
-                fin = eq[-1]["총자산"] if eq else args.capital
-                sel = eq[-1]["선정"] if eq else m
-                print(f"    > {lab} · {sel}: 매매 {len(tr)}건 · 최종 {fin:,}원 ({(fin / args.capital - 1) * 100:+.1f}%)")
-        del px, sigs, scores
-        gc.collect()
-
-    if len(set(last_dates.values())) > 1:
-        print(f"\n[주의] 유니버스별 마지막 날짜가 다릅니다 {last_dates} — 코스피 일봉을 최신까지 채운 뒤 다시 돌리세요.")
+    all_trades, all_eq, warnings = [], [], []
+    print(f"\n=== [{uni}] 일봉 로딩 ===")
+    df = load_macro_daily().reset_index(drop=True)
+    df["date"] = df["date"].astype(str)
+    df["code"] = df["code"].astype(str).str.zfill(6)
+    last_date = str(df["date"].max())
+    print(f"    {len(df):,}행 · {df['code'].nunique():,}종목 · ~{last_date}")
+    cal = sorted(x for x in df["date"].unique() if x >= args.start)
+    sub = df[df["date"] >= args.start]
+    px = defaultdict(dict)
+    for code, d, o, h, c in zip(sub["code"], sub["date"],
+                                sub["open"].astype(float), sub["high"].astype(float), sub["close"].astype(float)):
+        px[d][code] = (o, h, c)
+    del sub
+    need = {}
+    for a, v in views.items():
+        for ln, eng in v["engine"].items():
+            if eng not in engines:
+                print(f"    [warn] {LC.ACCOUNT_LABEL[a]}: 엔진에 없는 전략 {eng} — 건너뜀")
+                continue
+            s = copy.copy(engines[eng])
+            if hasattr(s, "holding_days"):
+                s.holding_days = int(v["holding"].get(ln, getattr(s, "holding_days", 20)))
+            need[eng] = s                                   # 신호(진입)는 보유일과 무관 — 엔진당 1회
+    print(f"    신호 만들기: {len(need)}개 전략")
+    sigs = build_signals(need, df, SE.DEFAULT_COSTS, args.start)
+    scores, coverage, w = score_signals(need_vers, sigs, df)
+    warnings += w
+    for x in w:
+        print(f"    [warn] {x}")
+    del df
+    gc.collect()
+    for a, v in views.items():
+        lab = LC.ACCOUNT_LABEL[a]
+        v2 = dict(v)
+        v2["priority"] = [ln for ln in v["priority"] if v["engine"][ln] in sigs]
+        for m in modes:
+            tr, eq = simulate(v2, sigs, px, cal, SE.DEFAULT_COSTS, args.capital, names, lab,
+                              mode=m, scores=scores, max_hold=args.max_hold)
+            all_trades += tr
+            all_eq += eq
+            fin = eq[-1]["총자산"] if eq else args.capital
+            sel = eq[-1]["선정"] if eq else m
+            print(f"    > {lab} · {sel}: 매매 {len(tr)}건 · 최종 {fin:,}원 ({(fin / args.capital - 1) * 100:+.1f}%)")
+    del px, sigs, scores
+    gc.collect()
 
     summ = summarize(all_trades, all_eq, args.capital)
     strat = by_strategy(all_trades)
     tdf = pd.DataFrame(all_trades)
     edf = pd.DataFrame(all_eq)
     if not tdf.empty:
-        tdf = tdf.sort_values(["계좌", "유니버스", "모드", "매수일", "전략"])
+        tdf = tdf.sort_values(["계좌", "모드", "매수일", "전략"])
 
-    print(f"\n{'=' * 110}\n요약 — {args.start} ~ (시작 {args.capital:,}원)\n{'=' * 110}")
+    print(f"\n{'=' * 110}\n요약({uni}) — {args.start} ~ (시작 {args.capital:,}원)\n{'=' * 110}")
     if not summ.empty:
         with pd.option_context("display.width", 220, "display.max_columns", 30):
             print(summ.drop(columns=["모드"]).to_string(index=False))
-    for u, cv in coverage.items():
-        for ver, c in cv.items():
-            k, p = c["코스닥"], c["코스피"]
-            print(f"  [점수 커버리지·{UNI_LABEL[u]}] {VER_NAME.get(ver, ver)}: 코스닥 {k[0]:,}/{k[1]:,}"
-                  + (f" · 코스피 {p[0]:,}/{p[1]:,}" if p[1] else ""))
+    for ver, c in coverage.items():
+        print(f"  [점수 커버리지] {VER_NAME.get(ver, ver)}: {c[0]:,}/{c[1]:,} 신호")
 
     os.makedirs("results", exist_ok=True)
-    stamp = f"{datetime.now():%Y%m%d}"
+    stamp = f"{datetime.now():%Y%m%d}" + (f"_max{args.max_hold}" if args.max_hold else "")   # 한도별로 따로 남김
     out = os.path.join("results", f"universe_replay_{stamp}.xlsx")
     try:
         import openpyxl  # noqa: F401
@@ -513,25 +506,27 @@ def main():
             p = os.path.join("results", f"universe_replay_{stamp}_{nm}.csv")
             d.to_csv(p, index=False, encoding="utf-8-sig")
         print("\n저장: results/universe_replay_*_{요약,전략별,매매내역,일별자산}.csv (openpyxl 없음)")
-    save_latest_json(summ, strat, tdf, edf, args, last_dates, modes=modes, coverage=coverage, warnings=warnings)
-    print(f"(총 {(time.time() - t0) / 60:.0f}분) — 점수는 코스닥 매매로 학습된 모델(코스피는 적용만) · 손절 종가 기준")
+    save_latest_json(summ, strat, tdf, edf, args, last_date, modes=modes, coverage=coverage, warnings=warnings,
+                     mode_notes=mode_notes, universe=uni)
+    print(f"(총 {(time.time() - t0) / 60:.0f}분) — 점수는 워크포워드(해마다 그 이전 매매로 학습) · 손절 종가 기준")
 
 
 def _records(df):
     return json.loads(df.to_json(orient="records", force_ascii=False)) if df is not None and not df.empty else []
 
 
-def save_latest_json(summ, strat, tdf, edf, args, last_dates, modes=("tv",), coverage=None, warnings=None,
-                     path=os.path.join("results", "universe_replay_latest.json")):
+def save_latest_json(summ, strat, tdf, edf, args, last_date, modes=("tv",), coverage=None, warnings=None,
+                     mode_notes=None, universe="국내 전체", path=os.path.join("results", "universe_replay_latest.json")):
     """[2026-12-07] 대시보드 '국내 전체 확장 검증' 패널 · 천억이 탭 재현 칸용."""
     labels = {}
     if summ is not None and not summ.empty and "모드" in summ.columns:
         labels = dict(zip(summ["모드"], summ["선정"]))
     doc = {"generated": datetime.now().strftime("%Y-%m-%d %H:%M"), "start": args.start, "capital": args.capital,
-           "last_dates": last_dates, "modes": list(modes), "mode_labels": labels,
+           "last_date": last_date, "universe": universe, "modes": list(modes), "mode_labels": labels,
            "selection": labels.get("account") or labels.get("tv") or SELECTION,
-           "coverage": coverage or {}, "warnings": warnings or [],
-           "note": "지금 설정으로 재현 · 점수는 코스닥 학습 모델(해마다 그 이전 매매로) · 손절 종가 기준 · 왕복 0.33%",
+           "coverage": coverage or {}, "warnings": warnings or [], "mode_notes": mode_notes or {},
+           "max_hold": int(getattr(args, "max_hold", 0) or 0),
+           "note": "지금 설정으로 재현 · 점수는 워크포워드(해마다 그 이전 매매로 학습) · 손절 종가 기준 · 왕복 0.33%",
            "summary": _records(summ), "by_strategy": _records(strat), "trades": _records(tdf), "equity": _records(edf)}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

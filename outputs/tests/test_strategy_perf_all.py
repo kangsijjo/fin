@@ -80,7 +80,7 @@ def test_perf_all_period_filter_by_entry_date(dash):
     with dash.app.test_client() as c:
         j = c.get("/api/strategy_perf_all?from=20261101", environ_base=LOCAL).get_json()
     assert j["ok"] and j["from"] == "20261101" and [p["key"] for p in j["places"]] == \
-        ["kiwoom", "kis", "kiwoom_real", "ai", "strength", "replay_kosdaq", "replay_all"]
+        ["kiwoom", "kis", "kiwoom_real", "ai", "strength", "replay"]
 
 
 def test_wiring_ui():
@@ -91,7 +91,7 @@ def test_wiring_ui():
     assert '"slots": u.get("slots")' in sr
 
 
-# ── [2026-12-07] 재현 2칸 + 전략 클릭 매매내역 ───────────────────────────────────────────
+# ── [2026-12-07] 재현 칸(국내 전체 하나) + 전략 클릭 매매내역 ───────────────────────────────
 def _replay(dash, tmp_path):
     import json
     t = lambda uni, code, bd, pct, pnl, why: {"계좌": "KIS 안D", "유니버스": uni, "전략": "gc_for3d", "종목코드": code,  # noqa: E731
@@ -107,10 +107,9 @@ def test_perf_all_replay_places_not_in_total(dash, tmp_path):
     _replay(dash, tmp_path)
     r = dash.get_strategy_perf_all()
     g = {x["engine"]: x for x in r["rows"]}["gc_for3d"]
-    assert g["cells"]["replay_all"]["n"] == 1 and g["cells"]["replay_all"]["open_n"] == 1
-    assert g["cells"]["replay_kosdaq"]["n"] == 1 and g["cells"]["replay_kosdaq"]["avg_pct"] == -5.0
+    assert g["cells"]["replay"]["n"] == 1 and g["cells"]["replay"]["open_n"] == 1, "통합 전 결과의 '코스닥만' 줄은 버림"
     assert g["total"]["n"] == 1, "재현(가정 매매)은 실제·가상 합계에 넣지 않는다"
-    assert "3계좌 합" in {p["key"]: p["note"] for p in r["places"]}["replay_all"]
+    assert "3계좌 합" in {p["key"]: p["note"] for p in r["places"]}["replay"]
 
 
 def test_perf_all_trades_for_lists_every_place(dash, tmp_path):
@@ -118,10 +117,10 @@ def test_perf_all_trades_for_lists_every_place(dash, tmp_path):
     with dash.app.test_client() as c:
         j = c.get("/api/strategy_perf_all?trades=gc_for3d", environ_base=LOCAL).get_json()
     places = [t["place"] for t in j["trades"]]
-    assert j["engine"] == "gc_for3d" and set(places) == {"ai", "replay_all", "replay_kosdaq"}
+    assert j["engine"] == "gc_for3d" and set(places) == {"ai", "replay"}
     assert j["trades"][0]["buy_date"] == "20261203" and j["trades"][0]["status"] == "보유중", "최근 진입 먼저"
-    kp = [t for t in j["trades"] if t.get("market") == "코스피"][0]
-    assert kp["account"] == "KIS 안D" and kp["pct"] == 9.67
+    kp = [t for t in j["trades"] if t.get("code") == "005930"][0]
+    assert kp["account"] == "KIS 안D" and kp["pct"] == 9.67 and "market" not in kp, "시장 구분 표시 없음"
     assert kp["selection"].startswith("거래대금 순"), "재현 매매는 선정 방식(강도·AI 아님)을 함께 보여준다"
     assert j["places"][-1]["note"].startswith("선정: 거래대금 순")
     k = dash.get_strategy_perf_all(trades_for="high_500d_filt")       # 라이브 별칭으로 불러도 엔진으로 맞춤
@@ -145,6 +144,6 @@ def test_perf_all_replay_uses_account_mode_only(dash, tmp_path):
         {"mode_labels": {"account": "계좌 설정(강도 v2)"}, "trades": [t("account", 5.0), t("tv", -9.0), t("ai", 1.0)]},
         ensure_ascii=False), encoding="utf-8")
     r = dash.get_strategy_perf_all()
-    c = {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]["replay_all"]
+    c = {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]["replay"]
     assert c["n"] == 1 and c["avg_pct"] == 5.0
-    assert {p["key"]: p["note"] for p in r["places"]}["replay_all"].startswith("선정: 계좌 설정(강도 v2)")
+    assert {p["key"]: p["note"] for p in r["places"]}["replay"].startswith("선정: 계좌 설정(강도 v2)")

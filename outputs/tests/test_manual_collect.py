@@ -86,8 +86,8 @@ def test_scheduler_restart_stops_old_copy_first():
     assert "start_scheduler.bat" in body and "run_scheduler.bat\"" not in body
 
 
-# ── [2026-12-07] 국내 전체 확장 검증 패널(백테스트 탭) ──────────────────────────────────
-HEAVY = ("kospi_backfill", "market_compare", "universe_replay")
+# ── [2026-12-07] 6/30~ 계좌 재현 패널(백테스트 탭) — 국내 전체 하나(코스닥/코스피 비교 작업 ①② 는 없앰) ──
+HEAVY = ("universe_replay",)
 
 
 def test_universe_tasks_registered_and_scripts_exist(dash):
@@ -95,35 +95,35 @@ def test_universe_tasks_registered_and_scripts_exist(dash):
         assert t in dash._RUN_TASKS and t in dash._HEAVY_TASKS, t
         script = dash._RUN_TASKS[t][1]
         assert os.path.exists(os.path.join(HERE, os.path.basename(script))), script
-    assert dash._RUN_TASKS["kospi_backfill"][-2:] == ["--start", "20180614"], "코스닥 데이터 시작일과 맞춘다"
+    assert "kospi_backfill" not in dash._RUN_TASKS and "market_compare" not in dash._RUN_TASKS, "통합 결정으로 비교 작업 없앰"
 
 
 def test_universe_tasks_blocked_in_trading_daytime(dash):
     mon = datetime(2026, 12, 7)                                   # 월요일(거래일)
-    assert dash._heavy_window_block("market_compare", mon.replace(hour=10))
+    assert dash._heavy_window_block("universe_replay", mon.replace(hour=10))
     assert dash._heavy_window_block("universe_replay", mon.replace(hour=18, minute=40)), "18:30 신호 생성과 겹침"
-    assert dash._heavy_window_block("kospi_backfill", mon.replace(hour=19)) == ""
-    assert dash._heavy_window_block("market_compare", datetime(2026, 12, 6, 10)) == "", "휴일은 막지 않음"
+    assert dash._heavy_window_block("universe_replay", mon.replace(hour=19)) == ""
+    assert dash._heavy_window_block("universe_replay", datetime(2026, 12, 6, 10)) == "", "휴일은 막지 않음"
     assert dash._heavy_window_block("strategy_full", mon.replace(hour=10)) == "", "다른 작업엔 영향 없음"
 
 
 def test_universe_api_reads_latest_results(dash, tmp_path, monkeypatch):
     import json
-    res, kospi, kosdaq = tmp_path / "results", tmp_path / "kospi", tmp_path / "kosdaq"
-    for p in (res, kospi, kosdaq):
+    res, daily = tmp_path / "results", tmp_path / "daily"
+    for p in (res, daily):
         p.mkdir()
-    for d in ("20180614", "20261204"):
-        (kospi / f"{d}.csv").write_text("code\n", encoding="utf-8")
-    (kosdaq / "20261207.csv").write_text("code\n", encoding="utf-8")
+    for d in ("20180614", "20261207"):
+        (daily / f"{d}.csv").write_text("code\n", encoding="utf-8")
+    (daily / "_UNIFIED.json").write_text(json.dumps({"state": "merged", "merged_at": "2026-12-07 23:30"}), encoding="utf-8")
     (res / "universe_replay_latest.json").write_text(json.dumps({"summary": [{"계좌": "KIS 안D"}], "trades": []},
                                                                 ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(dash, "RESULTS_DIR", res)
-    monkeypatch.setattr(dash, "KOSPI_DAILY", kospi)
-    monkeypatch.setattr(dash, "MACRO_DAILY", kosdaq)
+    monkeypatch.setattr(dash, "MACRO_DAILY", daily)
+    monkeypatch.setattr(dash, "UNIFY_MARKER", daily / "_UNIFIED.json")
     r = dash.app.test_client().get("/api/universe").get_json()
-    assert r["kospi"] == {"first": "20180614", "last": "20261204", "n": 2}
-    assert r["kosdaq"]["last"] == "20261207"
-    assert r["replay"]["summary"][0]["계좌"] == "KIS 안D" and r["compare"] is None
+    assert r["daily"] == {"first": "20180614", "last": "20261207", "n": 2}
+    assert r["unify"]["state"] == "merged"
+    assert r["replay"]["summary"][0]["계좌"] == "KIS 안D" and "compare" not in r and "kospi" not in r
     assert set(r["tasks"]) == set(HEAVY)
 
 
@@ -132,25 +132,17 @@ def test_universe_panel_wired():
     for t in HEAVY:
         assert f"uniRun('{t}'" in src, t
     assert "id=\"uni-sec\"" in src and "uniLoad();" in src and "'uni-trades-rows'" in src
-
-
-def test_universe_scripts_write_json_with_null_for_nan(tmp_path):
-    import json
-    import pandas as pd
-    import market_compare as MC
-    p = tmp_path / "mc.json"
-    MC.save_latest_json(pd.DataFrame([{"strategy": "x", "live": "", "kosdaq_real_cagr_pct": float("nan")}]),
-                        {"kosdaq": ("20180614", "20261204", 1800)}, ["kosdaq"], 2.0, path=str(p))
-    d = json.loads(p.read_text(encoding="utf-8"))
-    assert d["rows"][0]["kosdaq_real_cagr_pct"] is None and d["periods"]["kosdaq"]["n_codes"] == 1800
+    for gone in ("uni-f-uni", "uni-f-mkt", "uniCompare", "uni-cmp-rows", "market_compare_latest"):
+        assert gone not in src, gone
+    assert not os.path.exists(os.path.join(HERE, "market_compare.py")), "시장 비교 스크립트는 통합 결정으로 삭제"
 
 
 def test_universe_replay_labels_selection_method():
     """[2026-12-07] 재현이 강도 v2·개선 AI 중 무엇으로 골랐는지 헷갈림 — 결과마다 '선정' 칸을 단다."""
     import universe_replay as UR
     assert "거래대금" in UR.SELECTION and "미사용" in UR.SELECTION
-    tr = [{"계좌": "a", "유니버스": "국내 전체", "선정": UR.SELECTION, "청산사유": "만기", "수익률%": 1.0, "시장": "코스피"}]
-    eq = [{"계좌": "a", "유니버스": "국내 전체", "날짜": "20260630", "총자산": 10_000_000}]
+    tr = [{"계좌": "a", "선정": UR.SELECTION, "청산사유": "만기", "수익률%": 1.0}]
+    eq = [{"계좌": "a", "날짜": "20260630", "총자산": 10_000_000}]
     assert UR.summarize(tr, eq, 10_000_000).iloc[0]["선정"] == UR.SELECTION
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
     assert 'id="uni-f-sel"' in src and "<th>선정</th>" in src and "점수를 매긴 신호 비율" in src
@@ -181,11 +173,53 @@ def test_universe_replay_account_mode_filters_and_orders_by_score():
             "eb": {"by": {"20260630": [("000003", 9e9), ("000004", 1e9)]}, "trades": []}}
     sc = {"v2": {("ea", "000001", "20260630"): 3.0, ("ea", "000002", "20260630"): 8.0,   # 000001 은 기준 미달
                  ("eb", "000004", "20260630"): 9.0}}                                         # 000003 은 점수 없음(면제)
-    tr, eq = UR.simulate(_view(), sigs, px, cal, {"fee_pct": 0, "slip_pct": 0, "tax_pct": 0}, 10_000_000, {}, {}, set(),
-                         "acc", "국내 전체", mode="account", scores=sc)
+    tr, eq = UR.simulate(_view(), sigs, px, cal, {"fee_pct": 0, "slip_pct": 0, "tax_pct": 0}, 10_000_000, {},
+                         "acc", mode="account", scores=sc)
     got = {t["전략"]: (t["종목코드"], t["점수"], t["선정"]) for t in tr}
     assert got["a"] == ("000002", 8.0, "계좌 설정(강도 v2)"), "기준(5.7) 미달 000001 은 거래대금이 커도 버림"
     assert got["b"][0] == "000004", "면제 전략도 점수 높은 순 — 점수 없는 000003 은 뒤"
-    tr2, _ = UR.simulate(_view(), sigs, px, cal, {"fee_pct": 0, "slip_pct": 0, "tax_pct": 0}, 10_000_000, {}, {}, set(),
-                         "acc", "국내 전체", mode="tv", scores=sc)
+    tr2, _ = UR.simulate(_view(), sigs, px, cal, {"fee_pct": 0, "slip_pct": 0, "tax_pct": 0}, 10_000_000, {},
+                         "acc", mode="tv", scores=sc)
     assert {t["종목코드"] for t in tr2} == {"000001", "000003"}, "거래대금 순이면 점수와 무관"
+
+
+def test_universe_replay_drops_modes_identical_to_account():
+    """[2026-12-07] 세 계좌가 다 강도 v2 면 '강도 v2 순' = '계좌 설정' — 같은 결과 두 번(중복처럼 보임) 대신 생략."""
+    import universe_replay as UR
+    keep, notes = UR.dedupe_modes(["account", "v2", "ai", "tv"], {"k": _view()})
+    assert keep == ["account", "ai", "tv"] and "v2" in notes and "계좌 설정" in notes["v2"]
+    v = _view()
+    v["score_by"] = {"a": "ai", "b": "v2"}                       # 본계좌처럼 한 전략이 AI 면 v2 순은 다른 결과
+    keep, notes = UR.dedupe_modes(["account", "v2", "ai", "tv"], {"k": v})
+    assert keep == ["account", "v2", "ai", "tv"] and not notes
+
+
+def test_dashboard_replay_summary_is_per_mode():
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert "선정 방식별 수익률%" in src and "mode_notes" in src and "const _uniKeep=" in src, "통합 전 결과는 국내 전체 줄만"
+
+
+def test_universe_replay_max_hold_blocks_new_buys_until_sold():
+    """[2026-12-07] 계좌 최대 보유 N — 다 차 있으면 매도로 빌 때까지 새로 안 삼(돈은 N칸으로 나눔)."""
+    import universe_replay as UR
+    cal = [f"202607{d:02d}" for d in range(1, 9)]
+    codes = [f"00000{i}" for i in range(1, 7)]
+    px = {d: {c: (1000.0, 1000.0, 1000.0) for c in codes} for d in cal}
+    v = _view()
+    v.update(slots={"a": 5, "b": 5}, holding={"a": 3, "b": 3}, exempt={"a", "b"})
+    sigs = {"ea": {"by": {d: [(c, 1e9) for c in codes[:3]] for d in cal}, "trades": []},
+            "eb": {"by": {d: [(c, 1e9) for c in codes[3:]] for d in cal}, "trades": []}}
+    costs = {"fee_pct": 0, "slip_pct": 0, "tax_pct": 0}
+    tr, eq = UR.simulate(v, sigs, px, cal, costs, 9_000_000, {}, "acc", mode="tv", max_hold=3)
+    assert max(e["보유종목수"] for e in eq) == 3
+    first = [t for t in tr if t["매수일"] == cal[0]]
+    assert len(first) == 3 and {t["전략"] for t in first} == {"a"}, "빈 칸 3개는 우선순위 높은 전략부터"
+    assert all(abs(t["매수금액"] - 3_000_000) < 1000 for t in first), "돈은 3칸으로 나눔"
+    assert not [t for t in tr if cal[0] < t["매수일"] < cal[3]], "가득 찬 동안(만기 3일째 매도 전)은 새 매수 없음"
+    tr0, eq0 = UR.simulate(v, sigs, px, cal, costs, 9_000_000, {}, "acc", mode="tv")
+    assert max(e["보유종목수"] for e in eq0) == 6, "한도 없으면 계좌 설정(전략별 칸) 그대로"
+
+
+def test_dashboard_replay_max_hold_input():
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert 'id="uni-maxhold"' in src and 'cmd += ["--max-hold", mh]' in src and "1 <= int(mh) <= 20" in src

@@ -641,7 +641,7 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
             (df["date"] <= cal[min(len(cal) - 1, i1 + 45)])].reset_index(drop=True)
     m = df[df["date"].isin(win)].groupby("date")["change_pct"].mean().reindex(win).fillna(0)
     meq = (1 + m / 100).cumprod() * CAPITAL0
-    state["market"] = {"name": "시장(코스닥 유니버스 동일가중)", **curve_stats(meq)}
+    state["market"] = {"name": "시장(일봉 유니버스 동일가중)", **curve_stats(meq)}   # [2026-12-07] 통합 뒤 = 국내 전체
     import strategy_engine as E
     R = {}
     kept = {}                                   # 강도 모드: 전략별 기간 내 매매(강도는 한꺼번에 계산)

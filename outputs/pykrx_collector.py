@@ -29,6 +29,24 @@ from progress import print_bar, print_event
 DATA_DIR = "./macro_data/daily"
 os.makedirs(DATA_DIR, exist_ok=True)
 
+# [2026-12-07] 국내 전체 통합 — unify_market.py merge 가 macro_data/daily 에 코스피를 합치고 이 표시 파일을 남긴다.
+# 표시가 있으면 매일 수집도 코스닥+코스피를 **한 파일**에 받는다(없으면 예전처럼 코스닥만 — rollback 하면 자동 복귀).
+# 표시 위치는 DATA_DIR 이 아니라 고정 경로 — update_macro_daily 가 DATA_DIR 을 임시폴더로 바꿔 부를 때도 같은 판단.
+_UNIFY_MARKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "macro_data", "daily", "_UNIFIED.json")
+
+
+def collect_markets():
+    """지금 받을 시장 — 통합 표시가 있으면 ("KOSDAQ", "KOSPI"), 없으면 ("KOSDAQ",)."""
+    try:
+        import json as _json
+        with open(_UNIFY_MARKER, encoding="utf-8") as f:
+            st = (_json.load(f) or {}).get("state")
+        if st in ("merging", "merged", "retrained"):
+            return ("KOSDAQ", "KOSPI")
+    except Exception:
+        pass
+    return ("KOSDAQ",)
+
 # stock.db 경로 후보 (환경변수 > 상대경로 > 절대경로)
 _STOCK_DB_CANDIDATES = [
     os.getenv("STOCK_DB", ""),
@@ -133,7 +151,47 @@ def _upsert_to_stock_db(df_merged, date_str):
         print_event(f"  [stock.db] UPSERT 실패 (파이프라인 무관): {e}")
 
 
-def collect_macro_data(start_date_str, end_date_str, market="KOSDAQ"):
+def _fetch_market(date_str, market):
+    """하루 · 한 시장 → DataFrame(빈 응답이면 None). 예외는 그대로 올린다(호출부가 재시도)."""
+    df_ohlcv = stock.get_market_ohlcv(date_str, market)
+    if df_ohlcv is None or df_ohlcv.empty or (df_ohlcv["종가"] == 0).all():
+        return None
+    df_ohlcv = df_ohlcv.reset_index()
+    df_ohlcv.rename(columns={
+        '티커': 'code', '시가': 'open', '고가': 'high',
+        '저가': 'low', '종가': 'close', '거래량': 'volume',
+        '거래대금': 'trading_value', '등락률': 'change_pct',
+    }, inplace=True)
+
+    time.sleep(random.uniform(0.5, 1.5))
+    df_foreigner = stock.get_market_net_purchases_of_equities_by_ticker(
+        date_str, date_str, market, "외국인")
+    if not df_foreigner.empty:
+        df_foreigner = df_foreigner.reset_index()[['티커', '순매수거래대금']]
+        df_foreigner.rename(columns={'티커': 'code', '순매수거래대금': 'foreign_net'}, inplace=True)
+    else:
+        df_foreigner = pd.DataFrame(columns=['code', 'foreign_net'])
+
+    time.sleep(random.uniform(0.5, 1.5))
+    df_inst = stock.get_market_net_purchases_of_equities_by_ticker(
+        date_str, date_str, market, "기관합계")
+    if not df_inst.empty:
+        df_inst = df_inst.reset_index()[['티커', '순매수거래대금']]
+        df_inst.rename(columns={'티커': 'code', '순매수거래대금': 'inst_net'}, inplace=True)
+    else:
+        df_inst = pd.DataFrame(columns=['code', 'inst_net'])
+
+    df_merged = pd.merge(df_ohlcv, df_foreigner, on='code', how='left')
+    df_merged = pd.merge(df_merged, df_inst, on='code', how='left')
+    df_merged['date'] = date_str
+    return df_merged
+
+
+def collect_macro_data(start_date_str, end_date_str, market=None):
+    """[2026-12-07] market=None → collect_markets()(통합 뒤엔 코스닥+코스피를 한 파일에). 한 시장이라도 못 받으면
+    그날 파일을 쓰지 않는다 — 시장 하나가 빠진 날이 끼면 신고가·이동평균이 조용히 틀어진다(다음 실행이 다시 시도)."""
+    markets = (market,) if market else collect_markets()
+    market = "+".join(markets)
     print(f"[{market}] {start_date_str} ~ {end_date_str} 수집 시작 (스텔스 모드)")
     print("(KRX 로그인 경고는 무시하십시오.)\n")
 
@@ -169,10 +227,10 @@ def collect_macro_data(start_date_str, end_date_str, market="KOSDAQ"):
             try:
                 time.sleep(random.uniform(1.5, 3.5))
 
-                df_ohlcv = stock.get_market_ohlcv(date_str, market)
+                parts = {m: _fetch_market(date_str, m) for m in markets}
+                got = [m for m in markets if parts[m] is not None]
 
-                if (df_ohlcv is None or df_ohlcv.empty
-                        or (df_ohlcv["종가"] == 0).all()):
+                if not got:
                     # 빈/전종목0 응답 = 진짜 휴장일 수도, KRX 스로틀 오응답일 수도 있다.
                     # [2026-07-12] 첫 응답에 즉시 휴장 마커를 쓰면 스로틀 1회로 실제
                     # 거래일이 '가짜 휴장'으로 영구 스킵됨(모든 백필 경로가 마커 존중)
@@ -185,35 +243,18 @@ def collect_macro_data(start_date_str, end_date_str, market="KOSDAQ"):
                         open(save_path + ".holiday", "w").close()
                     print_event(f"  [{date_str}] 휴장일 판정({max_retries}회 연속 빈 응답) — 마커 기록")
                     break
+                if len(got) < len(markets):
+                    # [2026-12-07] 한 시장만 빈 응답 = 휴장이 아니라 스로틀 — 반쪽 파일은 쓰지 않는다
+                    miss = [m for m in markets if m not in got]
+                    if attempt < max_retries - 1:
+                        print_event(f"  [{date_str}] {','.join(miss)} 빈 응답 — 재시도 {attempt + 2}/{max_retries}")
+                        time.sleep(10)
+                        continue
+                    print_event(f"  [{date_str}] {','.join(miss)} 를 받지 못함 — 이 날은 다음 실행에서 다시 시도")
+                    break
 
-                df_ohlcv = df_ohlcv.reset_index()
-                df_ohlcv.rename(columns={
-                    '티커': 'code', '시가': 'open', '고가': 'high',
-                    '저가': 'low', '종가': 'close', '거래량': 'volume',
-                    '거래대금': 'trading_value', '등락률': 'change_pct',
-                }, inplace=True)
-
-                time.sleep(random.uniform(0.5, 1.5))
-                df_foreigner = stock.get_market_net_purchases_of_equities_by_ticker(
-                    date_str, date_str, market, "외국인")
-                if not df_foreigner.empty:
-                    df_foreigner = df_foreigner.reset_index()[['티커', '순매수거래대금']]
-                    df_foreigner.rename(columns={'티커': 'code', '순매수거래대금': 'foreign_net'}, inplace=True)
-                else:
-                    df_foreigner = pd.DataFrame(columns=['code', 'foreign_net'])
-
-                time.sleep(random.uniform(0.5, 1.5))
-                df_inst = stock.get_market_net_purchases_of_equities_by_ticker(
-                    date_str, date_str, market, "기관합계")
-                if not df_inst.empty:
-                    df_inst = df_inst.reset_index()[['티커', '순매수거래대금']]
-                    df_inst.rename(columns={'티커': 'code', '순매수거래대금': 'inst_net'}, inplace=True)
-                else:
-                    df_inst = pd.DataFrame(columns=['code', 'inst_net'])
-
-                df_merged = pd.merge(df_ohlcv, df_foreigner, on='code', how='left')
-                df_merged = pd.merge(df_merged, df_inst, on='code', how='left')
-                df_merged['date'] = date_str
+                df_merged = pd.concat([parts[m] for m in markets], ignore_index=True)
+                df_merged = df_merged.drop_duplicates("code", keep="first")
 
                 # 원자적 쓰기(2026-07-12): 쓰다 죽은 부분 CSV 가 '존재=수집완료' 스킵에
                 # 걸려 영구 잔존하던 것 방지(잘린 날짜는 지표·백테스트를 조용히 왜곡).
