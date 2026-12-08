@@ -4093,7 +4093,6 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="tab"         onclick="showTab('backtest')">&#x1F4C8; &#xBC31;&#xD14C;&#xC2A4;&#xD2B8;</div>
   <div class="tab"         onclick="showTab('aimodel')">&#x1F916; AI&#xBAA8;&#xB378;</div>
   <div class="tab"         onclick="showTab('datalogs')">&#x1F4DC; &#xB370;&#xC774;&#xD130;+&#xB85C;&#xADF8;</div>
-  <div class="tab"         onclick="showTab('intraday')">&#x1F4F0; &#xC7A5;&#xC911;&#xC2DC;&#xD669;</div>
 </div>
 
 <!-- ===== 개요 ===== -->
@@ -4483,6 +4482,19 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <span style="color:#64748b">· 맨 오른쪽 칸에서 선정 방식끼리 수익률을 비교</span></div>
     <div id="uni-sum" style="overflow-x:auto"></div>
     <div id="uni-chart" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:10px;margin-top:8px"></div>
+    <h3 style="font-size:14px;color:#e2e8f0;margin:14px 0 6px">전략별 손익 곡선 — <span style="color:#38bdf8">● 강도 v2</span> vs <span style="color:#f472b6">● 개선 AI</span>
+      <span style="color:#64748b;font-size:11px;font-weight:400">(국내 전체 · 6/30~ 재현 · 누적 손익 원 · 카드를 누르면 크게)</span>
+      <select id="uni-sc-acc" onchange="uniStratCurves()" title="계좌 — 전체는 세 계좌 합" style="margin-left:6px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:2px 6px;font-size:12px"></select>
+      <span id="uni-sc-meta" style="color:#64748b;font-size:11px;font-weight:400"></span></h3>
+    <div id="uni-sc" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px"></div>
+    <div id="uni-modal" onclick="if(event.target===this)uniCurveClose()" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.78);z-index:9999;align-items:center;justify-content:center">
+      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px 16px;width:min(1100px,94vw)">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px"><b id="uni-modal-title" style="color:#e2e8f0;font-size:15px"></b>
+          <span id="uni-modal-read" style="font-size:12px;color:#94a3b8"></span>
+          <button class="runbtn" style="margin-left:auto" onclick="uniCurveClose()">닫기 ✕</button></div>
+        <div id="uni-modal-body"></div>
+      </div>
+    </div>
     <details style="margin-top:10px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px 10px">
       <summary style="cursor:pointer;font-size:13px;color:#cbd5e1">전략별 성적</summary>
       <div id="uni-strat" style="margin-top:8px;overflow-x:auto"></div>
@@ -4676,7 +4688,6 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>
         <button class="runbtn" onclick="runTask('paper_tracker','페이퍼 추적')">페이퍼 추적</button>
         <button class="runbtn" onclick="runTask('preview','장중 예비후보')">장중예비</button>
-        <button class="runbtn" onclick="runTask('market_grid','장중시황 그리드')">시황그리드</button>
         <button class="runbtn" onclick="runTask('daily_summary','텔레그램 하루요약')">텔레그램요약</button>
         <button class="runbtn" onclick="runTask('watchdog','시스템 점검(워치독)')">시스템 점검</button>
         <button class="runbtn danger" onclick="runTask('scheduler_restart','스케줄러 재시작')">스케줄러 재시작</button>
@@ -4713,37 +4724,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   </div>
 </div>
 
-<!-- ===== 장중시황 ===== -->
-<div id="tab-intraday" class="tab-content">
-  <div class="section">
-    <h2>&#xC7A5;&#xC911; &#xC2DC;&#xD669; &mdash; <span id="intra-ts" style="color:#8b949e;font-weight:400"></span>
-      <button onclick="refreshIntraday()" style="margin-left:8px;font-size:12px;padding:4px 10px;
-        background:#1e293b;border:1px solid #334155;color:#f8fafc;border-radius:6px;cursor:pointer">&#x21BB; &#xAC31;&#xC2E0;</button>
-    </h2>
-    <div id="intra-err" class="err-box" style="display:none"></div>
-    <div class="stats-row" id="intra-stats"></div>
-  </div>
-  <div class="section">
-    <h2>&#xC9C0;&#xC218; / &#xD658;&#xC728; / &#xC678;&#xAD6D;&#xC778; &#xC21C;&#xB9E4;&#xC218;</h2>
-    <table><thead><tr>
-      <th>&#xD56D;&#xBAA9;</th><th class="r">&#xD604;&#xC7AC;</th><th class="r">&#xC804;&#xC77C;&#xB300;&#xBE44;</th>
-    </tr></thead>
-    <tbody id="intra-idx"></tbody>
-    </table>
-  </div>
-  <div class="section">
-    <h2>장중 순위 (키움) <span id="grid-ts" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
-    <div id="market-grid">로딩중...</div>
-  </div>
-  <div class="section">
-    <h2>장중 잠정 예비후보 <span id="prev-ts" style="color:#8b949e;font-size:11px;font-weight:400"></span>
-      <span style="color:#f59e0b;font-size:12px;font-weight:500;margin-left:8px">※ 잠정(종가에 바뀔 수 있음)·정보용, 매매 아님</span>
-    </h2>
-    <table><thead><tr><th>전략</th><th>종목</th><th class="r">잠정가</th></tr></thead>
-    <tbody id="prev-rows"><tr><td colspan="3" style="color:#8b949e;text-align:center">장중 매시간 갱신 (intraday_preview.py)</td></tr></tbody>
-    </table>
-  </div>
-</div>
+<!-- [2026-12-08] 장중시황 탭은 사용자 요청으로 없앰(지수·키움 순위 그리드·잠정 예비후보) — API 는 남겨 둠 -->
 
 <script>
 // ── helpers ──
@@ -4754,7 +4735,7 @@ function safe(v,fallback='-'){return (v===null||v===undefined||v==='')?fallback:
 function fmtB(n){const v=Number(n||0);if(v>=1e8)return (v/1e8).toFixed(1)+'억';if(v>=1e4)return (v/1e4).toFixed(0)+'만';return fmt(v)}
 
 function showTab(id){
-  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','mock','real','strength','cutmon','backtest','aimodel','datalogs','intraday'][i]===id));
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','mock','real','strength','cutmon','backtest','aimodel','datalogs'][i]===id));
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.toggle('active',t.id==='tab-'+id));
   if(id==='backtest' && typeof pbtInit==='function') pbtInit();   // 기간 백테스트 테스트기(2026-10-18) — 처음 열 때 1회 로드
   if(id==='backtest' && typeof uniLoad==='function') uniLoad();   // [2026-12-07] 국내 전체 확장 검증 — 열 때마다 새로
@@ -5586,6 +5567,7 @@ function uniReplayDraw(){
       <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">${yb}${lines}</svg>
       <div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b"><span>${_uniD(dates[0])}</span><span>${_uniD(dates[dates.length-1])}</span></div></div>`;
   }).join(''));
+  uniStratCurves();
   const B=(R.by_strategy||[]).filter(r=>_uniKeep(r)&&(!fs||(r['모드']?r['모드']===fs:r['선정']===ML[fs])));   // 예전 결과엔 '모드' 없음 → 라벨로
   setHtml('uni-strat',B.length?`<table><thead><tr><th>계좌</th><th>선정</th><th>전략</th><th class="r">매매</th><th class="r">승률%</th><th class="r">평균수익%</th><th class="r">손익합(원)</th></tr></thead><tbody>`+
     B.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td style="font-size:11px;color:#fbbf24">${_uniEsc(r['선정']||'')}</td>${_sdCell('uni-strat', r['계좌']+'|'+(r['모드']||Object.keys(ML).find(m=>ML[m]===r['선정'])||'tv')+'|'+r['전략'], r['전략'], 'replay-local', _uniEsc(r['전략']))}<td class="r">${r['매매']}</td><td class="r">${_uniN(r['승률%'])}</td>
@@ -5598,6 +5580,100 @@ function uniReplayDraw(){
   fill('uni-f-acc','계좌',[...new Set(tr.map(t=>t['계좌']))]);
   uniTrades();
 }
+// ── [2026-12-08] 전략별 손익 곡선(강도 v2 vs 개선 AI, 국내 전체 재현) + 크게 보기 팝업 ───────────────
+//   새 결과: strategy_curves(일별 실현+평가 손익). 예전 결과: 매매내역으로 실현 손익만 누적(매도일 기준, 보유중은 마지막 날).
+//   강도 v2 선 = 'v2' 방식(없고 계좌 설정과 같아 뺐으면 계좌 설정), 개선 AI 선 = 'ai' 방식. 계좌 '전체' = 세 계좌 합.
+const _UNI_LINES=[{k:'v2',name:'강도 v2',color:'#38bdf8'},{k:'ai',name:'개선 AI',color:'#f472b6'}];
+let _uniCurve=null, _uniModal=null;
+function _uniWon(v){ v=Number(v||0); const a=Math.abs(v), sg=v>0?'+':v<0?'-':'';
+  return sg+(a>=1e8?(a/1e8).toFixed(2)+'억':a>=1e4?Math.round(a/1e4).toLocaleString()+'만':Math.round(a).toLocaleString())+'원'; }
+function _uniCurveData(){
+  const R=_uni&&_uni.replay; if(!R) return null;
+  const notes=R.mode_notes||{}, modes=new Set(R.modes||(R.equity||[]).map(e=>e['모드']||'tv'));
+  const src={v2:modes.has('v2')?'v2':(notes.v2?'account':null), ai:modes.has('ai')?'ai':(notes.ai?'account':null)};
+  const acc=(document.getElementById('uni-sc-acc')||{}).value||'';
+  const C=R.strategy_curves, per={};
+  const arr=(st,k,n)=>{ const o=per[st]||(per[st]={}); return o[k]||(o[k]=new Array(n).fill(0)); };
+  let dates;
+  if(C&&C.dates&&C.dates.length&&C.series&&C.series.length){
+    dates=C.dates;
+    C.series.forEach(x=>{ if(acc&&x['계좌']!==acc) return;
+      _UNI_LINES.forEach(L=>{ if(src[L.k]!==x['모드']) return; const a=arr(x['전략'],L.k,dates.length);
+        (x.pnl||[]).forEach((v,i)=>{ a[i]+=Number(v||0); }); }); });
+  } else {
+    dates=[...new Set((R.equity||[]).filter(_uniKeep).map(e=>e['날짜']))].sort();
+    const di=Object.fromEntries(dates.map((d,i)=>[d,i]));
+    (R.trades||[]).filter(_uniKeep).forEach(t=>{ if(acc&&t['계좌']!==acc) return;
+      _UNI_LINES.forEach(L=>{ if(src[L.k]!==(t['모드']||'tv')) return; const a=arr(t['전략'],L.k,dates.length);
+        const d=t['매도일']||dates[dates.length-1]; let i=di[d]; if(i==null){ i=dates.findIndex(x=>x>=d); if(i<0) i=dates.length-1; }
+        for(let j=i;j<dates.length;j++) a[j]+=Number(t['손익(원)']||0); }); });
+  }
+  return {dates, per, src, exact:!!(C&&C.series&&C.series.length)};
+}
+function _uniCurveSvg(dates, per, big){
+  const W=big?1040:300, H=big?420:120, PL=big?70:6, PR=big?14:6, PT=big?12:6, PB=big?26:6;
+  const lines=_UNI_LINES.filter(L=>per[L.k]);
+  const all=[0]; lines.forEach(L=>per[L.k].forEach(v=>all.push(v)));
+  let lo=Math.min(...all), hi=Math.max(...all); if(hi===lo){ hi+=1; lo-=1; }
+  const n=dates.length, X=i=>PL+(n>1?i*(W-PL-PR)/(n-1):0), Y=v=>PT+(hi-v)*(H-PT-PB)/(hi-lo);
+  let g=`<line x1="${PL}" x2="${W-PR}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" stroke="#475569" stroke-dasharray="3,3"/>`;
+  if(big){
+    [hi,(hi+lo)/2,lo].forEach(v=>{ g+=`<line x1="${PL}" x2="${W-PR}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="#1e293b"/>`+
+      `<text x="${PL-6}" y="${(Y(v)+4).toFixed(1)}" text-anchor="end" font-size="11" fill="#94a3b8">${_uniWon(v)}</text>`; });
+    g+=`<text x="${PL-6}" y="${(Y(0)+4).toFixed(1)}" text-anchor="end" font-size="11" fill="#cbd5e1">0</text>`;
+    [0,Math.floor((n-1)/2),n-1].forEach((i,j)=>{ g+=`<text x="${X(i).toFixed(1)}" y="${H-6}" text-anchor="${['start','middle','end'][j]}" font-size="11" fill="#64748b">${_uniD(dates[i])}</text>`; });
+  }
+  lines.forEach(L=>{ g+=`<polyline fill="none" stroke="${L.color}" stroke-width="${big?2:1.6}" points="${per[L.k].map((v,i)=>X(i).toFixed(1)+','+Y(v).toFixed(1)).join(' ')}"/>`; });
+  if(big) g+=`<line id="uni-modal-vline" x1="-10" x2="-10" y1="${PT}" y2="${H-PB}" stroke="#94a3b8" stroke-width="1"/>`+
+    `<rect x="${PL}" y="${PT}" width="${W-PL-PR}" height="${H-PT-PB}" fill="transparent" onmousemove="uniCurveHover(event)" onmouseleave="uniCurveHover(null)"/>`;
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" data-pl="${PL}" data-pr="${PR}" data-w="${W}">${g}</svg>`;
+}
+function _uniLegend(per){
+  return _UNI_LINES.filter(L=>per[L.k]).map(L=>{ const v=per[L.k][per[L.k].length-1];
+    return `<span style="color:${L.color}">● ${L.name} <b style="color:${v>=0?'#10b981':'#f87171'}">${_uniWon(v)}</b></span>`; }).join(' &nbsp;')
+    ||'<span style="color:#64748b">강도 v2·개선 AI 재현 매매 없음</span>';
+}
+function uniStratCurves(){
+  const R=_uni&&_uni.replay; const box=document.getElementById('uni-sc'); if(!box) return;
+  const sel=document.getElementById('uni-sc-acc');
+  if(sel&&R){ const accs=[...new Set((R.equity||[]).filter(_uniKeep).map(e=>e['계좌']))]; const cur=sel.value;
+    const want=['<option value="">계좌 전체(합)</option>'].concat(accs.map(a=>`<option value="${_uniEsc(a)}">${_uniEsc(a)}</option>`)).join('');
+    if(sel.dataset.opts!==want){ sel.innerHTML=want; sel.dataset.opts=want; sel.value=accs.includes(cur)?cur:''; } }
+  const D=_uniCurveData(); _uniCurve=D;
+  if(!D||D.dates.length<2){ box.innerHTML='<div style="color:#8b949e;font-size:12px">재현 결과가 없습니다 — 위 [6/30~ 계좌 재현]</div>'; return; }
+  if(!D.src.v2&&!D.src.ai){ box.innerHTML='<div style="color:#8b949e;font-size:12px">이 결과엔 강도 v2·개선 AI 방식이 없습니다 — 재현을 다시 돌리세요</div>'; return; }
+  const strats=Object.keys(D.per).sort((a,b)=>{ const fa=D.per[a].v2||D.per[a].ai, fb=D.per[b].v2||D.per[b].ai;
+    return (fb?fb[fb.length-1]:0)-(fa?fa[fa.length-1]:0) || a.localeCompare(b); });
+  setHtml('uni-sc-meta', `· ${strats.length}전략 · ${D.exact?'일별 실현+평가 손익':'<span style="color:#fbbf24">실현 손익만(예전 결과 — 재현을 다시 돌리면 일별 평가 포함)</span>'}`);
+  box.innerHTML=strats.map(st=>`<div onclick="uniCurveOpen(this.dataset.st)" data-st="${_uniEsc(st)}" title="클릭: 크게 보기"
+      style="cursor:zoom-in;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px">
+      <div style="font-size:12px;color:#e2e8f0;margin-bottom:2px"><b>${_uniEsc(st)}</b></div>
+      <div style="font-size:11px;margin-bottom:4px">${_uniLegend(D.per[st])}</div>
+      ${_uniCurveSvg(D.dates, D.per[st], false)}
+      <div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b"><span>${_uniD(D.dates[0])}</span><span>${_uniD(D.dates[D.dates.length-1])}</span></div></div>`).join('')
+    ||'<div style="color:#8b949e;font-size:12px">이 계좌엔 매매가 없습니다</div>';
+}
+function uniCurveOpen(st){
+  const D=_uniCurve; if(!D||!D.per[st]) return;
+  _uniModal={st, dates:D.dates, per:D.per[st]};
+  const acc=(document.getElementById('uni-sc-acc')||{}).value||'계좌 전체(합)';
+  setHtml('uni-modal-title', `${_uniEsc(st)} <span style="font-weight:400;color:#94a3b8;font-size:12px">· ${_uniEsc(acc)} · 국내 전체 재현 누적 손익</span> &nbsp;<span style="font-size:12px;font-weight:400">${_uniLegend(D.per[st])}</span>`);
+  setHtml('uni-modal-read', '마우스를 올리면 그날 값');
+  setHtml('uni-modal-body', _uniCurveSvg(D.dates, D.per[st], true));
+  const m=document.getElementById('uni-modal'); if(m) m.style.display='flex';
+}
+function uniCurveClose(){ const m=document.getElementById('uni-modal'); if(m) m.style.display='none'; _uniModal=null; }
+function uniCurveHover(ev){
+  const M=_uniModal, vl=document.getElementById('uni-modal-vline'); if(!M||!vl) return;
+  if(!ev){ vl.setAttribute('x1',-10); vl.setAttribute('x2',-10); return; }
+  const svg=ev.target.ownerSVGElement||ev.target; const r=svg.getBoundingClientRect();
+  const W=Number(svg.dataset.w), PL=Number(svg.dataset.pl), PR=Number(svg.dataset.pr), n=M.dates.length;
+  const x=(ev.clientX-r.left)*W/r.width; const i=Math.max(0,Math.min(n-1,Math.round((x-PL)/((W-PL-PR)/Math.max(1,n-1)))));
+  const xi=PL+i*(W-PL-PR)/Math.max(1,n-1); vl.setAttribute('x1',xi); vl.setAttribute('x2',xi);
+  setHtml('uni-modal-read', `${_uniD(M.dates[i])} · `+_UNI_LINES.filter(L=>M.per[L.k]).map(L=>`<span style="color:${L.color}">${L.name} ${_uniWon(M.per[L.k][i])}</span>`).join(' · '));
+}
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') uniCurveClose(); });
+
 function uniTrades(){
   const tr=((_uni&&_uni.replay&&_uni.replay.trades)||[]).filter(_uniKeep);
   const fa=(document.getElementById('uni-f-acc')||{}).value||'', fq=((document.getElementById('uni-f-q')||{}).value||'').trim().toLowerCase();
@@ -6150,46 +6226,6 @@ function fillLogs(logs, files){
   }).join('')||'<tr><td colspan="4" style="color:#9ca3af;text-align:center">파일 목록 없음</td></tr>');
 }
 
-async function refreshIntraday(){
-  try{
-    const d=await fetch('/api/intraday/refresh',{method:'POST',headers:{'X-Dashboard-Action':'1'}}).then(r=>r.json());
-    fillIntraday(d);
-  }catch(e){
-    const eb=document.getElementById('intra-err');
-    if(eb){eb.style.display='flex';eb.textContent='갱신 실패: '+e.message;}
-  }
-}
-
-function fillIntraday(d){
-  const errEl=document.getElementById('intra-err');
-  if(!d||d.error){
-    if(errEl){errEl.style.display='flex';errEl.textContent=(d&&d.error)||'장중 데이터 없음 (intraday_monitor.py 실행 필요)';}
-    return;
-  }
-  if(errEl)errEl.style.display='none';
-  setTxt('intra-ts', d.updated_at||'');
-  const data=d.data||{};
-  const statsRows=[
-    {l:'KOSPI', v:data.kospi_price, c:data.kospi_chg_pct},
-    {l:'KOSDAQ', v:data.kosdaq_price, c:data.kosdaq_chg_pct},
-    {l:'USD/KRW', v:data.usdkrw, c:data.usdkrw_chg},
-  ];
-  setHtml('intra-stats', statsRows.map(r=>
-    `<div class="stat"><div class="v ${clr(r.c)}">${fmt(r.v)}</div><div class="l">${r.l} <span style="font-size:11px;color:${clr(r.c)==='pos'?'#10b981':'#ef4444'};text-transform:none">(${r.c!=null?(Number(r.c)>=0?'+':'')+Number(r.c).toFixed(2)+'%':'-'})</span></div></div>`
-  ).join(''));
-  const idxFields=[
-    ['KOSPI', data.kospi_price, data.kospi_chg_pct],
-    ['KOSDAQ', data.kosdaq_price, data.kosdaq_chg_pct],
-    ['USD/KRW', data.usdkrw, data.usdkrw_chg],
-    ['외국인 순매수', data.for_net_buy, null],
-    ['기관 순매수', data.inst_net_buy, null],
-  ];
-  setHtml('intra-idx', idxFields.map(([l,v,c])=>
-    `<tr><td style="font-weight:600;color:#e2e8f0">${l}</td><td class="r" style="font-size:14px">${fmt(v)}</td>
-     <td class="r ${c!=null?clr(c):'neu'}" style="font-weight:700">${c!=null?(Number(c)>=0?'+':'')+Number(c).toFixed(2)+'%':'-'}</td></tr>`
-  ).join(''));
-}
-
 let _lastData=null;
 async function load(){
   const ts=document.getElementById('ts');
@@ -6225,62 +6261,7 @@ async function load(){
   _r(fillAIRegistry, d.ai_registry);
   _r(fillAIJobs, d.ai_jobs);
   _r(fillLogs, d.logs, d.files);
-  fetch('/api/intraday').then(r=>r.json()).then(fillIntraday).catch(()=>{});
-  fetch('/api/preview').then(r=>r.json()).then(fillPreview).catch(()=>{});
-  fetch('/api/marketgrid').then(r=>r.json()).then(fillMarketGrid).catch(()=>{});
   if(typeof realLoad==='function') realLoad();      // [§96] 본계좌 탭도 같은 주기로
-}
-
-function _pctS(v){v=Number(v||0);return '<span class="'+(v>=0?'pos':'neg')+'" style="font-weight:600">'+(v>=0?'+':'')+v.toFixed(2)+'%</span>';}
-function _amtS(v){v=Number(v||0);return '<span class="'+(v>=0?'pos':'neg')+'" style="font-weight:600">'+(v>=0?'+':'')+v.toLocaleString()+'</span>';}
-const _GRID=[
-  ['volume','거래량', r=>_pctS(r.change_pct)],
-  ['change','상승률', r=>_pctS(r.change_pct)],
-  ['netbuy','기관+외인 순매수(천만)', r=>_amtS(r.net)],
-  ['netsell','기관+외인 순매도(천만)', r=>_amtS(r.net)],
-  ['new_high','신고가', r=>_pctS(r.change_pct)],
-  ['sector','업종등락', r=>_pctS(r.change_pct)],
-];
-function _gridCard(title, rows, valf){
-  const inner=(rows&&rows.length)
-    ? rows.slice(0,20).map((r,i)=>`<div style="display:flex;justify-content:space-between;gap:6px;font-size:12px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.05)">
-        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#cbd5e1"><span style="color:#64748b;margin-right:4px">${i+1}.</span>${r.name||r.code||''}</span>
-        <span style="white-space:nowrap">${valf(r)}</span></div>`).join('')
-    : '<div style="color:#64748b;font-size:12px;padding:4px 0">-</div>';
-  return `<div style="flex:1;min-width:180px;background:#1f2937;border:1px solid #374151;border-radius:10px;padding:12px;box-shadow:0 1px 3px rgba(0,0,0,0.1)">
-    <div style="font-size:12px;color:#9ca3af;margin-bottom:8px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px">${title}</div>
-    <div style="max-height:120px;overflow-y:auto;padding-right:4px">${inner}</div></div>`;
-}
-function fillMarketGrid(d){
-  const el=document.getElementById('market-grid'); if(!el) return;
-  const ts=document.getElementById('grid-ts'); if(ts) ts.textContent=d&&d.updated?'('+d.updated+')':'';
-  const mk=(d&&d.markets)||{};
-  if(!Object.keys(mk).length){ el.innerHTML='<div style="color:#9ca3af;font-size:13px">장중 갱신 대기 (market_grid.py)</div>'; return; }
-  let html='';
-  for(const [key,label] of [['kospi','코스피'],['kosdaq','코스닥']]){
-    const m=mk[key]||{};
-    html+=`<div style="font-size:14px;color:#38bdf8;font-weight:700;margin:16px 0 8px;display:flex;align-items:center;gap:8px">${label}${m.error?' <span style="color:#ef4444;font-size:12px;font-weight:normal">'+m.error+'</span>':''}</div>`;
-    html+='<div style="display:flex;flex-wrap:wrap;gap:12px">'+
-      _GRID.map(([k,t,vf])=>_gridCard(t, m[k], vf)).join('')+'</div>';
-  }
-  el.innerHTML=html;
-}
-
-const _STRAT_KR={high_500d_filt:'500일신고가',high_52w_filt:'52주신고가',rsi_reversal:'RSI반전',rsi_vol:'RSI+거래량'};
-function fillPreview(d){
-  const tb=document.getElementById('prev-rows'); if(!tb) return;
-  const ts=document.getElementById('prev-ts');
-  if(ts) ts.textContent=d&&d.updated?'('+d.updated+' 기준)':'';
-  const items=(d&&d.items)||[];
-  if(!items.length){
-    tb.innerHTML='<tr><td colspan="3" style="color:#9ca3af;text-align:center">잠정 후보 없음 (장중 갱신)</td></tr>';
-    return;
-  }
-  tb.innerHTML=items.slice(0,40).map(x=>
-    `<tr><td style="font-size:12px;color:#9ca3af;font-weight:500">${_STRAT_KR[x.strategy]||x.strategy}</td>
-     <td style="font-weight:500">${x.name||''} <span style="color:#64748b;font-size:12px;font-weight:normal;margin-left:4px">${x.code||''}</span></td>
-     <td class="r" style="font-weight:600;color:#e2e8f0">${fmt(x.price)}</td></tr>`
-  ).join('');
 }
 
 // ── 표 정렬(헤더 클릭) ─────────────────────────────────────────────────────

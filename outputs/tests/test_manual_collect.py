@@ -258,3 +258,32 @@ def test_universe_replay_ensemble_scores_average(monkeypatch, tmp_path):
     assert sc["ens"][("e1", "000001", "20260701")] == 6.0, "두 점수 평균"
     assert sc["ens"][("e1", "000002", "20260702")] == 6.0, "AI 가 없으면 v2 값"
     assert cov["ens"] == [2, 2]
+
+
+def test_replay_strategy_curves_add_up_to_account():
+    """[2026-12-08] 전략별 누적 손익(실현 + 그날 종가 평가) 합 = 계좌 총자산 변화."""
+    import universe_replay as UR
+    cal = ["20260630", "20260701", "20260702", "20260703"]
+    px = {"20260630": {"000001": (1000.0, 1000.0, 1000.0), "000002": (1000.0, 1000.0, 1000.0)},
+          "20260701": {"000001": (1000.0, 1100.0, 1100.0), "000002": (1000.0, 1000.0, 900.0)},
+          "20260702": {"000001": (1100.0, 1200.0, 1200.0), "000002": (900.0, 900.0, 950.0)},
+          "20260703": {"000001": (1200.0, 1200.0, 1200.0), "000002": (950.0, 950.0, 950.0)}}
+    v = _view()
+    v["exempt"] = {"a", "b"}
+    sigs = {"ea": {"by": {"20260630": [("000001", 9e9)]}, "trades": []},
+            "eb": {"by": {"20260630": [("000002", 9e9)]}, "trades": []}}
+    tr, eq = UR.simulate(v, sigs, px, cal, {"fee_pct": 0.015, "slip_pct": 0, "tax_pct": 0.2}, 10_000_000, {}, "acc",
+                         mode="tv", max_hold=0)
+    C = UR.strategy_curves(eq)
+    assert C["dates"] == cal and {s["전략"] for s in C["series"]} == {"a", "b"}
+    for i in range(len(cal)):
+        assert abs(sum(s["pnl"][i] for s in C["series"]) - (eq[i]["총자산"] - 10_000_000)) <= 2
+    a = [s for s in C["series"] if s["전략"] == "a"][0]["pnl"]
+    assert a[0] == 0 and a[1] > 0 and a[-1] == a[1], "a: 산 날 0 → 오른 날 만기(2일) 청산 → 그 뒤엔 실현손익 그대로"
+
+
+def test_dashboard_strategy_curves_and_no_intraday_tab():
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert 'id="uni-sc"' in src and "function uniStratCurves()" in src and "function uniCurveOpen(st)" in src
+    assert 'id="uni-modal"' in src and "uniCurveHover(event)" in src and "e.key==='Escape'" in src
+    assert 'id="tab-intraday"' not in src and "showTab('intraday')" not in src, "장중시황 탭 없앰"

@@ -94,7 +94,7 @@ def test_session_cookie_is_samesite_and_httponly(dash):
 def test_dashboard_js_sends_the_action_header():
     """서버가 헤더를 요구하는데 페이지가 안 보내면 버튼이 전부 죽는다 — 둘을 함께 묶는다."""
     src = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    for call in ("fetch('/api/run/'+task,", "fetch('/api/intraday/refresh',"):
+    for call in ("fetch('/api/run/'+task,",):     # [2026-12-08] 장중시황 탭(intraday/refresh 버튼) 없앰
         i = src.find(call)
         assert i != -1, f"{call} 호출을 찾지 못했다"
         assert "X-Dashboard-Action" in src[i:i + 120], f"{call} 에 액션 헤더가 없다"

@@ -274,11 +274,14 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, acc_label, mode=
                             - (p["qty"] * p["entry_px"] * _cost_pct(costs, d) / 100 if closed else 0)),
         }
 
+    realized = defaultdict(float)                          # [12-08] 전략별 누적 실현손익(원) — 전략별 곡선용
+
     def close_pos(code, d, price, reason):
         nonlocal cash
         p = pos.pop(code)
         cost = p["qty"] * p["entry_px"] * _cost_pct(costs, d) / 100
         cash += p["qty"] * price - cost
+        realized[p["strategy"]] += p["qty"] * (price - p["entry_px"]) - cost
         trades.append(row(p, code, d, price, reason, True))
 
     for i, d in enumerate(cal):
@@ -352,8 +355,13 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, acc_label, mode=
             elif i >= p["exit_idx"] and c and c > 0:
                 close_pos(code, d, c, "만기")
         mv = sum(p["qty"] * last_close.get(code, p["entry_px"]) for code, p in pos.items())
+        unreal = defaultdict(float)
+        for code, p in pos.items():
+            unreal[p["strategy"]] += p["qty"] * (last_close.get(code, p["entry_px"]) - p["entry_px"])
         eq.append({"계좌": acc_label, "모드": mode, "선정": sel_label, "날짜": d,
-                   "현금": round(cash), "평가금액": round(mv), "총자산": round(cash + mv), "보유종목수": len(pos)})
+                   "현금": round(cash), "평가금액": round(mv), "총자산": round(cash + mv), "보유종목수": len(pos),
+                   # [12-08] 전략별 누적 손익(실현 + 그날 종가 평가, 원) — main 이 strategy_curves 로 옮기고 표에선 뺀다
+                   "전략손익": {ln: round(realized[ln] + unreal[ln]) for ln in prio}})
 
     d = cal[-1]
     for code, p in pos.items():                              # 아직 보유 중 — 마지막 종가로 평가만
@@ -503,7 +511,8 @@ def main():
     summ = summarize(all_trades, all_eq, args.capital)
     strat = by_strategy(all_trades)
     tdf = pd.DataFrame(all_trades)
-    edf = pd.DataFrame(all_eq)
+    curves = strategy_curves(all_eq)
+    edf = pd.DataFrame([{k: v for k, v in e.items() if k != "전략손익"} for e in all_eq])
     if not tdf.empty:
         tdf = tdf.sort_values(["계좌", "모드", "매수일", "전략"])
 
@@ -533,7 +542,7 @@ def main():
             d.to_csv(p, index=False, encoding="utf-8-sig")
         print("\n저장: results/universe_replay_*_{요약,전략별,매매내역,일별자산}.csv (openpyxl 없음)")
     save_latest_json(summ, strat, tdf, edf, args, last_date, modes=modes, coverage=coverage, warnings=warnings,
-                     mode_notes=mode_notes, universe=uni)
+                     mode_notes=mode_notes, universe=uni, curves=curves)
     print(f"(총 {(time.time() - t0) / 60:.0f}분) — 점수는 워크포워드(해마다 그 이전 매매로 학습) · 손절 종가 기준")
 
 
@@ -541,8 +550,24 @@ def _records(df):
     return json.loads(df.to_json(orient="records", force_ascii=False)) if df is not None and not df.empty else []
 
 
+def strategy_curves(eq_rows):
+    """[2026-12-08] 일별 장부의 '전략손익' → {"dates": [...], "series": [{계좌, 모드, 전략, pnl: [원…]}]} (대시보드 전략별 곡선).
+    날짜는 모든 계좌·방식이 같은 달력이라 한 번만, 손익은 그 날짜 순서대로."""
+    dates, series, idx = sorted({e["날짜"] for e in eq_rows}), [], {}
+    pos_of = {d: i for i, d in enumerate(dates)}
+    for e in eq_rows:
+        for ln, v in (e.get("전략손익") or {}).items():
+            k = (e["계좌"], e.get("모드", "tv"), ln)
+            if k not in idx:
+                idx[k] = len(series)
+                series.append({"계좌": k[0], "모드": k[1], "전략": ln, "pnl": [None] * len(dates)})
+            series[idx[k]]["pnl"][pos_of[e["날짜"]]] = int(v)
+    return {"dates": dates, "series": series}
+
+
 def save_latest_json(summ, strat, tdf, edf, args, last_date, modes=("tv",), coverage=None, warnings=None,
-                     mode_notes=None, universe="국내 전체", path=os.path.join("results", "universe_replay_latest.json")):
+                     mode_notes=None, universe="국내 전체", curves=None,
+                     path=os.path.join("results", "universe_replay_latest.json")):
     """[2026-12-07] 대시보드 '국내 전체 확장 검증' 패널 · 천억이 탭 재현 칸용."""
     labels = {}
     if summ is not None and not summ.empty and "모드" in summ.columns:
@@ -553,7 +578,8 @@ def save_latest_json(summ, strat, tdf, edf, args, last_date, modes=("tv",), cove
            "coverage": coverage or {}, "warnings": warnings or [], "mode_notes": mode_notes or {},
            "max_hold": int(getattr(args, "max_hold", 0) or 0),
            "note": "지금 설정으로 재현 · 점수는 워크포워드(해마다 그 이전 매매로 학습) · 손절 종가 기준 · 왕복 0.33%",
-           "summary": _records(summ), "by_strategy": _records(strat), "trades": _records(tdf), "equity": _records(edf)}
+           "summary": _records(summ), "by_strategy": _records(strat), "trades": _records(tdf), "equity": _records(edf),
+           "strategy_curves": curves or {"dates": [], "series": []}}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False)
