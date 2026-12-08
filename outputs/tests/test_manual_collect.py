@@ -284,6 +284,6 @@ def test_replay_strategy_curves_add_up_to_account():
 
 def test_dashboard_strategy_curves_and_no_intraday_tab():
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert 'id="uni-sc"' in src and "function uniStratCurves()" in src and "function uniCurveOpen(st)" in src
-    assert 'id="uni-modal"' in src and "uniCurveHover(event)" in src and "e.key==='Escape'" in src
+    assert "showTab('stratcurve')" in src and "function scDraw()" in src and "function scOpen(st)" in src   # 곡선은 전략별 곡선 탭으로
+    assert 'id="sc-modal"' in src and "scHover(event)" in src and "e.key==='Escape'" in src
     assert 'id="tab-intraday"' not in src and "showTab('intraday')" not in src, "장중시황 탭 없앰"

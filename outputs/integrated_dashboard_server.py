@@ -2498,6 +2498,8 @@ _RUN_TASKS = {
     "universe_replay": [_VENV_PYTHON, str(BASE / "universe_replay.py")],               # 6/30~ 계좌 규칙 재현
     # [2026-12-08] 개선 AI 학습 방법 비교(같은 날 순위·최근 가중·실제 규칙 정답) — 모델은 안 바꾸고 결과만(1~2시간)
     "ai_experiment": [_VENV_PYTHON, str(BASE / "ai_experiment.py")],
+    # [2026-12-08] '전략별 곡선' 탭 — 모든 전략 × (강도 v2 / 개선 AI) 최대 N종목 자본 곡선(기간·종목 수는 화면에서)
+    "strategy_curves": [_VENV_PYTHON, str(BASE / "strategy_curves.py")],
 }
 
 # [2026-10-26 §77] 증권사 API 키를 쓰는 수집 — 매매가 도는 시간(장전 예열·09:00 매수·15:05 손절·15:21 만기)에 누르면
@@ -2512,7 +2514,7 @@ _RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"}}   # [§96] 작업별 환�
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
-_HEAVY_TASKS = {"universe_replay", "ai_experiment"}
+_HEAVY_TASKS = {"universe_replay", "ai_experiment", "strategy_curves"}
 _HEAVY_WINDOW = ("0830", "1845")
 
 
@@ -2572,7 +2574,8 @@ _RUN_CWD = {
 _RUN_PROCS: dict = {}   # task -> 마지막 Popen. 중복실행 가드용(2026-07-17).
 # ai_data/ 산출물(historical_features·trades_history·meta_model)을 공유하는 작업군 —
 # 동시 실행 시 학습이 재작성 중인 파일을 읽는 오염 발생(12:44 실사례) → 상호배제.
-_AI_GROUP = {"ai_dataset", "ai_train", "ai_pipeline", "setting_sweep", "strength_v2", "ai_experiment"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
+_AI_GROUP = {"ai_dataset", "ai_train", "ai_pipeline", "setting_sweep", "strength_v2", "ai_experiment",
+             "strategy_curves"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
 
 
 @app.after_request
@@ -2658,6 +2661,14 @@ def api_run(task):
                     logf.close()
                     return jsonify({"ok": False, "msg": "최대 보유 종목 수는 0~20 사이 숫자(0 = 계좌 설정 그대로)"}), 400
                 cmd += ["--max-hold", mh]
+        if task == "strategy_curves":              # [2026-12-08] 전략별 곡선 — 기간(YYYYMMDD) 필수 · 종목 수 1~20(빈칸 = 3)
+            st_, en_ = (request.args.get("start") or "").strip(), (request.args.get("end") or "").strip()
+            sl_ = (request.args.get("slots") or "3").strip()
+            if not (re.fullmatch(r"\d{8}", st_) and re.fullmatch(r"\d{8}", en_) and st_ < en_
+                    and sl_.isdigit() and 1 <= int(sl_) <= 20):
+                logf.close()
+                return jsonify({"ok": False, "msg": "기간(시작 < 끝, YYYYMMDD)과 최대 종목 수(1~20)를 확인하세요"}), 400
+            cmd += ["--start", st_, "--end", en_, "--slots", sl_]
         proc = _sp.Popen(
             _resolve_cmd(cmd), cwd=_RUN_CWD.get(task, str(BASE)),
             stdout=logf, stderr=_sp.STDOUT,
@@ -2711,6 +2722,30 @@ def get_universe_status():
                     "blocked": _heavy_window_block(t)}
     return {"daily": _daily_range(MACRO_DAILY), "unify": _read_json_safe(UNIFY_MARKER), "tasks": tasks,
             "replay": _read_json_safe(RESULTS_DIR / "universe_replay_latest.json")}
+
+
+@app.route("/api/stratcurves")
+def api_stratcurves():
+    """[2026-12-08] 전략별 곡선 탭 — 저장된 결과 목록 · 작업 상태 · (start·end·slots 를 주면) 그 결과."""
+    try:
+        import strategy_curves as SCV
+        p = _RUN_PROCS.get("strategy_curves")
+        lp = BASE / "logs" / "run_strategy_curves.log"
+        tail = ""
+        if lp.exists():
+            try:
+                tail = "\n".join([x for x in lp.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()][-3:])
+            except Exception:
+                pass
+        out = {"runs": SCV.list_runs(), "daily": _daily_range(MACRO_DAILY),
+               "task": {"running": p is not None and p.poll() is None, "log_tail": tail[-600:],
+                        "blocked": _heavy_window_block("strategy_curves")}}
+        st_, en_, sl_ = (request.args.get(k) or "" for k in ("start", "end", "slots"))
+        if re.fullmatch(r"\d{8}", st_) and re.fullmatch(r"\d{8}", en_) and sl_.isdigit():
+            out["result"] = SCV.load_run(st_, en_, int(sl_))
+        return jsonify(out)
+    except Exception as e:
+        return jsonify({"error": f"{type(e).__name__}: {str(e)[:200]}"})
 
 
 @app.route("/api/universe")
@@ -4093,6 +4128,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="tab"         onclick="showTab('strength')">&#x1F4AA; &#xAC15;&#xB3C4;&#xB9E4;&#xB9E4;</div>
   <div class="tab"         onclick="showTab('cutmon')">&#x1F9EA; &#xC784;&#xACC4;&#xBAA8;&#xB2C8;&#xD130;</div>
   <div class="tab"         onclick="showTab('backtest')">&#x1F4C8; &#xBC31;&#xD14C;&#xC2A4;&#xD2B8;</div>
+  <div class="tab"         onclick="showTab('stratcurve')">&#x1F4C9; 전략별 곡선</div>
   <div class="tab"         onclick="showTab('aimodel')">&#x1F916; AI&#xBAA8;&#xB378;</div>
   <div class="tab"         onclick="showTab('datalogs')">&#x1F4DC; &#xB370;&#xC774;&#xD130;+&#xB85C;&#xADF8;</div>
 </div>
@@ -4484,19 +4520,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <span style="color:#64748b">· 맨 오른쪽 칸에서 선정 방식끼리 수익률을 비교</span></div>
     <div id="uni-sum" style="overflow-x:auto"></div>
     <div id="uni-chart" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:10px;margin-top:8px"></div>
-    <h3 style="font-size:14px;color:#e2e8f0;margin:14px 0 6px">전략별 손익 곡선 — <span style="color:#38bdf8">● 강도 v2</span> vs <span style="color:#f472b6">● 개선 AI</span>
-      <span style="color:#64748b;font-size:11px;font-weight:400">(국내 전체 · 6/30~ 재현 · 누적 손익 원 · 카드를 누르면 크게)</span>
-      <select id="uni-sc-acc" onchange="uniStratCurves()" title="계좌 — 전체는 세 계좌 합" style="margin-left:6px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:2px 6px;font-size:12px"></select>
-      <span id="uni-sc-meta" style="color:#64748b;font-size:11px;font-weight:400"></span></h3>
-    <div id="uni-sc" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px"></div>
-    <div id="uni-modal" onclick="if(event.target===this)uniCurveClose()" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.78);z-index:9999;align-items:center;justify-content:center">
-      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px 16px;width:min(1100px,94vw)">
-        <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px"><b id="uni-modal-title" style="color:#e2e8f0;font-size:15px"></b>
-          <span id="uni-modal-read" style="font-size:12px;color:#94a3b8"></span>
-          <button class="runbtn" style="margin-left:auto" onclick="uniCurveClose()">닫기 ✕</button></div>
-        <div id="uni-modal-body"></div>
-      </div>
-    </div>
+    <div style="margin:10px 0 4px;font-size:12px;color:#64748b">전략별 손익 곡선(강도 v2 vs 개선 AI)은 <a href="#" onclick="showTab('stratcurve');return false" style="color:#38bdf8">📉 전략별 곡선</a> 탭으로 옮김 — 모든 전략·원하는 기간</div>
     <details style="margin-top:10px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px 10px">
       <summary style="cursor:pointer;font-size:13px;color:#cbd5e1">전략별 성적</summary>
       <div id="uni-strat" style="margin-top:8px;overflow-x:auto"></div>
@@ -4559,6 +4583,40 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
 </div>
 
 <!-- ===== AI 모델 ===== -->
+<div id="tab-stratcurve" class="tab-content">
+  <div class="section">
+    <h2>전략별 곡선 — 모든 전략: <span style="color:#38bdf8">● 강도 v2</span> vs <span style="color:#f472b6">● 개선 AI</span>
+      <span style="color:#8b949e;font-size:11px;font-weight:400">— 전략마다 자본 1,000만 원 · 최대 N종목(기본 3, 차 있으면 매도 전까지 안 삼) · 같은 날 후보는 그 점수 높은 순 · 워크포워드(미래 정보 없음) · 국내 전체</span></h2>
+    <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:8px">
+      <label style="font-size:13px;color:#cbd5e1">시작 <input type="date" id="sc-start" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
+      <label style="font-size:13px;color:#cbd5e1">끝 <input type="date" id="sc-end" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
+      <label style="font-size:13px;color:#cbd5e1">최대 종목 <input type="number" id="sc-slots" value="3" min="1" max="20" style="width:52px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
+      <button class="runbtn" onclick="scLoad()">보기</button>
+      <button class="runbtn" id="sc-runbtn" style="background:#2563eb;color:#fff" onclick="scRun(this)" title="이 기간·종목 수로 모든 전략을 강도 v2 / 개선 AI 순으로 계산(20~60분, 평일 18:45 뒤·주말)">이 기간 계산</button>
+      <span id="sc-daily" style="font-size:12px;color:#64748b"></span>
+    </div>
+    <div id="sc-status" style="font-size:12px;margin-bottom:6px"></div>
+    <div id="sc-runs" style="font-size:12px;margin-bottom:8px"></div>
+    <div id="sc-sum" style="font-size:13px;margin-bottom:6px"></div>
+    <div id="sc-tools" style="display:none;font-size:12px;color:#94a3b8;margin-bottom:6px">정렬
+      <select id="sc-sort" onchange="scDraw()" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:2px 6px;font-size:12px">
+        <option value="best">더 나은 쪽 수익률</option><option value="v2">강도 v2 수익률</option><option value="ai">개선 AI 수익률</option>
+        <option value="diff">AI − v2 차이</option><option value="name">이름</option></select>
+      <input id="sc-q" oninput="scDraw()" placeholder="전략 이름 찾기" style="margin-left:6px;width:150px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:2px 6px;font-size:12px">
+      <span id="sc-meta" style="color:#64748b"></span></div>
+    <div id="sc-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px"></div>
+    <div id="sc-modal" onclick="if(event.target===this)scClose()" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.78);z-index:9999;align-items:center;justify-content:center">
+      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px 16px;width:min(1100px,94vw)">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px"><b id="sc-modal-title" style="color:#e2e8f0;font-size:15px"></b>
+          <span id="sc-modal-read" style="font-size:12px;color:#94a3b8"></span>
+          <button class="runbtn" style="margin-left:auto" onclick="scClose()">닫기 ✕</button></div>
+        <div id="sc-modal-body"></div>
+        <div id="sc-modal-stats" style="margin-top:8px;overflow-x:auto"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="tab-aimodel" class="tab-content">
   <div id="ai-err-box" style="display:none" class="err-box"></div>
   <div class="section">
@@ -4738,11 +4796,12 @@ function safe(v,fallback='-'){return (v===null||v===undefined||v==='')?fallback:
 function fmtB(n){const v=Number(n||0);if(v>=1e8)return (v/1e8).toFixed(1)+'억';if(v>=1e4)return (v/1e4).toFixed(0)+'만';return fmt(v)}
 
 function showTab(id){
-  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','mock','real','strength','cutmon','backtest','aimodel','datalogs'][i]===id));
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','mock','real','strength','cutmon','backtest','stratcurve','aimodel','datalogs'][i]===id));
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.toggle('active',t.id==='tab-'+id));
   if(id==='backtest' && typeof pbtInit==='function') pbtInit();   // 기간 백테스트 테스트기(2026-10-18) — 처음 열 때 1회 로드
   if(id==='backtest' && typeof uniLoad==='function') uniLoad();   // [2026-12-07] 국내 전체 확장 검증 — 열 때마다 새로
   if(id==='real' && typeof realLoad==='function') realLoad();     // [§96] 본계좌 — 열 때마다 새로
+  if(id==='stratcurve' && typeof scLoad==='function') scLoad();   // [2026-12-08] 전략별 곡선 — 열 때마다 새로
 }
 
 // ── fill helpers ──
@@ -5570,7 +5629,6 @@ function uniReplayDraw(){
       <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">${yb}${lines}</svg>
       <div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b"><span>${_uniD(dates[0])}</span><span>${_uniD(dates[dates.length-1])}</span></div></div>`;
   }).join(''));
-  uniStratCurves();
   const B=(R.by_strategy||[]).filter(r=>_uniKeep(r)&&(!fs||(r['모드']?r['모드']===fs:r['선정']===ML[fs])));   // 예전 결과엔 '모드' 없음 → 라벨로
   setHtml('uni-strat',B.length?`<table><thead><tr><th>계좌</th><th>선정</th><th>전략</th><th class="r">매매</th><th class="r">승률%</th><th class="r">평균수익%</th><th class="r">손익합(원)</th></tr></thead><tbody>`+
     B.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td style="font-size:11px;color:#fbbf24">${_uniEsc(r['선정']||'')}</td>${_sdCell('uni-strat', r['계좌']+'|'+(r['모드']||Object.keys(ML).find(m=>ML[m]===r['선정'])||'tv')+'|'+r['전략'], r['전략'], 'replay-local', _uniEsc(r['전략']))}<td class="r">${r['매매']}</td><td class="r">${_uniN(r['승률%'])}</td>
@@ -5583,99 +5641,134 @@ function uniReplayDraw(){
   fill('uni-f-acc','계좌',[...new Set(tr.map(t=>t['계좌']))]);
   uniTrades();
 }
-// ── [2026-12-08] 전략별 손익 곡선(강도 v2 vs 개선 AI, 국내 전체 재현) + 크게 보기 팝업 ───────────────
-//   새 결과: strategy_curves(일별 실현+평가 손익). 예전 결과: 매매내역으로 실현 손익만 누적(매도일 기준, 보유중은 마지막 날).
-//   강도 v2 선 = 'v2' 방식(없고 계좌 설정과 같아 뺐으면 계좌 설정), 개선 AI 선 = 'ai' 방식. 계좌 '전체' = 세 계좌 합.
-const _UNI_LINES=[{k:'v2',name:'강도 v2',color:'#38bdf8'},{k:'ai',name:'개선 AI',color:'#f472b6'}];
-let _uniCurve=null, _uniModal=null;
-function _uniWon(v){ v=Number(v||0); const a=Math.abs(v), sg=v>0?'+':v<0?'-':'';
-  return sg+(a>=1e8?(a/1e8).toFixed(2)+'억':a>=1e4?Math.round(a/1e4).toLocaleString()+'만':Math.round(a).toLocaleString())+'원'; }
-function _uniCurveData(){
-  const R=_uni&&_uni.replay; if(!R) return null;
-  const notes=R.mode_notes||{}, modes=new Set(R.modes||(R.equity||[]).map(e=>e['모드']||'tv'));
-  const src={v2:modes.has('v2')?'v2':(notes.v2?'account':null), ai:modes.has('ai')?'ai':(notes.ai?'account':null)};
-  const acc=(document.getElementById('uni-sc-acc')||{}).value||'';
-  const C=R.strategy_curves, per={};
-  const arr=(st,k,n)=>{ const o=per[st]||(per[st]={}); return o[k]||(o[k]=new Array(n).fill(0)); };
-  let dates;
-  if(C&&C.dates&&C.dates.length&&C.series&&C.series.length){
-    dates=C.dates;
-    C.series.forEach(x=>{ if(acc&&x['계좌']!==acc) return;
-      _UNI_LINES.forEach(L=>{ if(src[L.k]!==x['모드']) return; const a=arr(x['전략'],L.k,dates.length);
-        (x.pnl||[]).forEach((v,i)=>{ a[i]+=Number(v||0); }); }); });
-  } else {
-    dates=[...new Set((R.equity||[]).filter(_uniKeep).map(e=>e['날짜']))].sort();
-    const di=Object.fromEntries(dates.map((d,i)=>[d,i]));
-    (R.trades||[]).filter(_uniKeep).forEach(t=>{ if(acc&&t['계좌']!==acc) return;
-      _UNI_LINES.forEach(L=>{ if(src[L.k]!==(t['모드']||'tv')) return; const a=arr(t['전략'],L.k,dates.length);
-        const d=t['매도일']||dates[dates.length-1]; let i=di[d]; if(i==null){ i=dates.findIndex(x=>x>=d); if(i<0) i=dates.length-1; }
-        for(let j=i;j<dates.length;j++) a[j]+=Number(t['손익(원)']||0); }); });
+
+// ── [2026-12-08] 전략별 곡선 탭 — 모든 전략 × (강도 v2 / 개선 AI), 원하는 기간 · 최대 N종목 ────────────────
+//   결과는 db/strategy_curves/{시작}_{끝}_s{N}.json. 그 기간 결과가 없으면 [이 기간 계산](strategy_curves.py).
+const _SC_LINES=[{k:'v2',name:'강도 v2',color:'#38bdf8'},{k:'ai',name:'개선 AI',color:'#f472b6'}];
+let _sc=null, _scRes=null, _scModal=null, _scTimer=null;
+const _scPct=v=>(v==null||isNaN(Number(v)))?'-':(Number(v)>0?'+':'')+Number(v).toFixed(1)+'%';
+const _scYmd=id=>((document.getElementById(id)||{}).value||'').split('-').join('');
+function _scSetDate(id,ymd){ const el=document.getElementById(id); if(el&&ymd&&ymd.length===8) el.value=ymd.slice(0,4)+'-'+ymd.slice(4,6)+'-'+ymd.slice(6); }
+function _scSlots(){ const v=parseInt((document.getElementById('sc-slots')||{}).value,10); return (v>=1&&v<=20)?v:3; }
+function scPick(st,en,sl){ _scSetDate('sc-start',st); _scSetDate('sc-end',en); const e=document.getElementById('sc-slots'); if(e) e.value=sl; scLoad(); }
+async function scLoad(){
+  if(!_scYmd('sc-start')||!_scYmd('sc-end')){         // 처음: 가장 최근 결과, 없으면 최근 1년
+    try{ const d0=await fetch('/api/stratcurves').then(r=>r.json()); const r0=(d0.runs||[])[0];
+      if(r0){ _scSetDate('sc-start',r0.start); _scSetDate('sc-end',r0.end); const e=document.getElementById('sc-slots'); if(e) e.value=r0.slots||3; }
+      else { const last=(d0.daily||{}).last||''; if(last){ _scSetDate('sc-end',last); _scSetDate('sc-start',String(Number(last.slice(0,4))-1)+last.slice(4)); } }
+    }catch(e){}
   }
-  return {dates, per, src, exact:!!(C&&C.series&&C.series.length)};
+  const st=_scYmd('sc-start'), en=_scYmd('sc-end'), sl=_scSlots();
+  try{ _sc=await fetch(`/api/stratcurves?start=${st}&end=${en}&slots=${sl}`).then(r=>r.json()); }
+  catch(e){ setHtml('sc-status',`<span style="color:#ef4444">불러오기 실패: ${_uniEsc(e.message)}</span>`); return; }
+  if(_sc.error){ setHtml('sc-status',`<span style="color:#ef4444">${_uniEsc(_sc.error)}</span>`); return; }
+  const q=_sc.daily||{}; setHtml('sc-daily', q.first?`일봉 ${_uniD(q.first)} ~ ${_uniD(q.last)}`:'');
+  const T=_sc.task||{};
+  const runs=_sc.runs||[];
+  setHtml('sc-runs', runs.length?'저장된 결과: '+runs.slice(0,12).map(r=>{ const cur=r.start===st&&r.end===en&&Number(r.slots)===sl;
+      const col=r.status==='done'?'#cbd5e1':(r.status==='running'?'#fbbf24':'#f87171');
+      return `<a href="#" onclick="scPick('${r.start}','${r.end}',${Number(r.slots)||3});return false" style="color:${col};${cur?'font-weight:700;text-decoration:underline':''}">${_uniD(r.start)}~${_uniD(r.eff_end||r.end)} · ${r.slots}종목${r.status==='done'?'':' ('+(r.status==='running'?'계산 중':'실패')+')'}</a>`; }).join(' &nbsp;|&nbsp; ')
+    :'<span style="color:#64748b">저장된 결과 없음</span>');
+  _scRes=_sc.result||null;
+  const R=_scRes;
+  let msg='';
+  if(T.running) msg+=`<span style="color:#fbbf24">⏳ 계산 중 — ${_uniEsc((R&&R.status==='running'&&R.current)||'')}${R&&R.progress?' ('+R.progress[0]+'/'+R.progress[1]+')':''}</span> <span style="color:#64748b">${_uniEsc(T.log_tail||'').split('\\n').slice(-1)[0]||''}</span><br>`;
+  else if(T.blocked) msg+=`<span style="color:#64748b">지금은 계산 못 함: ${_uniEsc(T.blocked)}</span><br>`;
+  if(!R) msg+=`<span style="color:#fbbf24">이 기간(${_uniD(st)}~${_uniD(en)}) · 최대 ${sl}종목 결과가 없습니다 — [이 기간 계산]을 누르세요(모든 전략, 20~60분)</span>`;
+  else if(R.status==='error') msg+=`<span style="color:#ef4444">실패: ${_uniEsc(R.error||'')}</span>`+(R.warnings||[]).filter(w=>w.level==='error').map(w=>`<br><span style="color:#f87171">· ${_uniEsc(w.msg)}</span>`).join('');
+  else if(R.status==='done'){ const ws=(R.warnings||[]).filter(w=>w.level!=='info');
+    msg+=`<span style="color:#64748b">${_uniEsc(R.rule||'')} · 계산 ${_uniEsc(R.finished||R.made||'')} (${R.elapsed_min}분)</span>`+
+      (ws.length?`<details style="display:inline-block;margin-left:8px"><summary style="cursor:pointer;color:#fbbf24">⚠ 데이터 경고 ${ws.length}건</summary>${ws.map(w=>`<div style="color:#fbbf24">· ${_uniEsc(w.strategy?w.strategy+': ':'')}${_uniEsc(w.msg)}</div>`).join('')}</details>`:''); }
+  setHtml('sc-status', msg);
+  scDraw();
+  clearTimeout(_scTimer);
+  if(T.running){ _scTimer=setTimeout(()=>{ const t=document.getElementById('tab-stratcurve'); if(t&&t.classList.contains('active')) scLoad(); },8000); }
 }
-function _uniCurveSvg(dates, per, big){
-  const W=big?1040:300, H=big?420:120, PL=big?70:6, PR=big?14:6, PT=big?12:6, PB=big?26:6;
-  const lines=_UNI_LINES.filter(L=>per[L.k]);
-  const all=[0]; lines.forEach(L=>per[L.k].forEach(v=>all.push(v)));
+function scRun(btn){
+  const st=_scYmd('sc-start'), en=_scYmd('sc-end'), sl=_scSlots();
+  if(!st||!en||st>=en){ setHtml('sc-status','<span style="color:#ef4444">시작일이 끝일보다 앞서야 합니다</span>'); return; }
+  if(btn && !btn.dataset.armed){
+    btn.dataset.armed='1'; btn.dataset.orig=btn.textContent; btn.textContent='한번 더 클릭=계산'; btn.style.background='#f59e0b';
+    setTimeout(()=>{ if(btn.dataset.armed){ delete btn.dataset.armed; btn.textContent=btn.dataset.orig; btn.style.background='#2563eb'; } },3000);
+    return;
+  }
+  if(btn){ delete btn.dataset.armed; btn.textContent=btn.dataset.orig||btn.textContent; btn.style.background='#2563eb'; }
+  fetch(`/api/run/strategy_curves?start=${st}&end=${en}&slots=${sl}`,{method:'POST',headers:{'X-Dashboard-Action':'1'}}).then(r=>r.json()).then(d=>{
+    setHtml('sc-status',`<span style="${d.ok?'color:#10b981':'color:#ef4444'}">[전략별 곡선] ${_uniEsc(d.msg||(d.ok?'시작됨':'실패'))}</span>`);
+    if(d.ok) setTimeout(scLoad,2000);
+  }).catch(e=>setHtml('sc-status',`<span style="color:#ef4444">오류: ${_uniEsc(e.message)}</span>`));
+}
+function _scSvg(dates, S, big, mkt){
+  const W=big?1040:300, H=big?420:120, PL=big?56:6, PR=big?14:6, PT=big?12:6, PB=big?26:6;
+  const lines=_SC_LINES.filter(L=>S[L.k+'_curve']);
+  const all=[0]; lines.forEach(L=>S[L.k+'_curve'].forEach(v=>all.push(v))); if(big&&mkt) mkt.forEach(v=>all.push(v));
   let lo=Math.min(...all), hi=Math.max(...all); if(hi===lo){ hi+=1; lo-=1; }
   const n=dates.length, X=i=>PL+(n>1?i*(W-PL-PR)/(n-1):0), Y=v=>PT+(hi-v)*(H-PT-PB)/(hi-lo);
+  const pl=(arr,col,w,dash)=>`<polyline fill="none" stroke="${col}" stroke-width="${w}"${dash?' stroke-dasharray="4,3"':''} points="${arr.map((v,i)=>X(i).toFixed(1)+','+Y(v).toFixed(1)).join(' ')}"/>`;
   let g=`<line x1="${PL}" x2="${W-PR}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" stroke="#475569" stroke-dasharray="3,3"/>`;
   if(big){
     [hi,(hi+lo)/2,lo].forEach(v=>{ g+=`<line x1="${PL}" x2="${W-PR}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="#1e293b"/>`+
-      `<text x="${PL-6}" y="${(Y(v)+4).toFixed(1)}" text-anchor="end" font-size="11" fill="#94a3b8">${_uniWon(v)}</text>`; });
+      `<text x="${PL-6}" y="${(Y(v)+4).toFixed(1)}" text-anchor="end" font-size="11" fill="#94a3b8">${_scPct(v)}</text>`; });
     g+=`<text x="${PL-6}" y="${(Y(0)+4).toFixed(1)}" text-anchor="end" font-size="11" fill="#cbd5e1">0</text>`;
     [0,Math.floor((n-1)/2),n-1].forEach((i,j)=>{ g+=`<text x="${X(i).toFixed(1)}" y="${H-6}" text-anchor="${['start','middle','end'][j]}" font-size="11" fill="#64748b">${_uniD(dates[i])}</text>`; });
+    if(mkt) g+=pl(mkt,'#64748b',1.2,true);
   }
-  lines.forEach(L=>{ g+=`<polyline fill="none" stroke="${L.color}" stroke-width="${big?2:1.6}" points="${per[L.k].map((v,i)=>X(i).toFixed(1)+','+Y(v).toFixed(1)).join(' ')}"/>`; });
-  if(big) g+=`<line id="uni-modal-vline" x1="-10" x2="-10" y1="${PT}" y2="${H-PB}" stroke="#94a3b8" stroke-width="1"/>`+
-    `<rect x="${PL}" y="${PT}" width="${W-PL-PR}" height="${H-PT-PB}" fill="transparent" onmousemove="uniCurveHover(event)" onmouseleave="uniCurveHover(null)"/>`;
+  lines.forEach(L=>{ g+=pl(S[L.k+'_curve'],L.color,big?2:1.6,false); });
+  if(big) g+=`<line id="sc-modal-vline" x1="-10" x2="-10" y1="${PT}" y2="${H-PB}" stroke="#94a3b8" stroke-width="1"/>`+
+    `<rect x="${PL}" y="${PT}" width="${W-PL-PR}" height="${H-PT-PB}" fill="transparent" onmousemove="scHover(event)" onmouseleave="scHover(null)"/>`;
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" data-pl="${PL}" data-pr="${PR}" data-w="${W}">${g}</svg>`;
 }
-function _uniLegend(per){
-  return _UNI_LINES.filter(L=>per[L.k]).map(L=>{ const v=per[L.k][per[L.k].length-1];
-    return `<span style="color:${L.color}">● ${L.name} <b style="color:${v>=0?'#10b981':'#f87171'}">${_uniWon(v)}</b></span>`; }).join(' &nbsp;')
-    ||'<span style="color:#64748b">강도 v2·개선 AI 재현 매매 없음</span>';
+function _scLegend(S){
+  return _SC_LINES.map(L=>{ const v=(S[L.k]||{}).ret; return `<span style="color:${L.color}">● ${L.name} <b style="color:${v>=0?'#10b981':'#f87171'}">${_scPct(v)}</b></span>`; }).join(' &nbsp;');
 }
-function uniStratCurves(){
-  const R=_uni&&_uni.replay; const box=document.getElementById('uni-sc'); if(!box) return;
-  const sel=document.getElementById('uni-sc-acc');
-  if(sel&&R){ const accs=[...new Set((R.equity||[]).filter(_uniKeep).map(e=>e['계좌']))]; const cur=sel.value;
-    const want=['<option value="">계좌 전체(합)</option>'].concat(accs.map(a=>`<option value="${_uniEsc(a)}">${_uniEsc(a)}</option>`)).join('');
-    if(sel.dataset.opts!==want){ sel.innerHTML=want; sel.dataset.opts=want; sel.value=accs.includes(cur)?cur:''; } }
-  const D=_uniCurveData(); _uniCurve=D;
-  if(!D||D.dates.length<2){ box.innerHTML='<div style="color:#8b949e;font-size:12px">재현 결과가 없습니다 — 위 [6/30~ 계좌 재현]</div>'; return; }
-  if(!D.src.v2&&!D.src.ai){ box.innerHTML='<div style="color:#8b949e;font-size:12px">이 결과엔 강도 v2·개선 AI 방식이 없습니다 — 재현을 다시 돌리세요</div>'; return; }
-  const strats=Object.keys(D.per).sort((a,b)=>{ const fa=D.per[a].v2||D.per[a].ai, fb=D.per[b].v2||D.per[b].ai;
-    return (fb?fb[fb.length-1]:0)-(fa?fa[fa.length-1]:0) || a.localeCompare(b); });
-  setHtml('uni-sc-meta', `· ${strats.length}전략 · ${D.exact?'일별 실현+평가 손익':'<span style="color:#fbbf24">실현 손익만(예전 결과 — 재현을 다시 돌리면 일별 평가 포함)</span>'}`);
-  box.innerHTML=strats.map(st=>`<div onclick="uniCurveOpen(this.dataset.st)" data-st="${_uniEsc(st)}" title="클릭: 크게 보기"
+function scDraw(){
+  const R=_scRes, box=document.getElementById('sc-grid'), tools=document.getElementById('sc-tools'); if(!box) return;
+  if(!R||R.status!=='done'||!(R.dates||[]).length){ box.innerHTML=''; setHtml('sc-sum',''); if(tools) tools.style.display='none'; return; }
+  if(tools) tools.style.display='';
+  const S=R.summary||{}, n=(R.strategies||[]).length, mk=R.market||{};
+  setHtml('sc-sum',`${_uniD(R.start)} ~ ${_uniD(R.eff_end||R.end)} · ${n}전략 · 최대 ${R.slots}종목 &nbsp;|&nbsp; `+
+    `<span style="color:#38bdf8">강도 v2 가 더 나은 전략 <b>${(S.v2||{}).wins||0}</b>개 (평균 ${_scPct((S.v2||{}).avg_ret)})</span> · `+
+    `<span style="color:#f472b6">개선 AI 가 더 나은 전략 <b>${(S.ai||{}).wins||0}</b>개 (평균 ${_scPct((S.ai||{}).avg_ret)})</span> · `+
+    `<span style="color:#94a3b8">시장 ${_scPct(mk.total_ret)}</span>`);
+  const q=((document.getElementById('sc-q')||{}).value||'').trim().toLowerCase(), so=(document.getElementById('sc-sort')||{}).value||'best';
+  const key={best:r=>-Math.max(r.v2.ret,r.ai.ret), v2:r=>-r.v2.ret, ai:r=>-r.ai.ret, diff:r=>-(r.ai.ret-r.v2.ret)}[so];
+  const rows=(R.strategies||[]).filter(r=>!q||String(r.strategy).toLowerCase().includes(q)||String(r.live||'').toLowerCase().includes(q))
+    .sort((a,b)=>key?(key(a)-key(b))||String(a.strategy).localeCompare(String(b.strategy)):String(a.strategy).localeCompare(String(b.strategy)));
+  setHtml('sc-meta',` · ${rows.length}/${n}전략 · 카드를 누르면 크게(시장 점선 포함)`);
+  box.innerHTML=rows.map(r=>`<div onclick="scOpen(this.dataset.st)" data-st="${_uniEsc(r.strategy)}" title="클릭: 크게 보기"
       style="cursor:zoom-in;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px">
-      <div style="font-size:12px;color:#e2e8f0;margin-bottom:2px"><b>${_uniEsc(st)}</b></div>
-      <div style="font-size:11px;margin-bottom:4px">${_uniLegend(D.per[st])}</div>
-      ${_uniCurveSvg(D.dates, D.per[st], false)}
-      <div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b"><span>${_uniD(D.dates[0])}</span><span>${_uniD(D.dates[D.dates.length-1])}</span></div></div>`).join('')
-    ||'<div style="color:#8b949e;font-size:12px">이 계좌엔 매매가 없습니다</div>';
+      <div style="font-size:12px;color:#e2e8f0;margin-bottom:2px"><b>${_uniEsc(r.strategy)}</b>${r.live?` <span style="color:#fbbf24;font-size:10px">★ ${_uniEsc(r.live)}</span>`:''}</div>
+      <div style="font-size:11px;margin-bottom:4px">${_scLegend(r)} <span style="color:#64748b">· 매매 ${r.v2.n}/${r.ai.n}</span></div>
+      ${_scSvg(R.dates, r, false)}
+      <div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b"><span>${_uniD(R.dates[0])}</span><span>${_uniD(R.dates[R.dates.length-1])}</span></div></div>`).join('')
+    ||'<div style="color:#8b949e;font-size:12px">맞는 전략 없음</div>';
 }
-function uniCurveOpen(st){
-  const D=_uniCurve; if(!D||!D.per[st]) return;
-  _uniModal={st, dates:D.dates, per:D.per[st]};
-  const acc=(document.getElementById('uni-sc-acc')||{}).value||'계좌 전체(합)';
-  setHtml('uni-modal-title', `${_uniEsc(st)} <span style="font-weight:400;color:#94a3b8;font-size:12px">· ${_uniEsc(acc)} · 국내 전체 재현 누적 손익</span> &nbsp;<span style="font-size:12px;font-weight:400">${_uniLegend(D.per[st])}</span>`);
-  setHtml('uni-modal-read', '마우스를 올리면 그날 값');
-  setHtml('uni-modal-body', _uniCurveSvg(D.dates, D.per[st], true));
-  const m=document.getElementById('uni-modal'); if(m) m.style.display='flex';
+function scOpen(st){
+  const R=_scRes; if(!R) return; const r=(R.strategies||[]).find(x=>x.strategy===st); if(!r) return;
+  const mkt=(R.market||{}).curve;
+  _scModal={dates:R.dates, r, mkt};
+  setHtml('sc-modal-title',`${_uniEsc(st)} <span style="font-weight:400;color:#94a3b8;font-size:12px">· ${_uniD(R.start)}~${_uniD(R.eff_end||R.end)} · 최대 ${R.slots}종목 · 누적 수익률</span> &nbsp;<span style="font-size:12px;font-weight:400">${_scLegend(r)} &nbsp;<span style="color:#94a3b8">┄ 시장 ${_scPct((R.market||{}).total_ret)}</span></span>`);
+  setHtml('sc-modal-read','마우스를 올리면 그날 값');
+  setHtml('sc-modal-body', _scSvg(R.dates, r, true, mkt));
+  const F=[['수익률','ret',v=>_scPct(v)],['연환산(CAGR)','cagr',v=>_scPct(v)],['최대낙폭(MDD)','mdd',v=>_scPct(v)],['샤프','sharpe',v=>v==null?'-':Number(v).toFixed(2)],
+           ['산 매매','n',v=>v==null?'-':v],['승률','win',v=>v==null?'-':Number(v).toFixed(1)+'%'],['평균 수익','avg',v=>_scPct(v)],['점수 매긴 신호','covered',v=>v==null?'-':Number(v).toFixed(0)+'%']];
+  setHtml('sc-modal-stats',`<table><thead><tr><th></th>${F.map(f=>`<th class="r">${f[0]}</th>`).join('')}</tr></thead><tbody>`+
+    _SC_LINES.map(L=>`<tr><td style="color:${L.color}">● ${L.name}</td>${F.map(f=>`<td class="r">${f[2]((r[L.k]||{})[f[1]])}</td>`).join('')}</tr>`).join('')+
+    `</tbody></table><div style="color:#64748b;font-size:11px;margin-top:4px">기간 안 신호 ${r.signals.toLocaleString()}건 중 최대 ${R.slots}종목만 삼 · 점수 못 매긴 신호(그 해 이전 학습 표본 부족)는 같은 날 순위에서 맨 뒤</div>`);
+  const m=document.getElementById('sc-modal'); if(m) m.style.display='flex';
 }
-function uniCurveClose(){ const m=document.getElementById('uni-modal'); if(m) m.style.display='none'; _uniModal=null; }
-function uniCurveHover(ev){
-  const M=_uniModal, vl=document.getElementById('uni-modal-vline'); if(!M||!vl) return;
+function scClose(){ const m=document.getElementById('sc-modal'); if(m) m.style.display='none'; _scModal=null; }
+function scHover(ev){
+  const M=_scModal, vl=document.getElementById('sc-modal-vline'); if(!M||!vl) return;
   if(!ev){ vl.setAttribute('x1',-10); vl.setAttribute('x2',-10); return; }
-  const svg=ev.target.ownerSVGElement||ev.target; const r=svg.getBoundingClientRect();
+  const svg=ev.target.ownerSVGElement||ev.target; const rc=svg.getBoundingClientRect();
   const W=Number(svg.dataset.w), PL=Number(svg.dataset.pl), PR=Number(svg.dataset.pr), n=M.dates.length;
-  const x=(ev.clientX-r.left)*W/r.width; const i=Math.max(0,Math.min(n-1,Math.round((x-PL)/((W-PL-PR)/Math.max(1,n-1)))));
+  const x=(ev.clientX-rc.left)*W/rc.width; const i=Math.max(0,Math.min(n-1,Math.round((x-PL)/((W-PL-PR)/Math.max(1,n-1)))));
   const xi=PL+i*(W-PL-PR)/Math.max(1,n-1); vl.setAttribute('x1',xi); vl.setAttribute('x2',xi);
-  setHtml('uni-modal-read', `${_uniD(M.dates[i])} · `+_UNI_LINES.filter(L=>M.per[L.k]).map(L=>`<span style="color:${L.color}">${L.name} ${_uniWon(M.per[L.k][i])}</span>`).join(' · '));
+  setHtml('sc-modal-read',`${_uniD(M.dates[i])} · `+_SC_LINES.map(L=>`<span style="color:${L.color}">${L.name} ${_scPct((M.r[L.k+'_curve']||[])[i])}</span>`).join(' · ')+
+    (M.mkt?` · <span style="color:#94a3b8">시장 ${_scPct(M.mkt[i])}</span>`:''));
 }
-document.addEventListener('keydown',e=>{ if(e.key==='Escape') uniCurveClose(); });
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') scClose(); });
 
 function uniTrades(){
   const tr=((_uni&&_uni.replay&&_uni.replay.trades)||[]).filter(_uniKeep);

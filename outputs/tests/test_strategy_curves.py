@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""[2026-12-08] 전략별 곡선 탭 — 모든 전략 × (강도 v2 / 개선 AI) 최대 N종목 자본 곡선(strategy_curves.py)."""
+import json
+import os
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+CAL = [d.strftime("%Y%m%d") for d in pd.bdate_range("2025-01-01", periods=60)]
+
+
+class FakeStrat:
+    def __init__(self, name):
+        self.name = name
+
+    def backtest(self, df, costs):
+        """매일 후보 4개: 종목 0·1 은 +10%, 2·3 은 −10% (진입 다음날 청산)."""
+        out = []
+        for i, d in enumerate(CAL[:-2]):
+            for c in range(4):
+                out.append(SimpleNamespace(code=f"{c:06d}", entry_date=d, exit_date=CAL[i + 1], entry_price=100.0,
+                                           net_pct=10.0 if c < 2 else -10.0, gross_pct=0))
+        return out
+
+
+def _patch(monkeypatch, tmp_path, ai_fail=False):
+    import period_backtest as P
+    import slot_score as SS
+    import strategy_curves as SCV
+    import strategies.daily_loader as DL
+    rows = [(f"{c:06d}", d, 100.0, 0.0) for d in CAL for c in range(4)]
+    daily = pd.DataFrame(rows, columns=["code", "date", "close", "change_pct"])
+    monkeypatch.setattr(SCV, "OUT_DIR", str(tmp_path))
+    monkeypatch.setattr(P, "trading_calendar", lambda: list(CAL))
+    monkeypatch.setattr(P, "strategies_by_name", lambda: ({"s1": FakeStrat("s1"), "s2": FakeStrat("s2")}, {"s1": "키움 s1"}))
+    monkeypatch.setattr(P, "aux_coverage", lambda cal, df=None, force=False: {})
+    monkeypatch.setattr(P, "warmup_days", lambda s: 1)
+    monkeypatch.setattr(DL, "load_macro_daily", lambda: daily.copy())
+    monkeypatch.setattr(SCV, "_train_tables", lambda names, df, log: {n: None for n in names})
+    import ai_features as AF
+    monkeypatch.setattr(AF, "panel", lambda df: None)
+    seen = []
+
+    def score(df, tw, kinds, log=print, train_tables=None, pan=None):
+        seen.append(dict(kinds))
+        k = list(kinds.values())[0]
+        out = {}
+        for e, ts in tw.items():
+            good = np.array([1.0 if t.net_pct > 0 else 0.0 for t in ts])
+            out[e] = good * 9 if k == "v2" else (1 - good) * 9      # v2 는 좋은 종목을, AI 는 나쁜 종목을 위로
+        if k == "ai" and ai_fail:
+            raise RuntimeError("x")
+        return out, kinds, []
+    monkeypatch.setattr(SS, "score_trades", score)
+    return SCV, seen
+
+
+def test_run_two_lines_slots_and_file(monkeypatch, tmp_path):
+    SCV, seen = _patch(monkeypatch, tmp_path)
+    st = SCV.run(CAL[0], CAL[-1], slots=2, log=lambda *a: None)
+    assert st["status"] == "done" and [set(k.values()) for k in seen] == [{"v2"}, {"ai"}], "모든 전략을 v2 로 한 번, AI 로 한 번"
+    r = {x["strategy"]: x for x in st["strategies"]}
+    assert set(r) == {"s1", "s2"} and r["s1"]["live"] == "키움 s1"
+    a = r["s1"]
+    assert a["v2"]["ret"] > 0 > a["ai"]["ret"], "점수 높은 순으로 최대 2종목 — v2 는 좋은 2종목, AI 는 나쁜 2종목"
+    assert len(a["v2_curve"]) == len(st["dates"]) == len(CAL) and a["v2_curve"][0] == 0.0
+    assert a["v2"]["covered"] == 100.0 and a["signals"] == 4 * (len(CAL) - 2)
+    assert st["summary"]["v2"]["wins"] == 2 and st["summary"]["ai"]["wins"] == 0
+    assert len(st["market"]["curve"]) == len(CAL)
+    saved = SCV.load_run(CAL[0], CAL[-1], 2)
+    assert saved["status"] == "done" and os.path.basename(SCV.out_path(CAL[0], CAL[-1], 2)) == f"{CAL[0]}_{CAL[-1]}_s2.json"
+    runs = SCV.list_runs()
+    assert runs[0]["start"] == CAL[0] and runs[0]["slots"] == 2 and "strategies" not in runs[0], "목록은 머리 정보만"
+    assert SCV.load_run(CAL[0], CAL[-1], 3) is None, "종목 수가 다르면 다른 결과"
+
+
+def test_slots_change_result(monkeypatch, tmp_path):
+    SCV, _ = _patch(monkeypatch, tmp_path)
+    a = SCV.run(CAL[0], CAL[-1], slots=2, log=lambda *a: None)["strategies"][0]["v2"]
+    b = SCV.run(CAL[0], CAL[-1], slots=4, log=lambda *a: None)["strategies"][0]["v2"]
+    assert a["ret"] > b["ret"] > -1, "4종목이면 나쁜 종목까지 사서 수익이 줄어야(점수 순 끊기가 효과 있음)"
+
+
+def test_ai_score_failure_still_draws(monkeypatch, tmp_path):
+    SCV, _ = _patch(monkeypatch, tmp_path, ai_fail=True)
+    st = SCV.run(CAL[0], CAL[-1], slots=2, log=lambda *a: None)
+    assert st["status"] == "done" and any("개선 AI" in w["msg"] for w in st["warnings"])
+    assert st["strategies"][0]["ai"]["covered"] is None, "AI 점수 실패 → 점수 없이(전략 순서) 그린다"
+
+
+def test_bad_period_is_error_file(monkeypatch, tmp_path):
+    SCV, _ = _patch(monkeypatch, tmp_path)
+    st = SCV.run(CAL[0], CAL[5], slots=3, log=lambda *a: None)
+    assert st["status"] == "error" and SCV.load_run(CAL[0], CAL[5], 3)["status"] == "error", "거래일 20일 미만 → 실패 기록"
+
+
+def test_block_hours():
+    import strategy_curves as SCV
+    from datetime import datetime
+    assert SCV._blocked(datetime(2026, 12, 8, 18, 0)) and not SCV._blocked(datetime(2026, 12, 8, 19, 0))
+    assert not SCV._blocked(datetime(2026, 12, 6, 12, 0))
+
+
+def test_dashboard_tab_api_and_run_args(monkeypatch, tmp_path):
+    import integrated_dashboard_server as D
+    import strategy_curves as SCV
+    monkeypatch.setattr(SCV, "OUT_DIR", str(tmp_path))
+    with open(tmp_path / "20250101_20251205_s3.json", "w", encoding="utf-8") as f:
+        json.dump({"start": "20250101", "end": "20251205", "slots": 3, "status": "done", "made": "x", "dates": ["20250102"],
+                   "strategies": []}, f)
+    c = D.app.test_client()
+    d = c.get("/api/stratcurves?start=20250101&end=20251205&slots=3").get_json()
+    assert d["runs"][0]["start"] == "20250101" and d["result"]["status"] == "done" and "blocked" in d["task"]
+    assert c.get("/api/stratcurves?start=20240101&end=20251205&slots=3").get_json().get("result") is None
+    assert D._RUN_TASKS["strategy_curves"][-1].endswith("strategy_curves.py")
+    assert "strategy_curves" in D._HEAVY_TASKS and "strategy_curves" in D._AI_GROUP
+    monkeypatch.setattr(D, "_heavy_window_block", lambda t, now=None: "")
+    monkeypatch.setattr(D, "_trade_window_block", lambda t, now=None: "")
+    calls = []
+
+    class FakeP:
+        pid = 1
+
+        def poll(self):
+            return None
+    monkeypatch.setattr(D._sp, "Popen", lambda cmd, **k: calls.append(cmd) or FakeP())
+    monkeypatch.setattr(D, "_RUN_PROCS", {})
+    h = {"X-Dashboard-Action": "1"}
+    bad = c.post("/api/run/strategy_curves?start=20251205&end=20250101&slots=3", headers=h)
+    assert bad.status_code == 400 and not calls, "시작 ≥ 끝이면 거부"
+    assert c.post("/api/run/strategy_curves?start=20250101&end=20251205&slots=25", headers=h).status_code == 400
+    ok = c.post("/api/run/strategy_curves?start=20250101&end=20251205&slots=2", headers=h).get_json()
+    assert ok["ok"] and calls and calls[0][-6:] == ["--start", "20250101", "--end", "20251205", "--slots", "2"]
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert "showTab('stratcurve')" in src and 'id="tab-stratcurve"' in src and "'backtest','stratcurve','aimodel'" in src
+    assert 'id="sc-modal"' in src and "scHover(event)" in src and 'id="uni-sc"' not in src, "곡선은 새 탭으로 옮김"
