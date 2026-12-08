@@ -66,8 +66,8 @@ START = "20260630"
 CAPITAL0 = 10_000_000
 MIN_ORDER = 100_000
 POOL_MAX = 10
-MODES = ("account", "v2", "ai", "tv")
-VER_NAME = {"v1": "강도 v1", "v2": "강도 v2", "ai": "개선 AI"}
+MODES = ("account", "v2", "ai", "ens", "tv")
+VER_NAME = {"v1": "강도 v1", "v2": "강도 v2", "ai": "개선 AI", "ens": "강도 v2+AI 평균"}   # [2026-12-08] ens = 두 점수 평균
 TV_LABEL = "거래대금 순(강도·AI 미사용)"
 SELECTION = TV_LABEL                    # 예전 결과 파일·대시보드 기본값과의 호환
 V2_MIN_FALLBACK = 5.7                   # 계좌가 AI 방식일 때 '모두 강도 v2' 줄의 기준(키움·KIS 기본과 같음)
@@ -117,6 +117,10 @@ def build_signals(strat_objs, df, costs, start, log=print):
 def score_signals(versions, sigs, df, log=print):
     """→ ({ver: {(engine, code, entry_date): 점수}}, {ver: [점수 매긴 신호, 전체 신호]}, 경고 목록)"""
     scores, cov, warns = {}, {}, []
+    versions_all = list(versions)
+    versions = [v for v in versions if v != "ens"]
+    if "ens" in versions_all:                     # 평균은 두 점수로 만든다
+        versions += [v for v in ("v2", "ai") if v not in versions]
     engs = [e for e in sigs if sigs[e]["trades"]]
     allt = [t for e in engs for t in sigs[e]["trades"]]
     keys = [(e, str(t.code).zfill(6), str(t.entry_date)) for e in engs for t in sigs[e]["trades"]]
@@ -168,6 +172,11 @@ def score_signals(versions, sigs, df, log=print):
         scores[ver] = {k: float(v) for k, v in zip(keys, sc) if v == v}
         cov[ver] = [int(np.isfinite(sc).sum()), len(sc)]
         log(f"    {VER_NAME.get(ver, ver)} 점수: {cov[ver][0]:,}/{cov[ver][1]:,} 신호 ({time.time() - t1:.0f}s)")
+    if "ens" in versions_all:                     # [2026-12-08] 강도 v2 와 개선 AI 점수 평균(한쪽만 있으면 그 값)
+        a, b = scores.get("v2", {}), scores.get("ai", {})
+        scores["ens"] = {k: (a[k] + b[k]) / 2 if k in a and k in b else a.get(k, b.get(k)) for k in set(a) | set(b)}
+        cov["ens"] = [len(scores["ens"]), len(keys)]
+        log(f"    {VER_NAME['ens']} 점수: {cov['ens'][0]:,}/{cov['ens'][1]:,} 신호")
     return scores, cov, warns
 
 
@@ -182,6 +191,9 @@ def selection_rules(view, mode):
         ex = ln in view.get("exempt", set())
         if mode == "account":
             ver, thr = own, view.get("min_strength_by", {}).get(ln)
+        elif mode == "ens":                                 # 같은 0~10 척도(5 = 그 전략 보통) — 그 전략 기준 그대로
+            ver = "ens"
+            thr = view.get("min_strength_by", {}).get(ln) if own in ("v2", "ai") else view.get("min_ai", 5.0)
         elif mode == "ai":
             ver = "ai"
             thr = view.get("min_strength_by", {}).get(ln) if own == "ai" else view.get("min_ai", 5.0)
@@ -421,8 +433,8 @@ def main():
         for v in views.values():
             for ln in v["priority"]:
                 need_vers.add(v.get("score_by", {}).get(ln) or v.get("strength_version", "v2"))
-    need_vers |= {m for m in modes if m in ("v2", "ai")}
-    need_vers = [x for x in ("v1", "v2", "ai") if x in need_vers]
+    need_vers |= {m for m in modes if m in ("v2", "ai", "ens")}
+    need_vers = [x for x in ("v1", "v2", "ai", "ens") if x in need_vers]
     print(f"[선정 방식] {', '.join(modes)} · 점수 계산: {', '.join(VER_NAME[v] for v in need_vers) or '없음'}")
 
     names = _load_names()

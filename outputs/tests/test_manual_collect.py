@@ -223,3 +223,38 @@ def test_universe_replay_max_hold_blocks_new_buys_until_sold():
 def test_dashboard_replay_max_hold_input():
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
     assert 'id="uni-maxhold"' in src and 'cmd += ["--max-hold", mh]' in src and "1 <= int(mh) <= 20" in src
+
+
+def test_universe_replay_ensemble_mode():
+    """[2026-12-08] 강도 v2+AI 평균(ens) 선정 — 같은 0~10 척도라 평균, 기준은 그 전략 기준 그대로."""
+    import universe_replay as UR
+    assert "ens" in UR.MODES and UR.VER_NAME["ens"] == "강도 v2+AI 평균"
+    r, lab = UR.selection_rules(_view(), "ens")
+    assert r["a"] == ("ens", 5.7, False) and lab == "강도 v2+AI 평균 순"
+    keep, _ = UR.dedupe_modes(["account", "v2", "ai", "ens", "tv"], {"k": _view()})
+    assert keep == ["account", "ai", "ens", "tv"], "평균은 계좌 설정(v2)과 규칙이 달라 남는다"
+
+
+def test_universe_replay_ensemble_scores_average(monkeypatch, tmp_path):
+    import sys
+    import types
+    import numpy as np
+    import pandas as pd
+    import universe_replay as UR
+    T = types.SimpleNamespace
+    sigs = {"e1": {"by": {}, "trades": [T(code="1", entry_date="20260701"), T(code="2", entry_date="20260702")]}}
+    pkl = tmp_path / "e1_train.pkl"
+    pd.DataFrame({"x": [1]}).to_pickle(pkl)
+    monkeypatch.setitem(sys.modules, "strength_backtest",
+                        T(trade_features=lambda df, tr, log=None: pd.DataFrame({"f": range(len(tr))})))
+    monkeypatch.setitem(sys.modules, "strength_model",
+                        T(train_path=lambda e: str(pkl), walk_forward=lambda t, X, y: (np.array([4.0, 6.0]), {})))
+    monkeypatch.setitem(sys.modules, "ai_features", T(panel=lambda df: None, attach=lambda X, pan=None: X))
+    monkeypatch.setitem(sys.modules, "ai_model",
+                        T(load_tables=lambda pan=None: None,
+                          walk_forward=lambda Ta, X, y, e: (np.array([8.0, np.nan]), {})))
+    sc, cov, w = UR.score_signals(["ens"], sigs, pd.DataFrame(), log=lambda *a: None)
+    assert not w
+    assert sc["ens"][("e1", "000001", "20260701")] == 6.0, "두 점수 평균"
+    assert sc["ens"][("e1", "000002", "20260702")] == 6.0, "AI 가 없으면 v2 값"
+    assert cov["ens"] == [2, 2]

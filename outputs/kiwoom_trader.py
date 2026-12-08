@@ -434,6 +434,22 @@ def _order_with_retry(fn, what, retries=2, wait=1.5):
     raise last
 
 
+def _read_with_retry(fn, what, retries=3, wait=2.0):
+    """[2026-12-08] 조회(잔고·예수금·미체결) 래퍼 — 초당 조회한도(HTTP 429)·게이트웨이 순단(502/503/504)이면 잠깐 쉬고 다시.
+    실사례: 본계좌 09:00 잔고 조회(kt00018)가 429 로 죽어 run_kiwoom_real.bat 이 **5분 뒤** 재시도 → 장 시작 매수가 5분 밀림
+    (11-18·19·20, 12-08). 조회는 아무것도 바꾸지 않으므로 다시 불러도 안전하다(주문은 _order_with_retry — 429 만 재시도)."""
+    for i in range(retries + 1):
+        try:
+            return fn()
+        except Exception as e:
+            m = str(e)
+            if i < retries and any(f"HTTP {c}" in m or f"({c})" in m for c in ("429", "502", "503", "504")):
+                print(f"    [재시도] {what} 일시 오류({m[:40]}) — {wait * (i + 1):.0f}초 뒤 {i + 2}/{retries + 1}")
+                time.sleep(wait * (i + 1))
+                continue
+            raise
+
+
 def _is_auth_error(e):
     """키움 인증 계열 오류(본문 return_code=3 · 8005/8050 · Token/토큰 문구) — Stock_AI kiwoom_api 와 같은 판정."""
     m = str(e)
@@ -661,9 +677,9 @@ def _today_logged_codes(side=None):
 def get_deposit(api):
     """주문가능 예수금 (원). 스키마 모르면 raw 출력. (kt00001, qry_tp 3=추정조회)"""
     try:
-        r = api.acct.deposit_detail_status_request_kt00001(qry_tp="3")
+        r = _read_with_retry(lambda: api.acct.deposit_detail_status_request_kt00001(qry_tp="3"), "예수금 조회")
     except Exception:
-        r = api.acct.deposit_detail_status_request_kt00001(qry_tp="2")
+        r = _read_with_retry(lambda: api.acct.deposit_detail_status_request_kt00001(qry_tp="2"), "예수금 조회")
     if REAL:
         return _real_orderable(r)
     for key in ("ord_alow_amt", "ord_alowa", "100stk_ord_alow_amt",
@@ -704,8 +720,8 @@ def get_positions(api):
     pos = {}
     cont, nkey = "N", ""
     for page in range(20):
-        r = api.acct.account_evaluation_balance_detail_request_kt00018(
-            query_type="1", domestic_exchange_type="KRX", cont_yn=cont, next_key=nkey)
+        r = _read_with_retry(lambda: api.acct.account_evaluation_balance_detail_request_kt00018(
+            query_type="1", domestic_exchange_type="KRX", cont_yn=cont, next_key=nkey), "잔고 조회")
         items = None
         for key in ("acnt_evlt_remn_indv_tot", "stk_acnt_evlt_prst", "output", "list"):
             if isinstance(r, dict) and isinstance(r.get(key), list):

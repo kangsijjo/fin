@@ -58,6 +58,9 @@ MAX_ENGINE_N = 20000        # [§86] 전략당 학습 표본 상한(무작위 �
 QN = 1001
 VALIDATE_FROM = 2021
 TOP_K = 2
+RECENT_MONTHS = 6           # [2026-12-08] 검증 '최근 구간'(데이터 끝에서 6개월) — 재현(6/30~)에서 AI 가 v2 보다 못했던 게
+                            # 표본(계좌당 수십 건) 탓인지, 최근 시장에서 정말 그런지 59전략 전체로 확인
+SCORERS = ("ai", "v2", "ens")   # ens = 개선 AI 와 강도 v2 점수 평균(둘 다 '그 전략 과거 분위 0~10' 척도라 바로 평균)
 
 
 def model_dir():
@@ -492,27 +495,68 @@ def validate(T, log=print):
                 mk = (te["engine"] == e).to_numpy()
                 te.loc[mk, "v2"] = SM.score_frame(te[mk], mm)
         te["Y"] = Y
-        parts.append(te[["engine", "date", "Y", "net_pct", "ai", "v2"]])
+        te["ens"] = te[["ai", "v2"]].mean(axis=1, skipna=True)        # 한쪽만 있으면 그 값
+        parts.append(te[["engine", "date", "Y", "net_pct", "ai", "v2", "ens"]])
         log(f"[ai_model] 검증 {Y}: 학습 {meta['n_total']:,} / 채점 {len(te):,}")
     if not parts:
         return None
-    D = _lift_rows(pd.concat(parts, ignore_index=True), ["ai", "v2"])
+    P = pd.concat(parts, ignore_index=True)
+    return summarize_lift(P, last)
+
+
+def summarize_lift(P, last=None):
+    """검증 표(engine·date·Y·net_pct·ai·v2·ens) → 같은 날 상위 2개 효과 요약. [2026-12-08] ens(평균)·최근 6개월·
+    '해마다 그 전까지 더 나았던 방식 고르기(auto)'를 함께 — 모두 같은 표본·같은 워크포워드 점수라 공정 비교."""
+    cols = [c for c in SCORERS if c in P.columns]
+    D = _lift_rows(P, cols)
     if D.empty:
         return None
-    eng = D.groupby("engine").agg(ai=("ai", "mean"), v2=("v2", "mean"), ai_ic=("ai_ic", "mean"),
-                                  v2_ic=("v2_ic", "mean"), n=("ai", "size"))
-    yr = D.groupby(["Y", "engine"])[["ai", "v2"]].mean().groupby("Y").mean()
+    last = int(last or D["Y"].max())
+    agg = {c: (c, "mean") for c in cols}
+    agg.update({c + "_ic": (c + "_ic", "mean") for c in cols})
+    agg["n"] = ("ai", "size")
+    eng = D.groupby("engine").agg(**agg)
+    yr = D.groupby(["Y", "engine"])[cols].mean().groupby("Y").mean()
     r2 = lambda v: None if v != v else round(float(v), 3)   # noqa: E731
-    return {
-        "k": TOP_K, "from": VALIDATE_FROM, "to": last, "n_cells": int(len(D)),
-        "overall": {"ai": r2(eng["ai"].mean()), "v2": r2(eng["v2"].mean()),
-                    "ai_ic": r2(eng["ai_ic"].mean()), "v2_ic": r2(eng["v2_ic"].mean()),
-                    "engines_better": f"{int((eng['ai'] > eng['v2']).sum())}/{len(eng)}",
-                    "years_better": f"{int((yr['ai'] > yr['v2']).sum())}/{len(yr)}"},
-        "years": [{"Y": int(y), "ai": r2(r["ai"]), "v2": r2(r["v2"])} for y, r in yr.iterrows()],
-        "engines": [{"engine": e, "ai": r2(r["ai"]), "v2": r2(r["v2"]), "ai_ic": r2(r["ai_ic"]),
-                     "v2_ic": r2(r["v2_ic"]), "n": int(r["n"])} for e, r in eng.iterrows()],
+    overall = {"ai": r2(eng["ai"].mean()), "v2": r2(eng["v2"].mean()),
+               "ai_ic": r2(eng["ai_ic"].mean()), "v2_ic": r2(eng["v2_ic"].mean()),
+               "engines_better": f"{int((eng['ai'] > eng['v2']).sum())}/{len(eng)}",
+               "years_better": f"{int((yr['ai'] > yr['v2']).sum())}/{len(yr)}"}
+    if "ens" in cols:
+        overall.update(ens=r2(eng["ens"].mean()), ens_ic=r2(eng["ens_ic"].mean()),
+                       ens_vs_ai_engines=f"{int((eng['ens'] > eng['ai']).sum())}/{len(eng)}",
+                       ens_vs_ai_years=f"{int((yr['ens'] > yr['ai']).sum())}/{len(yr)}")
+    out = {
+        "k": TOP_K, "from": VALIDATE_FROM, "to": last, "n_cells": int(len(D)), "overall": overall,
+        "years": [dict({"Y": int(y)}, **{c: r2(r[c]) for c in cols}) for y, r in yr.iterrows()],
+        "engines": [dict({"engine": e}, **{c: r2(r[c]) for c in cols}, **{c + "_ic": r2(r[c + "_ic"]) for c in cols},
+                         n=int(r["n"])) for e, r in eng.iterrows()],
     }
+    # 최근 구간(데이터 끝 − RECENT_MONTHS) — 같은 날 후보 묶음 단위
+    dmax = str(P["date"].astype(str).max())[:8]
+    try:
+        rfrom = (pd.Timestamp(dmax) - pd.DateOffset(months=RECENT_MONTHS)).strftime("%Y%m%d")
+        R = D[D["date"].astype(str).str[:8] >= rfrom]
+        if len(R):
+            re_ = R.groupby("engine")[cols].mean()
+            out["recent"] = dict({"from": rfrom, "to": dmax, "n_cells": int(len(R)), "n_engines": int(len(re_))},
+                                 **{c: r2(re_[c].mean()) for c in cols})
+    except Exception:
+        pass
+    # auto — 해 Y 엔 전략마다 'Y 이전 해들'에서 상위 2개 효과가 가장 컸던 방식(이전 해 없으면 ai). 미래 정보 없음.
+    ye = D.groupby(["engine", "Y"])[cols].mean()
+    picks, rows = {}, []
+    for (e, Y), r in ye.iterrows():
+        prev = ye.loc[e]
+        prev = prev[prev.index < Y]
+        best = prev.mean().idxmax() if len(prev) and prev.mean().notna().any() else "ai"
+        picks[(e, Y)] = best
+        rows.append({"engine": e, "Y": Y, "auto": r[best]})
+    A = pd.DataFrame(rows)
+    if len(A):
+        out["overall"]["auto"] = r2(A.groupby("engine")["auto"].mean().mean())
+        out["auto_pick_last"] = {e: picks[(e, Y)] for (e, Y) in picks if Y == last}
+    return out
 
 
 # ── 주간 학습 ────────────────────────────────────────────────────────────────
@@ -640,6 +684,32 @@ def _train(do_validate=True, log=print, extra_engines=None):
     return {"ok": True, "n": meta["n_total"], "engines": len(meta["engines"]), "validation": v, "built": built}
 
 
+def validate_only(log=print):
+    """[2026-12-08] 모델을 바꾸지 않고 워크포워드 검증만 — wf_{Y} 캐시가 같은 표본이면 다시 학습하지 않는다(강도 v2 만 해마다 적합)."""
+    if not _acquire():
+        return {"ok": False, "why": "다른 AI 학습이 진행 중 — 끝난 뒤 다시"}
+    try:
+        T = load_tables(daily=_load_daily())
+        v = validate(T, log=log)
+    except Exception as e:
+        return {"ok": False, "why": f"{type(e).__name__}: {str(e)[:200]}"}
+    finally:
+        _release()
+    if not v:
+        return {"ok": False, "why": "검증할 매매 없음"}
+    v["made"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    with open(_p("validation_ext.json"), "w", encoding="utf-8") as f:
+        json.dump(v, f, ensure_ascii=False, indent=1)
+    o, r = v["overall"], v.get("recent") or {}
+    try:
+        from notifier import safe_send
+        safe_send(f"🤖 [AI 검증] 같은 날 상위 2개 효과 — AI {o.get('ai')} · v2 {o.get('v2')} · 평균 {o.get('ens')} · auto {o.get('auto')}%p"
+                  + (f" | 최근 6개월 AI {r.get('ai')} · v2 {r.get('v2')} · 평균 {r.get('ens')}" if r else ""))
+    except Exception:
+        pass
+    return {"ok": True, "overall": o, "recent": r, "years": v.get("years")}
+
+
 def status():
     meta = meta_info()
     if not meta:
@@ -658,7 +728,13 @@ def main():
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--no-validate", action="store_true")
     ap.add_argument("--learn", default="", help="[§86] 기간 백테스트한 전략(쉼표) — 학습표 저장 + 모델에 없으면 재학습")
+    ap.add_argument("--validate", action="store_true",
+                    help="[2026-12-08] 검증만(모델은 그대로) — AI·강도 v2·평균(ens)·최근 6개월·auto 비교를 validation_ext.json 에")
     a = ap.parse_args()
+    if a.validate:
+        res = validate_only()
+        print(json.dumps(res, ensure_ascii=False, indent=1)[:4000])
+        return 0 if res.get("ok") else 1
     if a.learn:
         res = learn([x for x in a.learn.split(",") if x])
         print(json.dumps(res, ensure_ascii=False))
