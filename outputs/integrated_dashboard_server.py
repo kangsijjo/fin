@@ -1129,8 +1129,8 @@ def _live_tables(acct):
     A = LC.account(acct)
     base = _STRAT_BASE_INFO()
     slots = {ln: A["slots"][ln] for ln in A["priority"]}
-    if A.get("slot_mode") == "pool":                 # [§75] 칸 없음 — 전략마다 전체 10칸까지 쓸 수 있음(표시용)
-        slots = {ln: LC.SLOTS_TOTAL for ln in A["priority"]}
+    if A.get("slot_mode") == "pool":                 # [§75] 칸 없음 — 전략마다 전체 10칸까지 쓸 수 있음(표시용) · [§108] 본계좌는 최대 보유 수까지
+        slots = {ln: int(A.get("max_hold") or LC.SLOTS_TOTAL) for ln in A["priority"]}
     labels, holds, entries, exits, stops = {}, {}, {}, {}, {}
     for ln in A["priority"]:
         d = base.get(ln) or {}
@@ -3030,6 +3030,7 @@ def _lc_view(cfg):
         if a in LC.REAL_ACCOUNTS:
             view["accounts"][a].update(daily_loss_limit=A.get("daily_loss_limit"),
                                        loss_action=A.get("loss_action", "halt"), mirror=bool(A.get("_mirror")),
+                                       max_hold=A.get("max_hold"),                   # [§108] 최대 보유 종목 수(비우면 기본)
                                        min_ai=LC.min_ai_of(A))                       # [§96.9] AI 기본 기준
     return view
 
@@ -3108,6 +3109,8 @@ def _lc_from_request(b):
             dl = A.get("daily_loss_limit")
             new["accounts"][a]["daily_loss_limit"] = None if dl in (None, "") else int(float(dl))
             new["accounts"][a]["loss_action"] = str(A.get("loss_action") or "halt")
+            mh = A.get("max_hold")                  # [§108] 최대 보유 종목 수(비우면 기본)
+            new["accounts"][a]["max_hold"] = None if mh in (None, "") else int(float(mh))
             mi = A.get("min_ai")                    # [§96.9] AI 기본 기준(비우면 5.0)
             new["accounts"][a]["min_ai"] = None if mi in (None, "") else float(mi)
     return new
@@ -3246,6 +3249,7 @@ def get_kiwoom_real():
                      "loss_action_label": LC.LOSS_ACTIONS.get(A.get("loss_action"), ""),
                      "mirror": A.get("mirror"), "fallback": A.get("fallback"),
                      "strategies": A["priority"], "slot_mode": A["slot_mode"], "cap": A.get("cap") or {},   # [§96.6]
+                     "max_hold": A.get("max_hold"),                                                      # [§108]
                      "score": A.get("strength_version", "v2"),                                           # [§96.7]
                      "score_label": LC.REAL_SCORE_VERSIONS.get(A.get("strength_version", "v2"), ""),
                      "min_strength": A.get("min_strength"), "min_ai": A.get("min_ai"),                  # [§96.9]
@@ -6675,9 +6679,13 @@ function lcRender(){
           ${a==='kiwoom_real'?`<option value="ai"${A.strength_version==='ai'?' selected':''}>🤖 AI매매(개선 AI)</option>`:''}</select>
         <select style="${inp};font-size:12px" title="전략별 칸: 전략마다 칸 수를 나눠 줌(위 순서대로 채움) / 칸 없음: 고른 전략 중 조건을 넘은 신호를 전체 10종목까지, 같은 날 후보는 전략 안 순위(그 전략 과거 강도 중 상위 몇 %) 높은 순 — 백테스트(§74)에선 신호가 많은 전략이 칸을 먼저 차지해 대체로 불리했음" onchange="lcSetAcc('${a}','slot_mode',this.value)">
           <option value="slots"${(A.slot_mode||'slots')==='slots'?' selected':''}>전략별 칸</option>
-          <option value="pool"${A.slot_mode==='pool'?' selected':''}>칸 없음(전체 10종목)</option></select>
-        ${A.slot_mode==='pool'?`<span style="font-size:12px;color:#38bdf8">칸 없음 · 전체 ${L.slots_total}종목</span>`
-          :(a==='kiwoom_real'?`<span style="font-size:12px;color:${tot>=1&&tot<=L.slots_total?'#10b981':'#ef4444'}" title="[§108] 본계좌는 슬롯 합 = 최대 보유 종목 수(1~${L.slots_total}) — 주문가능 현금을 남은 빈 칸 수로 나눠 삼">슬롯 합 ${tot} = 최대 ${tot}종목 (1~${L.slots_total})</span>`
+          <option value="pool"${A.slot_mode==='pool'?' selected':''}>${a==='kiwoom_real'?'칸 없음(최대 보유 수까지)':'칸 없음(전체 10종목)'}</option></select>
+        ${a==='kiwoom_real'?(()=>{ const mhN=(A.max_hold!=null)?Number(A.max_hold):(A.slot_mode==='pool'?L.slots_total:Math.min(L.slots_total,Math.max(1,tot)));
+            const ok=A.slot_mode==='pool'||(tot>=1&&tot<=mhN);
+            return `<label style="font-size:13px;color:#fcd34d;font-weight:600" title="[§108] 본계좌가 한 번에 들고 있을 최대 종목 수(1~${L.slots_total}) — 매수 금액 = 주문가능 현금 ÷ 남은 빈 칸. 칸 없음 모드는 이 수까지, 전략별 칸 모드는 전략 칸 합이 이 수 이하. 비우면 칸 없음 ${L.slots_total} / 전략별 칸은 칸 합">최대 보유
+              <input type="number" min="1" max="${L.slots_total}" step="1" placeholder="${mhN}" value="${A.max_hold==null?'':A.max_hold}" style="${inp};width:52px;border-color:#fcd34d" onchange="lcSetAcc('${a}','max_hold',this.value)">종목</label>
+              <span style="font-size:12px;color:${ok?'#10b981':'#ef4444'}">${A.slot_mode==='pool'?`칸 없음 · 최대 ${mhN}종목`:`전략 칸 합 ${tot} / 최대 ${mhN}`}</span>`; })()
+          :(A.slot_mode==='pool'?`<span style="font-size:12px;color:#38bdf8">칸 없음 · 전체 ${L.slots_total}종목</span>`
           :`<span style="font-size:12px;color:${tot===L.slots_total?'#10b981':'#ef4444'}">슬롯 합 ${tot}/${L.slots_total}</span>`)}</div>
       <table style="font-size:12px;margin-top:6px;width:100%"><thead><tr><th>순서</th><th>전략</th><th>슬롯</th>
         <th title="기준과 상관없이 삼">${a==='kiwoom_real'?'':'강도 '}면제</th>${a==='kiwoom_real'?'<th title="[§96.9] 전략마다 강도매매 / AI매매">매매 방식</th><th title="그 매매 방식 점수가 이 값 이상인 신호만 삼 — 강도 5.7 과 AI 5 는 걸러지는 비율이 다름(AI 는 5 = 그 전략 평균)">점수(이상)</th>':'<th title="전략마다 다른 기준 — 비우면 위의 계좌 기본값">강도 기준</th>'}<th title="${_lcEsc(stopSem)}">손절 %</th><th title="${_lcEsc(takeSem)}">익절 %</th><th title="신호일에 상한가로 마감(등락률 ≥ +29.5%)한 종목의 이 전략 신호는 사지 않음 — 전략마다 효과가 갈려(§91 검증 — 좋아짐: 52주 신고가·외국인 계열·MACD / 나빠짐: 500일 신고가·신용·스토캐스틱) 전략별로 고름. 토요일 탐색이 해마다 검증해 권장/유지를 알려 줌(§91)">상한가 제외</th>${a==='kiwoom_real'?'<th title="전략 총액 상한(원) — 비우면 주문가능금액을 남은 빈 칸으로 균등, 넣으면 (상한 − 이미 산 금액) ÷ 이 전략 남은 빈 칸">금액 상한(원)</th>':''}<th>보유</th><th></th></tr></thead>
@@ -6727,7 +6735,7 @@ function lcSet(a,i,k,v){
   else if(k==='holding'){ const e=_lcEng(s.engine); s.holding=(v===''||v==null)?e.holding:(parseInt(v,10)||e.holding); }   // 본계좌 보유일(비우면 기본)
   lcRender();
 }
-function lcSetAcc(a,k,v){ _lcDraft[a][k]=(k==='min_strength')?Number(v):((k==='daily_loss_limit'||k==='min_ai')?((v===''||v==null)?null:Number(v)):v); lcRender(); }
+function lcSetAcc(a,k,v){ _lcDraft[a][k]=(k==='min_strength')?Number(v):((k==='daily_loss_limit'||k==='min_ai'||k==='max_hold')?((v===''||v==null)?null:Number(v)):v); lcRender(); }
 function lcMove(a,i,d){ const S=_lcDraft[a].strategies, j=i+d; if(j<0||j>=S.length) return; [S[i],S[j]]=[S[j],S[i]]; lcRender(); }
 function lcDel(a,i){ const S=_lcDraft[a].strategies; if(S.length<=1){ alert('전략은 최소 1개'); return; } S.splice(i,1); lcRender(); }
 function lcAdd(a){
@@ -6852,7 +6860,7 @@ async function realSetMode(mode){
     if(!confirm('[1/2] 🔴 키움 본계좌 실주문을 켭니다.\\n\\n다음 매매 시각(평일 09:00 매수 · 15:21 매도)부터 실제 돈으로 주문합니다.'
       +'\\n· 전략: '+(C.strategies||[]).join(', ')+(C.mirror?' (본계좌 설정 저장 전 — 안C 설정을 따름)':'')
       +'\\n· 매매 방식(전략별): '+_realScoreTxt(C)
-      +'\\n· 주문가능금액(100% 현금)을 빈 칸 수로 나눠 매수(현재가 +2% 지정가)'
+      +'\\n· 최대 보유: '+(C.max_hold||'기본')+'종목 — 주문가능금액(100% 현금)을 남은 빈 칸 수로 나눠 매수(현재가 +2% 지정가)'
       +(Object.keys(C.cap||{}).length?'\\n· 전략 총액 상한: '+Object.entries(C.cap).map(([k,v])=>k+' '+fmt(v)+'원').join(', ')+' (나머지 전략은 균등)':'')
       +'\\n· 일일 손실 한도: '+lim
       +'\\n· 직접 산 종목은 건드리지 않음 · 계좌의 주문가능 현금 전부가 매수 예산'

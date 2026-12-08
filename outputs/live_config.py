@@ -119,6 +119,16 @@ def min_ai_of(A):
     return float(A["min_strength"]) if (A or {}).get("strength_version") == "ai" else AI_MIN_DEFAULT
 
 
+def max_hold_of(A):
+    """[§108] 본계좌 최대 보유 종목 수 — 저장값(1~10), 없으면 전략별 칸 모드는 칸 합, 칸 없음 모드는 SLOTS_TOTAL(예전과 같음)."""
+    v = (A or {}).get("max_hold")
+    if v is not None:
+        return int(v)
+    if (A or {}).get("slot_mode", "slots") == "slots":
+        return max(1, min(SLOTS_TOTAL, sum(int(s.get("slots") or 0) for s in (A or {}).get("strategies") or [])))
+    return SLOTS_TOTAL
+
+
 def validate(cfg, engine_names=None):
     """→ 오류 문구 목록(비면 통과). engine_names 가 주어지면 전략 이름도 확인.
     본계좌 칸은 없어도 통과(load 가 짝 모의계좌로 채움) — 있으면 모의계좌와 같은 규칙 + 손실 한도 값."""
@@ -141,6 +151,9 @@ def validate(cfg, engine_names=None):
                 errs.append(f"{lab}: 일일 손실 한도는 {LOSS_LIMIT_RANGE[0]:,}~{LOSS_LIMIT_RANGE[1]:,}원 또는 비움")
             if A.get("loss_action", "halt") not in LOSS_ACTIONS:
                 errs.append(f"{lab}: 손실 한도 도달 시 동작은 halt/day")
+            mh = A.get("max_hold")                  # [§108] 최대 보유 종목 수(비우면 기본)
+            if mh is not None and (not isinstance(mh, int) or isinstance(mh, bool) or not 1 <= mh <= SLOTS_TOTAL):
+                errs.append(f"{lab}: 최대 보유 종목 수는 1~{SLOTS_TOTAL} 또는 비움")
             mi = A.get("min_ai")                    # [§96.9] AI 기본 기준
             if mi is not None and (not isinstance(mi, (int, float)) or isinstance(mi, bool) or not 0 <= mi <= 10):
                 errs.append(f"{lab}: AI 기본 기준은 0~10 또는 비움")
@@ -194,9 +207,11 @@ def validate(cfg, engine_names=None):
                                    or not CAP_RANGE[0] <= cp <= CAP_RANGE[1]):
                 errs.append(f"{lab}: {e} 금액 상한은 본계좌에서만 {CAP_RANGE[0]:,}~{CAP_RANGE[1]:,}원 또는 비움")
         if A.get("slot_mode", "slots") == "slots":     # 칸 없음이면 전략별 칸 수는 안 씀
-            if a in REAL_ACCOUNTS:                      # [§108] 본계좌는 칸 합 = 최대 보유 종목 수(1~10, 현금을 그 수로 나눠 삼)
-                if not 1 <= tot <= SLOTS_TOTAL:
-                    errs.append(f"{lab}: 슬롯 합이 {tot} — 1~{SLOTS_TOTAL} 이어야 합니다")
+            if a in REAL_ACCOUNTS:                      # [§108] 본계좌는 전략 칸 합 ≤ 최대 보유 종목 수(사용자가 정함, 1~10)
+                mh = A.get("max_hold")
+                cap = mh if isinstance(mh, int) and not isinstance(mh, bool) and 1 <= mh <= SLOTS_TOTAL else SLOTS_TOTAL
+                if not 1 <= tot <= cap:
+                    errs.append(f"{lab}: 전략 칸 합이 {tot} — 최대 보유 종목 수({cap}) 이하여야 합니다")
             elif tot != SLOTS_TOTAL:
                 errs.append(f"{lab}: 슬롯 합이 {tot} — {SLOTS_TOTAL} 이어야 합니다")
     return errs
@@ -240,7 +255,8 @@ def account(acct, cfg=None):
            "mirror": bool(A.get("_mirror")), "fallback": cfg.get("_fallback"),
            "cap": {},                                  # [§96.6] 본계좌 전략별 총액 상한(원) — 비운 전략은 없음
            # [§96.9] 전략별 점수 방식(라이브 이름 → v1|v2|ai, 모의계좌는 모두 계좌 방식) · 본계좌 AI 기본 기준
-           "score_by": {}, "min_ai": min_ai_of(A) if acct in REAL_ACCOUNTS else None}
+           "score_by": {}, "min_ai": min_ai_of(A) if acct in REAL_ACCOUNTS else None,
+           "max_hold": max_hold_of(A) if acct in REAL_ACCOUNTS else SLOTS_TOTAL}           # [§108] 최대 보유 종목 수
     # 누적 규칙 먼저(옛 보유분), 그 위에 현재 규칙
     for ln, r in (cfg.get("exit_rules") or {}).items():
         if r.get("stop") is not None:
@@ -324,6 +340,8 @@ def diff(old, new):
                            f" → {'없음' if nl is None else format(int(nl), ',') + '원'}")
             if o.get("loss_action", "halt") != n.get("loss_action", "halt"):
                 out.append(f"{lab} 손실 한도 도달 시: {LOSS_ACTIONS[n.get('loss_action', 'halt')]}")
+            if max_hold_of(o) != max_hold_of(n):     # [§108]
+                out.append(f"{lab} 최대 보유 종목 수 {max_hold_of(o)} → {max_hold_of(n)}")
             if min_ai_of(o) != min_ai_of(n):         # [§96.9]
                 out.append(f"{lab} AI 기본 기준 {min_ai_of(o):g} → {min_ai_of(n):g}")
         if o["min_strength"] != n["min_strength"]:
@@ -385,6 +403,8 @@ def _acct_block(A, real=False):
         out["daily_loss_limit"] = int(dl) if dl is not None else None
         out["loss_action"] = A.get("loss_action", "halt")
         out["min_ai"] = min_ai_of(A)                                                 # [§96.9] AI 기본 기준
+        mh = A.get("max_hold")                                                       # [§108] 최대 보유 종목 수(비우면 기본)
+        out["max_hold"] = int(mh) if mh is not None else None
         for row, s in zip(out["strategies"], A["strategies"]):                       # [§96.6] 전략 총액 상한
             row["cap"] = int(s["cap"]) if s.get("cap") is not None else None
             row["score"] = s.get("score") or None                                    # [§96.9] 전략별 점수 방식
