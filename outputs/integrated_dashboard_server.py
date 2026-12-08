@@ -2649,12 +2649,12 @@ def api_run(task):
         log_dir.mkdir(exist_ok=True)
         logf = open(log_dir / f"run_{task}.log", "w", encoding="utf-8", errors="replace")
         cmd = list(_RUN_TASKS[task])
-        if task == "universe_replay":              # [2026-12-07] 재현 보유 한도(빈칸=계좌 설정) — 숫자 1~20만
+        if task == "universe_replay":              # [2026-12-07] 재현 보유 한도 — [12-08] 빈칸 = 기본 3, 0 = 계좌 설정 그대로
             mh = (request.args.get("max_hold") or "").strip()
             if mh:
-                if not mh.isdigit() or not 1 <= int(mh) <= 20:
+                if not mh.isdigit() or not 0 <= int(mh) <= 20:
                     logf.close()
-                    return jsonify({"ok": False, "msg": "최대 보유 종목 수는 1~20 사이 숫자"}), 400
+                    return jsonify({"ok": False, "msg": "최대 보유 종목 수는 0~20 사이 숫자(0 = 계좌 설정 그대로)"}), 400
                 cmd += ["--max-hold", mh]
         proc = _sp.Popen(
             _resolve_cmd(cmd), cwd=_RUN_CWD.get(task, str(BASE)),
@@ -2769,6 +2769,10 @@ def _pbt_parse(req):
         ex += ["--strength-version", "v1"]
     if b.get("skip_limitup") is True:                # [§91] 신호일 상한가 마감 신호 제외(모든 줄)
         ex += ["--skip-limitup"]
+    sl = str(b.get("slots") if b.get("slots") not in (None, "") else "3").strip()   # [12-08] 최대 보유(기본 3)
+    if not sl.isdigit() or not 1 <= int(sl) <= 20:
+        return None, "최대 보유 종목 수는 1~20"
+    ex += ["--slots", sl]
     return (start, end, names, bool(b.get("luck")), strength, ex), None
 
 
@@ -3836,6 +3840,7 @@ def api_pbt_jobs():
             "names": prm.get("names") or [], "strength": prm.get("strength") or [], "luck": bool(prm.get("luck")),
             "stop": prm.get("stop"), "take": prm.get("take"), "exit_mode": prm.get("exit_mode"),
             "strength_version": prm.get("strength_version"), "skip_limitup": bool(prm.get("skip_limitup")),
+            "slots": prm.get("slots"), "rank": prm.get("rank"),
             "market_cagr": (d.get("market") or {}).get("cagr"),
             "n_results": len(d.get("results") or []), "n_warn": len(d.get("warnings") or []),
             "error": d.get("error"),
@@ -4407,7 +4412,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
 <!-- ===== 백테스트 ===== -->
 <div id="tab-backtest" class="tab-content">
   <div class="section" id="pbt-sec">
-    <h2>기간 백테스트 테스트기 <span style="color:#8b949e;font-size:11px;font-weight:400">— 기간·전략을 골라 바로 계산 · 전략마다 10슬롯 단독 · 데이터 부족은 실행 전 점검(대시보드+텔레그램)</span></h2>
+    <h2>기간 백테스트 테스트기 <span style="color:#8b949e;font-size:11px;font-weight:400">— 기간·전략을 골라 바로 계산 · 전략마다 최대 3종목(기본) 단독·같은 날은 점수 높은 순 · 데이터 부족은 실행 전 점검(대시보드+텔레그램)</span></h2>
     <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:10px">
       <label style="font-size:13px;color:#cbd5e1">시작 <input type="date" id="pbt-start" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
       <label style="font-size:13px;color:#cbd5e1">종료 <input type="date" id="pbt-end" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
@@ -4417,6 +4422,8 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <input type="text" id="pbt-strength" placeholder="예: 4, 5, 5.7" style="width:110px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
       <select id="pbt-sver" title="강도 방식 — v1: 라이브 6전략 공통 가중치(종전) / v2: 전략마다 자기 과거 매매로 학습(§62) / 개선 AI: 같은 전략·같은 달 안 수익 순위를 배우는 풀링 모델(§85, 0~10·5=보통, 해마다 그 이전 매매로만 학습)" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px;font-size:12px">
         <option value="v2" selected>강도 v2(전략별)</option><option value="ai">개선 AI(0~10)</option><option value="v1">강도 v1(공통·예전 방식)</option></select>
+      <label style="font-size:13px;color:#cbd5e1" title="[12-08] 전략마다 동시에 들고 있을 최대 종목 수(기본 3). 차 있으면 매도로 빌 때까지 새로 안 삼. 같은 날 신호가 많으면 전략 설정 점수(강도 v2 / 개선 AI, 해마다 그 이전 매매로만 학습) 높은 순으로 끊음">최대 보유
+        <input type="number" id="pbt-slots" value="3" min="1" max="20" step="1" style="width:52px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px">종목</label>
       <label style="font-size:13px;color:#cbd5e1"><span class="pbt-tip" data-tip="손절·익절(선택)|비우면 없음(만기에만 팖) · 모든 전략·강도 줄에 같은 규칙|손절은 음수(예 -10), 익절은 양수(예 20) — 진입가(다음날 시가) 기준|판정 '종가 기준' = 그날 종가가 선을 넘으면 다음날 시가에 팖(KIS 모의매매 손절과 같음, 보수적)|'장중 도달' = 그날 저가·고가가 닿으면 그 가격에 팖(키움 익절 지정가와 비슷, 시가부터 넘어 열리면 시가)">손절 %</span>
         <input type="number" id="pbt-stop" placeholder="없음" step="1" min="-50" max="-1" style="width:66px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
       <label style="font-size:13px;color:#cbd5e1">익절 %
@@ -4463,8 +4470,8 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
       <button class="runbtn" style="background:#2563eb;color:#fff" onclick="uniRun('universe_replay','6/30~ 계좌 재현',this)">6/30~ 계좌 재현(10~20분)</button>
-      <label style="font-size:12px;color:#94a3b8" title="계좌마다 이 수만큼 차 있으면 매도로 빌 때까지 새로 안 삽니다(돈도 이 칸 수로 나눔). 비우면 계좌 설정(10종목) 그대로">최대 보유
-        <input id="uni-maxhold" type="number" min="1" max="20" placeholder="설정대로" style="width:72px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:2px 6px;font-size:12px">종목</label>
+      <label style="font-size:12px;color:#94a3b8" title="계좌마다 이 수만큼 차 있으면 매도로 빌 때까지 새로 안 삽니다(돈도 이 칸 수로 나눔). 같은 날 후보가 많으면 전략을 가리지 않고 점수 높은 순. 기본 3 · 0 = 계좌 설정(10종목) 그대로">최대 보유
+        <input id="uni-maxhold" type="number" min="0" max="20" value="3" placeholder="3" style="width:60px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:2px 6px;font-size:12px">종목</label>
       <button class="runbtn" onclick="uniLoad(true)">새로고침</button>
       <span id="uni-run-status" style="font-size:12px"></span>
     </div>
@@ -4499,13 +4506,13 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </div>
   </div>
   <div class="section">
-    <h2>전체 전략 과거 백테스트 — 10슬롯 자본곡선 기준 <span id="sfull-meta" style="color:#8b949e;font-size:11px;font-weight:400"></span>
+    <h2>전체 전략 과거 백테스트 — 최대 3종목·점수 순 자본곡선 기준 <span id="sfull-meta" style="color:#8b949e;font-size:11px;font-weight:400"></span>
       <button class="runbtn" style="margin-left:8px" onclick="runTask('strategy_full','전체 전략 백테스트')">다시 계산(20~30분)</button></h2>
     <div style="font-size:12px;color:#94a3b8;margin:4px 0 10px;line-height:1.6">
-      <b>신호 평균%</b> = 신호가 뜬 매매 전체의 평균 · <b>슬롯 실매매%</b> = 10슬롯이 실제로 산 매매(거래대금 큰 순)의 평균 —
+      <b>신호 평균%</b> = 신호가 뜬 매매 전체의 평균 · <b>슬롯 실매매%</b> = 칸(기본 3종목)이 실제로 산 매매(같은 날은 전략 설정 점수 높은 순 — 강도 v2 / 개선 AI, 워크포워드)의 평균 —
       두 값이 다르면 자본곡선은 슬롯 쪽을 따른다(예: rsi_reversal 신호 +0.71% / 실매매 −1.62% → 자본 −100%).
       CAGR·MDD·샤프는 일별 평가(MTM) 자본곡선. <b>최근2년</b> = 표본외 구간(과거에만 좋았던 전략 판별).<br>
-      ⚠ 엔진 가정: 한 전략이 10슬롯을 단독 사용, 보유일 만기 청산(라이브의 KIS 손절·키움 익절 미반영), 비용 왕복 ≈0.33%(매도 연도 실제 거래세).
+      ⚠ 엔진 가정: 한 전략이 칸(기본 3종목)을 단독 사용, 보유일 만기 청산(라이브의 KIS 손절·키움 익절 미반영), 비용 왕복 ≈0.33%(매도 연도 실제 거래세).
       라이브 포트(전략 혼합 4/4/2·강도 정렬)와 같지 않다 — 전략 간 '상대 비교'용. ★ = 라이브 운용 중. 매주 일요일 AI 파이프라인 뒤 자동 갱신.
     </div>
     <div style="overflow-x:auto"><table><thead><tr>
@@ -5412,10 +5419,10 @@ let _pbtHistAsc=false;      // [§95] 지난 계산 기록: false=최신순(기�
 // ── 지표 설명(마우스를 올리면 뜸) — '|' 는 줄바꿈 (2026-10-18) ──
 const _PBT_TIPS={
   strategy:'전략 이름을 누르면 어떤 조건으로 사고파는지 쉬운 말로 설명이 뜹니다|★ = 지금 모의매매에서 쓰는 전략|이름 옆 ℹ 참고 · ⚠ 경고(데이터·표본 부족) · ⛔ 오류 — 마우스를 올리면 이유와 결과를 읽는 법이 뜸',
-  n:'기간 안에 신호가 난 매매 건수(10칸이 다 차서 실제로 못 산 신호도 포함)|(미완료 N) = 종료일 뒤에 팔리는 매매',
+  n:'기간 안에 신호가 난 매매 건수(칸이 다 차서 실제로 못 산 신호도 포함)|(미완료 N) = 종료일 뒤에 팔리는 매매',
   win:'끝난 매매 중 이익으로 끝난 비율|높아도 손실 한 번이 크면 전체는 마이너스일 수 있음',
-  avg:'신호 전부를 샀다고 칠 때 한 건 평균 수익률(비용 포함)|10칸 제약 없이 본 ’신호 자체의 실력’',
-  slot:'10칸에 실제로 담긴 매매만의 평균 수익률|자본곡선은 이 값을 따른다 — 신호 평균과 차이가 크면 ’고르는 순서’가 결과를 좌우한 것',
+  avg:'신호 전부를 샀다고 칠 때 한 건 평균 수익률(비용 포함)|칸 제약 없이 본 ’신호 자체의 실력’',
+  slot:'칸(기본 3종목, 같은 날 점수 높은 순)에 실제로 담긴 매매만의 평균 수익률|자본곡선은 이 값을 따른다 — 신호 평균과 차이가 크면 ’고르는 순서’가 결과를 좌우한 것',
   tot:'기간 처음 대비 끝의 자산 증감률|예: 1,000만 원 → 1,300만 원이면 +30%',
   cagr:'CAGR = 연평균 수익률|기간 전체 수익을 ’매년 같은 비율로 불었다면 한 해 몇 %?’로 바꾼 값|예: 3년에 +33% → 연 약 +10%|기간 길이가 달라도 서로 비교할 수 있어 표를 이 값 순으로 정렬|은행 이자(연 3% 안팎)보다 낮으면 굳이 위험을 질 이유가 약함',
   mdd:'MDD = 최대 낙폭|기간 중 가장 높았던 잔고에서 가장 많이 떨어졌던 비율|예: 1,000만 원까지 갔다가 600만 원까지 떨어졌으면 −40%|’최악일 때 얼마나 아팠나’ — 0에 가까울수록 좋음|−50%면 원금 회복에 +100%가 필요',
@@ -5644,7 +5651,8 @@ function _pbtBody(){
           stop:(document.getElementById('pbt-stop')||{}).value||'', take:(document.getElementById('pbt-take')||{}).value||'',
           exit_mode:(document.getElementById('pbt-exitmode')||{}).value||'close',
           strength_version:(document.getElementById('pbt-sver')||{}).value||'v1',
-          skip_limitup:!!(document.getElementById('pbt-lu')||{}).checked};
+          skip_limitup:!!(document.getElementById('pbt-lu')||{}).checked,
+          slots:(document.getElementById('pbt-slots')||{}).value||'3'};
 }
 async function _pbtPost(url){
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Action':'1'},body:JSON.stringify(_pbtBody())});
@@ -5695,7 +5703,7 @@ async function pbtHistLoad(silent){
   setHtml('pbt-hist', _pbtHist.length?`<div style="margin-bottom:6px"><button class="runbtn" onclick="pbtHistOrder()" title="눌러서 순서 바꾸기">↕ ${_pbtHistAsc?'오래된순 ▲':'최신순 ▼'}</button></div>`+_hl.map(j=>{
     const t=j.top&&j.top[0];
     const head=`<b style="color:#e2e8f0">${_pbtEsc((j.started||'').slice(0,16))}</b>
-      <span style="color:#94a3b8"> · ${_pbtD(j.start)} ~ ${_pbtD(j.end)} · ${j.names.length}전략${j.strength.length?' · 강도'+(j.strength_version==='v2'?'v2 ':j.strength_version==='ai'?'AI ':' ')+j.strength.join('/'):''}${j.stop!=null?' · 손절 '+j.stop+'%':''}${j.take!=null?' · 익절 +'+j.take+'%':''}${j.skip_limitup?' · 상한가 제외':''}${j.luck?' · 운검정':''}</span>
+      <span style="color:#94a3b8"> · ${_pbtD(j.start)} ~ ${_pbtD(j.end)} · ${j.names.length}전략${j.strength.length?' · 강도'+(j.strength_version==='v2'?'v2 ':j.strength_version==='ai'?'AI ':' ')+j.strength.join('/'):''}${j.stop!=null?' · 손절 '+j.stop+'%':''}${j.take!=null?' · 익절 +'+j.take+'%':''}${j.skip_limitup?' · 상한가 제외':''}${j.luck?' · 운검정':''} · ${j.slots?'최대 '+j.slots+'종목':'10칸(예전)'}</span>
       <span style="color:${j.status==='done'?'#10b981':j.status==='error'?'#ef4444':'#38bdf8'}"> · ${st[j.status]||_pbtEsc(j.status)}</span>
       ${t?`<span style="color:#cbd5e1"> · 1위 ${_pbtEsc(t.strategy)} <span class="${clr(t.cagr)}">${f(t.cagr)}</span></span>`:''}`;
     const rows=(j.top||[]).map((r,k)=>`<tr><td>${k+1}</td><td>${_pbtEsc(r.strategy)}</td><td class="r">${r.n_trades??'-'}</td>
@@ -5737,6 +5745,7 @@ function pbtHistReuse(job){
   const sv=document.getElementById('pbt-sver'); if(sv) sv.value=j.strength_version||'v2';
   const lk=document.getElementById('pbt-luck'); if(lk) lk.checked=!!j.luck;
   const lu=document.getElementById('pbt-lu'); if(lu) lu.checked=!!j.skip_limitup;
+  const sl=document.getElementById('pbt-slots'); if(sl) sl.value=j.slots||10;   // [12-08] 예전 계산(칸 정보 없음) = 10칸
   _pbtCount();
   setHtml('pbt-warn', `<span style="color:#38bdf8;font-size:13px">↺ ${_pbtEsc(job)} 의 조건을 불러왔습니다${miss?` (지금은 없는 전략 ${miss}개 제외)`:''} — [데이터 점검]·[실행]으로 다시 계산</span>`);
   const sec=document.getElementById('pbt-sec'); if(sec) sec.scrollIntoView({behavior:'smooth',block:'start'});
@@ -5890,7 +5899,7 @@ function pbtRender(d){
   setHtml('pbt-res', `<div style="font-size:11px;color:#64748b;margin-bottom:4px">열 제목 클릭 = 오름차순 ▲(다시 클릭 = 내림차순 ▼) · 시장 줄은 맨 위 고정</div><table class="tbl-click"><thead><tr><th><span class="pbt-tip" data-tip="${_pbtEsc(_PBT_TIPS.strategy)}">전략</span></th>${th('n','매매수')}${th('win','승률')}${th('avg','신호 평균')}${th('slot','슬롯 실매매')}
     ${th('tot','총수익')}${th('cagr','CAGR')}${th('mdd','MDD')}${th('sharpe','샤프')}${th('vs','시장 대비')}${years.map(y=>`<th class="r"><span class="pbt-tip" data-tip="${_pbtEsc(_PBT_TIPS.year)}">${y}</span></th>`).join('')}</tr></thead>
     <tbody id="pbt-res-rows">${d.market?row(d.market,true):''}${rs.map(r=>row(r,false)).join('')}</tbody></table>
-    <div style="font-size:11px;color:#64748b;margin-top:6px">전략마다 10슬롯 단독 · 다음날 시가 진입·보유일 만기${(p.stop!=null||p.take!=null)?'':'·손절/익절 없음'}·비용 왕복 ≈0.33%(연도별 거래세) · 상한가 시초가 미체결 · 상폐·정지는 마지막 거래가 청산 · 분할·병합 낀 신호 제외 · 일별 평가(MTM) · 시장 = 일봉 유니버스(국내 전체) 동일가중 · 연도별은 기간 안 각 해의 자본 증감${(p.strength||[]).length?` · <b>강도 줄(${_pbtEsc(p.strength_version||'v1')})</b> = 강도 기준 넘은 신호만, 강도 높은 순으로 담음(기본 줄은 강도 무관·전략 점수순)`:''}${(p.stop!=null||p.take!=null)?` · <b>청산</b>: ${p.stop!=null?'손절 '+p.stop+'%':''}${p.stop!=null&&p.take!=null?' / ':''}${p.take!=null?'익절 +'+p.take+'%':''} (${p.exit_mode==='intraday'?'장중 도달 → 그 가격':'종가 판정 → 다음날 시가'})`:''}${p.skip_limitup?' · <b>신호일 상한가 마감 신호 제외</b>(모든 줄)':''}</div>
+    <div style="font-size:11px;color:#64748b;margin-top:6px">${p.slots?`전략마다 <b>${_pbtEsc(p.rank||('최대 '+p.slots+'종목'))}</b> 단독`:'전략마다 10슬롯 단독(예전 계산)'} · 다음날 시가 진입·보유일 만기${(p.stop!=null||p.take!=null)?'':'·손절/익절 없음'}·비용 왕복 ≈0.33%(연도별 거래세) · 상한가 시초가 미체결 · 상폐·정지는 마지막 거래가 청산 · 분할·병합 낀 신호 제외 · 일별 평가(MTM) · 시장 = 일봉 유니버스(국내 전체) 동일가중 · 연도별은 기간 안 각 해의 자본 증감${(p.strength||[]).length?` · <b>강도 줄(${_pbtEsc(p.strength_version||'v1')})</b> = 강도 기준 넘은 신호만, 강도 높은 순으로 담음(기본 줄은 기준 없이 전략 설정 점수 순)`:''}${(p.stop!=null||p.take!=null)?` · <b>청산</b>: ${p.stop!=null?'손절 '+p.stop+'%':''}${p.stop!=null&&p.take!=null?' / ':''}${p.take!=null?'익절 +'+p.take+'%':''} (${p.exit_mode==='intraday'?'장중 도달 → 그 가격':'종가 판정 → 다음날 시가'})`:''}${p.skip_limitup?' · <b>신호일 상한가 마감 신호 제외</b>(모든 줄)':''}</div>
     ${d.strength_info&&Object.keys(d.strength_info).length?`<div style="font-size:11px;color:#64748b;margin-top:3px">강도 ${_pbtEsc(p.strength_version||'v1')} 가중치(워크포워드) — ${
       p.strength_version==='v2'||p.strength_version==='ai'
         ? Object.entries(d.strength_info).map(([n,yy])=>`<b>${_pbtEsc(n)}</b>: `+Object.entries(yy||{}).map(([y,v])=>v.skipped||!v.n_ic?`${y} 채점 안 함`:(p.strength_version==='ai'?`${y} 학습 ${Number(v.n_train).toLocaleString()}건`:`${y} 지표 ${v.n_ic}개`)).join(', ')).join(' · ')
@@ -5920,7 +5929,9 @@ function fillStrategyFull(sf){
   const c=v=>{const x=n(v);return x===null||isNaN(x)?'':clr(x);};
   const done=rows.filter(r=>n(r.n_trades)!==null).length;
   const _dv=v=>{const x=n(v);return x===null||isNaN(x)?'':x;};   // [§95] 정렬값(빈칸은 맨 뒤)
+  const _sl=(rows.find(r=>r.slots)||{}).slots;   // [12-08] 칸 수(예전 결과엔 없음 = 10칸·거래대금 순)
   setHtml('sfull-meta', sf&&sf.updated?`— ${sf.updated} 계산 · 기간 ${sf.period||'-'} · 최근2년 기준 ${sf.oos_cutoff||'-'}~ · ${done}/${rows.length}전략`+
+    (_sl?` · 최대 ${_sl}종목·같은 날 점수 높은 순`:' · <span style="color:#fbbf24">10칸·거래대금 순(예전 계산 — [다시 계산]하면 최대 3종목·점수 순)</span>')+
     (done<rows.length?' <span style="color:#fbbf24">(미계산 '+(rows.length-done)+'개 — 다시 계산 필요)</span>':''):'');
   setHtml('sfull-rows', rows.length?rows.map(r=>{
     if(n(r.n_trades)===null) return `<tr><td style="color:#94a3b8" data-v="${r.strategy}">${r.live?'★ ':''}${r.strategy}</td><td colspan="11" style="color:#64748b;font-size:12px">${r.error||'미계산'}</td></tr>`;

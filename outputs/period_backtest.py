@@ -3,7 +3,9 @@
 period_backtest.py — 기간 지정 백테스트 테스트기 (대시보드 백테스트 탭 '기간 백테스트') — 2026-10-18 신설
 
 무엇을 하나
-  선택한 전략들을 지정 기간으로 백테스트한다. **전략마다 10슬롯을 단독 사용**(§50·§52 와 같은 규약),
+  선택한 전략들을 지정 기간으로 백테스트한다. **전략마다 최대 3종목(기본, --slots 로 바꿈)을 단독 사용**,
+  같은 날 신호가 빈 칸보다 많으면 **전략 설정 점수(강도 v2 / 개선 AI, 워크포워드) 높은 순**으로 끊는다(2026-12-08 사용자 결정 —
+  slot_score.py. 예전: 10슬롯 · 전략 자체 순서(대개 거래대금)).
   엔진 규칙(다음날 시가 진입·보유일 만기·손절/익절/강도필터 없음·비용 왕복 ≈0.33% 연도별 거래세), 일별 MTM 자본곡선.
   ① 실행 전 데이터 충분성 점검 → 부족하면 경고(대시보드 + 텔레그램)
      · 가격 데이터 범위 밖(시작 이전 = 오류 / 종료 이후 = 마지막 데이터일로 자름)
@@ -43,7 +45,7 @@ import pandas as pd
 
 OUT_DIR = os.path.join(HERE, "db", "period_bt")
 COVERAGE_JSON = os.path.join(OUT_DIR, "coverage.json")
-SLOTS = 10
+SLOTS = 3                # [2026-12-08] 기본 최대 3종목(예전 10) — slot_score.DEFAULT_SLOTS 와 같게
 CAPITAL0 = 1e7
 MIN_WINDOW = 20          # 이보다 짧으면 실행 거부(거래일)
 SMALL_WINDOW = 60        # 이보다 짧으면 경고
@@ -443,7 +445,7 @@ def _notify(text):
         pass
 
 
-def _result_row(n, live_label, warm, tw, eff_end, win, df, market_cagr):
+def _result_row(n, live_label, warm, tw, eff_end, win, df, market_cagr, slots=SLOTS):
     """기간 안 진입 매매(tw) → 결과 행 + 일수익(%) 시계열. (score 큰 순으로 슬롯 배정)"""
     from capital_simulator import build_price_lookup
     done = [t for t in tw if str(t.exit_date) <= eff_end]
@@ -451,7 +453,7 @@ def _result_row(n, live_label, warm, tw, eff_end, win, df, market_cagr):
     if tw:
         codes = {str(t.code) for t in tw}
         pm, _ = build_price_lookup(df[df["code"].astype(str).isin(codes) & df["date"].isin(win)])
-    eq, taken = equity_curve(tw, pm, win)
+    eq, taken = equity_curve(tw, pm, win, slots=slots)
     del pm
     nets = [t.net_pct for t in done]
     row = {"strategy": n, "live": live_label, "warmup": warm,
@@ -560,14 +562,19 @@ def _with_score(t, sc):
 
 
 def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, exit_mode="close",
-            strength_version="v2", skip_limitup=False):
+            strength_version="v2", skip_limitup=False, slots=SLOTS, rank_score=True):
     t0 = time.time()
     strength = list(strength or [])
+    import slot_score as SS
+    slots = SS.norm_slots(slots)
+    kinds = SS.score_kinds(names) if rank_score else {}
     state = {"job": job, "status": "running", "params": {"start": start, "end": end, "names": names,
              "luck": luck, "strength": strength, "stop": stop, "take": take,
              "exit_mode": exit_mode if (stop is not None or take is not None) else None,
              "strength_version": strength_version if strength else None,
-             "skip_limitup": bool(skip_limitup)}, "started": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+             "skip_limitup": bool(skip_limitup), "slots": slots,
+             "rank": SS.describe(slots, kinds) if rank_score else f"최대 {slots}종목 · 전략 자체 순서"},
+             "started": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
              "progress": [0, len(names)], "current": "", "warnings": [], "results": [],
              "market": None, "luck": None}
     _write(job, state)
@@ -595,14 +602,14 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
     win = [d for d in cal if start <= d <= eff_end]
     i0 = cal.index(win[0])
     need = max(warmup_days(smap[n]) for n in names)
-    if strength:
-        need = max(need, STRENGTH_PAD)          # 강도 피처(RSI·ATR 지수평활) 안정화 여유
+    if strength or rank_score:
+        need = max(need, STRENGTH_PAD)          # 강도 피처(RSI·ATR 지수평활) 안정화 여유 — [12-08] 점수 순 배정에도 필요
     # 종료일 뒤 45거래일까지 남긴다 — 엔진은 청산가가 있어야 매매를 만들므로, 종료일에서 자르면
     # 기간 막바지 진입분이 통째로 사라져 마지막 몇 주가 '현금'으로 계산된다. 기간 안 진입만 집계하고,
     # 종료일에 미청산이면 그날 종가로 평가(자본곡선은 종료일에서 끝남).
     i1 = cal.index(win[-1])
     train_tables = {}
-    if strength and strength_version in ("v2", "ai"):
+    if (strength and strength_version in ("v2", "ai")) or (rank_score and any(k in ("v2", "ai") for k in kinds.values())):
         # 강도 v2: 전략마다 '자기 과거 매매' 학습 표본이 필요 — 주간 학습 저장분(db/strength_v2/*_train.pkl)을 쓰고,
         # 없으면 전체 기간으로 지금 만든다(잘라내기 전 df). 각 해 Y 는 Y 이전 매매로만 학습(워크포워드).
         # [§85] 개선 AI 도 같은 학습표(+ 저장된 다른 전략 학습표 전부)로 해마다 풀링 학습한다.
@@ -627,7 +634,7 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
                                           "msg": f"강도 v2 학습 표본을 만들지 못함({type(e).__name__}) — 이 전략 강도 줄 없음"})
         gc.collect()
     pf_pan = None
-    if strength and strength_version == "ai":
+    if (strength and strength_version == "ai") or (rank_score and "ai" in kinds.values()):
         # [§97] 개선 AI 가격 피처 — 자르기 전 전체 일봉으로 한 번만 계산(학습표 T_all 과 기간 매매 X 가 같은 값을 쓴다)
         state["current"] = "개선 AI 가격 피처 계산"
         _write(job, state)
@@ -642,6 +649,7 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
     m = df[df["date"].isin(win)].groupby("date")["change_pct"].mean().reindex(win).fillna(0)
     meq = (1 + m / 100).cumprod() * CAPITAL0
     state["market"] = {"name": "시장(일봉 유니버스 동일가중)", **curve_stats(meq)}   # [2026-12-07] 통합 뒤 = 국내 전체
+    base_tw, base_meta = {}, {}                 # [12-08] 기본 줄: 전략마다 기간 매매를 모아 점수를 한꺼번에 매긴 뒤 계산
     import strategy_engine as E
     R = {}
     kept = {}                                   # 강도 모드: 전략별 기간 내 매매(강도는 한꺼번에 계산)
@@ -665,20 +673,52 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
             if stop is not None or take is not None:      # [2026-10-21] 손절·익절 재청산(모든 줄에 같은 규칙)
                 tw = apply_exits(tw, build_panel(df, {str(t.code) for t in tw}), stop, take, exit_mode)
             del trs
-            row, R[n], n_done = _result_row(n, live.get(n, ""), warmup_days(s), tw, eff_end, win, df,
-                                            state["market"]["cagr"])
+            base_tw[n] = tw
+            if strength:
+                kept[n] = tw
+        except Exception as e:
+            base_meta[n] = {"strategy": n, "live": live.get(n, ""), "warmup": warmup_days(s),
+                            "error": f"{type(e).__name__}: {str(e)[:120]}"}
+        gc.collect()
+    # [2026-12-08] 기본 줄 — 같은 날 후보는 전략 설정 점수 높은 순으로 최대 slots 종목(slot_score)
+    base_sc = {}
+    if rank_score and base_tw:
+        state["current"] = "같은 날 순위용 점수(전략 설정 점수 — 처음엔 수 분, 이후 캐시)"
+        _write(job, state)
+        try:
+            base_sc, _k, sw = SS.score_trades(df, base_tw, kinds, log=print, train_tables=train_tables, pan=pf_pan)
+            for w in sw:
+                state["warnings"].append({"level": "info", "strategy": w.split(":")[0] if ":" in w else "",
+                                          "msg": f"[점수 순 배정] {w}"})
+        except Exception as e:
+            base_sc = {}
+            state["warnings"].append({"level": "warn", "strategy": "",
+                                      "msg": f"점수 계산 실패({type(e).__name__}: {str(e)[:120]}) — 기본 줄은 전략 자체 순서로 배정"})
+    for n in names:
+        if n in base_meta:
+            state["results"].append(base_meta[n])
+            continue
+        if n not in base_tw:
+            continue
+        tw = base_tw[n]
+        tr = SS.rank_by_score({n: tw}, base_sc)[n] if n in base_sc else tw
+        try:
+            row, R[n], n_done = _result_row(n, live.get(n, ""), warmup_days(smap[n]), tr, eff_end, win, df,
+                                            state["market"]["cagr"], slots=slots)
+            if rank_score:
+                row["rank_kind"] = kinds.get(n, "v2") if n in base_sc else "전략 순서"
             if n_done < MIN_TRADES:
                 state["warnings"].append({"level": "warn", "strategy": n,
                                           "msg": f"기간 내 완료 매매 {n_done}건 — 표본 부족(결과 신뢰도 낮음)"})
             if strength:
                 row["strength_min"] = None
                 row["base"] = n
-                kept[n] = tw
         except Exception as e:
-            row = {"strategy": n, "live": live.get(n, ""), "warmup": warmup_days(s),
+            row = {"strategy": n, "live": live.get(n, ""), "warmup": warmup_days(smap[n]),
                    "error": f"{type(e).__name__}: {str(e)[:120]}"}
         state["results"].append(row)
-        gc.collect()
+    base_tw.clear()
+    gc.collect()
     if skip_limitup:
         state["warnings"].append({"level": "info", "strategy": "",
                                   "msg": f"신호일 상한가 마감 신호 제외 — 모든 줄에서 {sum(lu_drop.values()):,}건 뺌"
@@ -751,7 +791,7 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
                     sel = [_with_score(t, v) for t, v in zip(tw, sc) if v == v and v >= th]
                     try:
                         row, R[lab], n_done = _result_row(lab, "", warmup_days(smap[n]), sel, eff_end, win, df,
-                                                          state["market"]["cagr"])
+                                                          state["market"]["cagr"], slots=slots)
                         row.update(base=n, strength_min=th, pass_pct=round(len(sel) / len(tw) * 100, 1) if tw else None)
                         if n_done < MIN_TRADES:
                             state["warnings"].append({"level": "warn", "strategy": lab,
@@ -806,6 +846,8 @@ def main():
     ap.add_argument("--strength-version", default="v2", choices=["v1", "v2", "ai"],
                     help="강도 방식 v2(전략별, 기본)/v1(공통·예전)/ai(개선 AI, §85)")
     ap.add_argument("--skip-limitup", action="store_true", help="[§91] 신호일 상한가 마감 신호 제외(모든 줄)")
+    ap.add_argument("--slots", type=int, default=SLOTS, help="[12-08] 전략마다 최대 보유 종목 수(기본 3)")
+    ap.add_argument("--no-rank-score", action="store_true", help="같은 날 후보를 점수 대신 전략 자체 순서로(예전 방식)")
     a = ap.parse_args()
     names = [n.strip() for n in a.names.split(",") if n.strip()]
     if a.check:
@@ -838,7 +880,7 @@ def main():
     try:
         stop, take = parse_exits(a.stop, a.take)
         run_job(job, a.start, a.end, names, a.luck, parse_strength(a.strength), stop, take, a.exit_mode,
-                a.strength_version, a.skip_limitup)
+                a.strength_version, a.skip_limitup, slots=a.slots, rank_score=not a.no_rank_score)
     except Exception as e:
         try:
             st = json.load(open(_job_path(job), encoding="utf-8"))

@@ -8,7 +8,8 @@ setting_sweep.py — 전략마다 강도 기준 × 손절 × 익절 조합을 �
   ② 전략마다 엔진 백테스트 매매(2021~) + 강도 점수(워크포워드 — 그 해 이전 매매로만 학습):
      v2(전략별 선형) · AI(개선 AI). 손절·익절 재청산은 기간 백테스트와 같은 규칙(종가 판정 → 다음날 시가, 만기는 상한).
   ③ 조합 = 강도[기준 없음(강도 순서로만)·4.0·4.5·5.0·5.5·6.0] × 손절[없음·−10·−15·−20·−25·−30] × 익절[없음·+20·+30·+50]
-     × [§91] 상한가 마감 신호 제외[끔·켬] (+ 지금 설정값), 해마다 따로 10칸 단독 자본 시뮬 → 해별 수익·MDD.
+     × [§91] 상한가 마감 신호 제외[끔·켬] (+ 지금 설정값), 해마다 따로 칸 단독 자본 시뮬 → 해별 수익·MDD.
+     [2026-12-08] 칸 = 최대 3종목(SLOTS, --slots — 예전 10), 같은 날 후보는 그 줄의 점수(강도 v2 / 개선 AI) 높은 순(예전부터).
   ④ 점수 = 해 평균 수익 + 0.3 × 해 평균 MDD(음수) — 균형. 해 평균 매매 10건 미만인 조합은 제외(기준이 너무 빡빡).
   ⑤ 과적합 점검(해마다 검증): 해 Y 에 대해 'Y 이전 해들만 보고 고른 조합'이 Y 에도 '기준 없음·손절/익절 없음'보다 나았나.
      권장 = 전체 기간 최고 조합이 기본보다 낫고 · 해마다 검증 60% 이상 이김 · 이웃 값(강도 ±0.5, 손절 ±5%p)도 기본보다 나음.
@@ -46,6 +47,7 @@ MIN_TRADES_YEAR = 10
 WIN_SHARE = 0.6
 FAMILIES = ("v2", "ai")
 RECO_TOP = 8
+SLOTS = 3                    # [2026-12-08] 점검 공통 — 최대 3종목(slot_score.DEFAULT_SLOTS), --slots 로 바꿈
 
 
 def out_path():
@@ -54,9 +56,10 @@ def out_path():
 
 # ── 시뮬 ─────────────────────────────────────────────────────────────────────
 
-def year_sim(R, slots=10, capital=1.0):
-    """한 해 진입분(R: entry_date·exit_date·code·net·score) → (수익%, MDD%, 매수 건수). 10칸·남은 현금/남은 칸·보유 종목 재매수 금지.
+def year_sim(R, slots=None, capital=1.0):
+    """한 해 진입분(R: entry_date·exit_date·code·net·score) → (수익%, MDD%, 매수 건수). 칸(기본 SLOTS)·남은 현금/남은 칸·보유 종목 재매수 금지.
     하루 후보는 점수 상위 2×칸 수까지만 본다(그날 살 수 있는 건 최대 10개, 보유 중이라 건너뛰는 것도 최대 10개 — 결과 동일, 속도용)."""
+    slots = int(slots or SLOTS)
     if R is None or len(R) == 0:
         return 0.0, 0.0, 0
     R = R.sort_values(["entry_date", "score"], ascending=[True, False], kind="stable")
@@ -436,6 +439,7 @@ def run(names=None, log=print, fine=False):
             eng[n] = {"error": f"{type(e).__name__}: {str(e)[:150]}", "updated": datetime.now().strftime("%Y-%m-%d %H:%M")}
             log(f"  [{n}] 실패: {eng[n]['error']}")
     out = {"generated": datetime.now().strftime("%Y-%m-%d %H:%M"), "from_year": FROM_YEAR, "fine": bool(fine),
+           "slots": SLOTS,
            "grid": {"th": TH, "stop": STOPS, "take": TAKES, "lu": [False, True],
                     "fine": {"seeds": FINE_SEEDS, "th": FINE_TH, "stop": FINE_ST, "take": FINE_TK, "smooth": SMOOTH} if fine else None},
            "rule": {"mdd_w": MDD_W, "min_trades_year": MIN_TRADES_YEAR, "win_share": WIN_SHARE, "exit_mode": "close"},
@@ -464,7 +468,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--names", default="")
     ap.add_argument("--fine", action="store_true", help="[§88] 주말 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p, 좋은 구간 3곳)")
+    ap.add_argument("--slots", type=int, default=None, help="[12-08] 최대 보유 종목(기본 3)")
     a = ap.parse_args()
+    global SLOTS
+    if a.slots:
+        SLOTS = max(1, min(int(a.slots), 20))
     out = run([x for x in a.names.split(",") if x] or None, fine=a.fine)
     rec = [f"{e}({f}): {r['best']}" for e, v in out["engines"].items() for f, r in (v.get("families") or {}).items()
            if isinstance(r, dict) and r.get("status") == "권장"]

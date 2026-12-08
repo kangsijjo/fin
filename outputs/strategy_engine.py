@@ -272,8 +272,10 @@ def live_map():
         return dict(LIVE_MAP)
 
 
-def run_full(strategies, df_all, oos_years=2.0, log=print):
-    """[2026-10-12] 전 전략 과거 백테스트 — **진짜 지표**(자본곡선, 10슬롯, 일별 MTM) + 최근 N년 표본외.
+def run_full(strategies, df_all, oos_years=2.0, log=print, slots=None, rank_score=True):
+    """[2026-10-12] 전 전략 과거 백테스트 — **진짜 지표**(자본곡선, 일별 MTM) + 최근 N년 표본외.
+    [2026-12-08] 전략마다 **최대 3종목**(slots, 기본 slot_score.DEFAULT_SLOTS) · 같은 날 후보는 **전략 설정 점수
+    (강도 v2 / 개선 AI, 워크포워드) 높은 순**(예전: 10슬롯 · 전략 자체 순서). rank_score=False 면 예전 순서.
 
     비교표(_stats)의 sharpe/mdd 는 매매목록 근사치라 실제와 크게 다를 수 있고, 무엇보다
     '신호 평균'은 슬롯이 실제로 사는 매매와 다르다 — rsi_reversal 은 신호 전체 평균 +0.71%
@@ -285,6 +287,18 @@ def run_full(strategies, df_all, oos_years=2.0, log=print):
     import gc
     import time
     from capital_simulator import simulate_capital, build_price_lookup
+    import slot_score as SS
+    slots = SS.norm_slots(slots)
+    kinds = SS.score_kinds([s.name for s in strategies]) if rank_score else {}
+    pan = None
+    if rank_score and "ai" in kinds.values():
+        try:
+            import ai_features as AF
+            log("  개선 AI 점수용 가격 피처(한 번만)…")
+            pan = AF.panel(df_all)
+        except Exception as e:
+            log(f"  [warn] 가격 피처 실패 — AI 전략은 점수 없이 순서 배정: {e}")
+    log(f"  {SS.describe(slots, kinds) if rank_score else f'최대 {slots}종목 · 전략 자체 순서'}")
     _LM = live_map()          # [§79] 지금 설정 기준 ★
     # 메모리: 일봉(≈0.8GB) + 전체 가격조회표(≈0.45GB) + 백테스트 작업복사본이 겹치면 3GB 환경에서
     # OOM(ma_ribbon_new 실측). → 조회표는 '백테스트가 끝난 뒤, 그 전략이 산 종목만'으로 만들고
@@ -310,18 +324,28 @@ def run_full(strategies, df_all, oos_years=2.0, log=print):
             continue
         gc.collect()                                   # 백테스트 작업복사본 해제 후 조회표 생성
         st = _stats(trades, None, None)
+        rk = "전략 순서"
+        if rank_score and trades:                      # [12-08] 같은 날 순위 = 전략 설정 점수(워크포워드)
+            try:
+                sc, _k, _w = SS.score_trades(df_all, {strat.name: trades}, {strat.name: kinds.get(strat.name, "v2")},
+                                             log=lambda *a, **k: None, pan=pan)
+                if any(v == v for v in sc[strat.name]):          # 하나라도 점수가 있으면
+                    trades = SS.rank_by_score({strat.name: trades}, sc)[strat.name]
+                    rk = kinds.get(strat.name, "v2")
+            except Exception as e:
+                log(f"  [warn] {strat.name} 점수 실패 — 전략 순서로 배정: {type(e).__name__}: {str(e)[:80]}")
         oos = [t for t in trades if str(t.entry_date) >= cutoff]
         ins = [t for t in trades if str(t.entry_date) < cutoff]
         pm = {}
         if trades:
             codes = {str(t.code) for t in trades}
             pm, _ = build_price_lookup(df_all[df_all["code"].astype(str).isin(codes)])
-        sa = simulate_capital(trades, price_map=pm, trading_dates=tds) or {}
-        so = simulate_capital(oos, price_map=pm, trading_dates=tds) or {}
+        sa = simulate_capital(trades, max_concurrent=slots, price_map=pm, trading_dates=tds) or {}
+        so = simulate_capital(oos, max_concurrent=slots, price_map=pm, trading_dates=tds) or {}
         del pm
         gc.collect()
         rows.append({
-            "strategy": strat.name, "live": _LM.get(strat.name, ""),
+            "strategy": strat.name, "live": _LM.get(strat.name, ""), "slots": slots, "rank_kind": rk,
             "n_trades": st["n_trades"] or 0, "annual_trades": st["annual_trades"],
             "avg_hold": st["avg_hold"], "avg_net": st["avg_net"], "win_rate": st["win_rate"],
             "profit_factor": st["profit_factor"],
@@ -359,6 +383,8 @@ def main():
                              "표본외 → results/strategy_full_YYYYMMDD.csv (대시보드 백테스트 탭)")
     parser.add_argument("--names", type=str, default=None,
                         help="정확한 전략명 목록(쉼표 구분) — --strategy 는 부분일치")
+    parser.add_argument("--slots", type=int, default=None, help="[12-08] --full: 전략마다 최대 보유 종목(기본 3)")
+    parser.add_argument("--no-rank-score", action="store_true", help="--full: 같은 날 후보를 점수 대신 전략 순서로(예전)")
     args = parser.parse_args()
 
     strategies = ALL_STRATEGIES
@@ -373,7 +399,7 @@ def main():
         print(f"\n=== 전체 전략 과거 백테스트(진짜 지표) — {len(strategies)}전략 ===")
         df_all = load_macro_daily(start_date=args.start, end_date=args.end).reset_index(drop=True)
         print(f"  일봉 {len(df_all):,}행 / {df_all['date'].min()} ~ {df_all['date'].max()}")
-        df_full = run_full(strategies, df_all, args.oos_years)
+        df_full = run_full(strategies, df_all, args.oos_years, slots=args.slots, rank_score=not args.no_rank_score)
         os.makedirs("results", exist_ok=True)
         out_path = args.out or f"results/strategy_full_{datetime.now().strftime('%Y%m%d')}.csv"
         tmp = out_path + ".tmp"

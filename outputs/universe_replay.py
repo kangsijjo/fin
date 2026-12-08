@@ -231,7 +231,8 @@ def dedupe_modes(modes, views):
 def simulate(acc_view, signals, px, cal, costs, capital, names, acc_label, mode="tv", scores=None, max_hold=0):
     """하루씩 장부를 굴린다 → (trades, equity rows).
     max_hold>0 — [2026-12-07] 계좌 전체 보유 한도: 그만큼 차 있으면 매도로 빌 때까지 새로 안 삼(돈도 그 칸 수로 나눔).
-    전략별 칸은 그대로 지키고, 같은 날 빈 칸이 모자라면 라이브처럼 우선순위 높은 전략부터."""
+    [2026-12-08] 같은 날 후보가 빈 칸보다 많으면 **전략을 가리지 않고 점수 높은 순**(같으면 우선순위 → 거래대금).
+    전략별 칸 수는 그대로 지킨다. 한도가 없으면(0) 예전처럼 전략 우선순위 순서."""
     prio = list(acc_view["priority"])                      # 라이브 이름, 우선순위 순
     eng_of = acc_view["engine"]
     slots = acc_view["slots"]
@@ -296,8 +297,17 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, acc_label, mode=
             total_free = sum(a for _, a in plan)
             if max_hold:
                 total_free = min(total_free, max(0, max_hold - len(pos)))
-            groups = [(avail, [(ln, code, s) for s, tv, code in cands_for(ln, d)]) for ln, avail in plan]
+                per_ln = dict(plan)
+                allc = [(s, k, tv, ln, code) for k, ln in enumerate(prio) for s, tv, code in cands_for(ln, d)]
+                allc.sort(key=lambda x: (-(x[0] if x[0] == x[0] else -1e9), x[1], -x[2]))
+                groups = [(total_free, [(ln, code, s) for s, k, tv, ln, code in allc])]
+            else:
+                per_ln = None
+                groups = [(avail, [(ln, code, s) for s, tv, code in cands_for(ln, d)]) for ln, avail in plan]
+        if pool:
+            per_ln = None
         placed = 0
+        took = defaultdict(int)
         for avail, cands in groups:
             n_this = 0
             for ln, code, s in cands:
@@ -305,6 +315,8 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, acc_label, mode=
                     break
                 if code in pos:
                     continue
+                if per_ln is not None and took[ln] >= per_ln.get(ln, 0):
+                    continue                               # 그 전략 칸은 다 참 — 다음 점수 후보로
                 bar = day.get(code)
                 if not bar or not bar[0] or bar[0] <= 0:
                     continue
@@ -322,6 +334,7 @@ def simulate(acc_view, signals, px, cal, costs, capital, names, acc_label, mode=
                              "signal_date": prev, "exit_idx": i + int(hold.get(ln, 20)) - 1}
                 n_this += 1
                 placed += 1
+                took[ln] += 1
         # ── 2) 장중·마감 청산: 익절(고가) → 손절(종가) → 만기(종가) ─────────────────────
         for code in list(pos):
             p = pos[code]
@@ -405,8 +418,9 @@ def main():
     ap.add_argument("--start", default=START)
     ap.add_argument("--capital", type=int, default=CAPITAL0)
     ap.add_argument("--modes", default=",".join(MODES), help="account(계좌 설정)·v2·ai·tv(거래대금) 중 쉼표로")
-    ap.add_argument("--max-hold", type=int, default=0,
-                    help="계좌 전체 최대 보유 종목 수(가득 차면 매도 전까지 매수 안 함) — 0=계좌 설정 그대로")
+    ap.add_argument("--max-hold", type=int, default=3,
+                    help="계좌 전체 최대 보유 종목 수(가득 차면 매도 전까지 매수 안 함, 같은 날은 점수 높은 순) — "
+                         "[2026-12-08] 기본 3(점검 공통), 0 = 계좌 설정 그대로")
     args = ap.parse_args()
     args.max_hold = max(0, min(int(args.max_hold or 0), 20))
     if args.max_hold:

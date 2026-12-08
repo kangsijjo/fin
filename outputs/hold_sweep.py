@@ -5,7 +5,8 @@ hold_sweep.py — 같은 전략을 '보유일만 바꿔' 과거 데이터로 돌
 왜 매매당 평균 수익만 보면 안 되나
   보유가 길수록 한 매매의 평균 수익은 커지기 쉽다(시장에 오래 노출). 대신 칸(슬롯)이 오래 묶여
   다음 신호를 못 산다. 그래서 '10칸 자본 시뮬(일별 평가)'의 연복리(CAGR)·최대낙폭(MDD)으로 비교한다.
-  run_full(strategy_engine --full)과 같은 방식: 10칸 단독 운용, 신호일 거래대금 큰 순으로 칸 배정.
+  run_full(strategy_engine --full)과 같은 방식: [2026-12-08] 최대 3종목(--slots) 단독 운용, 같은 날 후보는
+  전략 설정 점수(강도 v2 / 개선 AI, 워크포워드) 높은 순으로 칸 배정(slot_score — 예전: 10칸 · 거래대금 큰 순).
 
 출력
   보유일별: 매매 수 · 매매당 평균 · 승률 · 칸이 실제로 산 매매 평균 · CAGR · MDD · 점수 · 최근 N년(표본외) CAGR
@@ -48,10 +49,13 @@ def _score(cagr, mdd):
     return round(cagr + MDD_W * mdd, 2)
 
 
-def sweep(base, holds, df_all, tds, cutoff, costs, log=print):
+def sweep(base, holds, df_all, tds, cutoff, costs, log=print, slots=None, rank_score=True):
     """base 전략을 보유일만 바꿔 돌린다 → (요약 행 목록, {보유일: {연도: 수익률}})."""
     from capital_simulator import simulate_capital, build_price_lookup
     import strategy_engine as SE
+    import slot_score as SS
+    slots = SS.norm_slots(slots)
+    kind = SS.score_kinds([base.name]).get(base.name, "v2") if rank_score else None
 
     rows, yearly = [], {}
     for h in holds:
@@ -66,23 +70,29 @@ def sweep(base, holds, df_all, tds, cutoff, costs, log=print):
             continue
         gc.collect()
         st = SE._stats(trades, None, None)
+        if kind and trades:                              # [12-08] 같은 날 순위 = 전략 설정 점수(학습표는 원래 전략 것)
+            try:
+                sc, _k, _w = SS.score_trades(df_all, {base.name: trades}, {base.name: kind}, log=lambda *a, **k: None)
+                trades = SS.rank_by_score({base.name: trades}, sc)[base.name]
+            except Exception as e:
+                log(f"  [warn] 점수 실패 — 전략 순서로 배정: {type(e).__name__}: {str(e)[:80]}")
         pm = {}
         if trades:
             codes = {str(t.code) for t in trades}
             pm, _ = build_price_lookup(df_all[df_all["code"].astype(str).isin(codes)])
-        sa = simulate_capital(trades, price_map=pm, trading_dates=tds) or {}
-        so = simulate_capital([t for t in trades if str(t.entry_date) >= cutoff],
+        sa = simulate_capital(trades, max_concurrent=slots, price_map=pm, trading_dates=tds) or {}
+        so = simulate_capital([t for t in trades if str(t.entry_date) >= cutoff], max_concurrent=slots,
                               price_map=pm, trading_dates=tds) or {}
         yr = {}
         for y in sorted({str(t.entry_date)[:4] for t in trades}):
-            r = simulate_capital([t for t in trades if str(t.entry_date)[:4] == y],
+            r = simulate_capital([t for t in trades if str(t.entry_date)[:4] == y], max_concurrent=slots,
                                  price_map=pm, trading_dates=tds) or {}
             yr[y] = r.get("total_ret_pct")
         yearly[h] = yr
         del pm
         gc.collect()
         rows.append({
-            "strategy": base.name, "hold": h,
+            "strategy": base.name, "hold": h, "slots": slots, "rank_kind": kind or "전략 순서",
             "n_trades": st["n_trades"] or 0, "avg_net": st["avg_net"], "win_rate": st["win_rate"],
             "slot_n": sa.get("taken_n"), "slot_avg_net": sa.get("taken_avg_net"),
             "cagr": sa.get("cagr_pct"), "mdd": sa.get("real_mdd_pct"), "sharpe": sa.get("real_sharpe"),
@@ -137,6 +147,8 @@ def main():
     ap.add_argument("--start", default=None)
     ap.add_argument("--end", default=None)
     ap.add_argument("--oos-years", type=float, default=2.0)
+    ap.add_argument("--slots", type=int, default=None, help="[12-08] 최대 보유 종목(기본 3)")
+    ap.add_argument("--no-rank-score", action="store_true", help="같은 날 후보를 점수 대신 전략 순서로(예전)")
     args = ap.parse_args()
 
     os.chdir(HERE)                                   # 로더·전략이 상대경로(./macro_data)를 쓴다
@@ -165,7 +177,8 @@ def main():
         base = bases[n]
         cur = int(getattr(base, "holding_days", 0) or 0)
         rows, yearly = sweep(base, holds if cur in holds else sorted(holds + [cur]),
-                             df_all, tds, cutoff, SE.DEFAULT_COSTS)
+                             df_all, tds, cutoff, SE.DEFAULT_COSTS, slots=args.slots,
+                             rank_score=not args.no_rank_score)
         all_rows += rows
         reports.append((n, cur, rows, yearly))
 
@@ -176,7 +189,8 @@ def main():
     out = os.path.join("results", f"hold_sweep_{datetime.now():%Y%m%d}.csv")
     pd.DataFrame(all_rows).to_csv(out, index=False, encoding="utf-8-sig")
     print(f"\n저장: {out}  (총 {time.time() - t0:.0f}초)")
-    print("주의: 손절·익절 없는 만기 청산, 10칸 단독 운용 가정 — 과거 기준입니다.")
+    import slot_score as SS
+    print(f"주의: 손절·익절 없는 만기 청산, 최대 {SS.norm_slots(args.slots)}종목 단독 운용 · 같은 날 점수 높은 순 — 과거 기준입니다.")
 
 
 if __name__ == "__main__":

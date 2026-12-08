@@ -222,7 +222,7 @@ def test_universe_replay_max_hold_blocks_new_buys_until_sold():
 
 def test_dashboard_replay_max_hold_input():
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert 'id="uni-maxhold"' in src and 'cmd += ["--max-hold", mh]' in src and "1 <= int(mh) <= 20" in src
+    assert 'id="uni-maxhold"' in src and 'cmd += ["--max-hold", mh]' in src and "0 <= int(mh) <= 20" in src and 'value="3"' in src
 
 
 def test_universe_replay_ensemble_mode():

@@ -30,8 +30,11 @@ def test_year_sim_matches_capital_simulator():
     ret, mdd, n = S.year_sim(R)
     trades = [SimpleNamespace(entry_date=r.entry_date, exit_date=r.exit_date, code=r.code, entry_price=1.0,
                               net_pct=r.net, gross_pct=r.net, score=r.score) for r in R.itertuples()]
-    ref = CS.simulate_capital(trades, initial_capital=1.0, max_concurrent=10)
+    ref = CS.simulate_capital(trades, initial_capital=1.0, max_concurrent=S.SLOTS)     # [12-08] 기본 3칸
     assert abs(ret - ref["total_ret_pct"]) < 0.05 and n == ref["taken_n"], (ret, ref)
+    ret10, _, n10 = S.year_sim(R, slots=10)
+    ref10 = CS.simulate_capital(trades, initial_capital=1.0, max_concurrent=10)
+    assert abs(ret10 - ref10["total_ret_pct"]) < 0.05 and n10 == ref10["taken_n"]
 
 
 def test_choose_recommends_only_consistent_improvement():
