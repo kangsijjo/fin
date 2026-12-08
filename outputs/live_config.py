@@ -193,8 +193,12 @@ def validate(cfg, engine_names=None):
             if cp is not None and (a not in REAL_ACCOUNTS or not isinstance(cp, (int, float)) or isinstance(cp, bool)
                                    or not CAP_RANGE[0] <= cp <= CAP_RANGE[1]):
                 errs.append(f"{lab}: {e} 금액 상한은 본계좌에서만 {CAP_RANGE[0]:,}~{CAP_RANGE[1]:,}원 또는 비움")
-        if tot != SLOTS_TOTAL and A.get("slot_mode", "slots") == "slots":     # 칸 없음이면 전략별 칸 수는 안 씀
-            errs.append(f"{lab}: 슬롯 합이 {tot} — {SLOTS_TOTAL} 이어야 합니다")
+        if A.get("slot_mode", "slots") == "slots":     # 칸 없음이면 전략별 칸 수는 안 씀
+            if a in REAL_ACCOUNTS:                      # [§108] 본계좌는 칸 합 = 최대 보유 종목 수(1~10, 현금을 그 수로 나눠 삼)
+                if not 1 <= tot <= SLOTS_TOTAL:
+                    errs.append(f"{lab}: 슬롯 합이 {tot} — 1~{SLOTS_TOTAL} 이어야 합니다")
+            elif tot != SLOTS_TOTAL:
+                errs.append(f"{lab}: 슬롯 합이 {tot} — {SLOTS_TOTAL} 이어야 합니다")
     return errs
 
 

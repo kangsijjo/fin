@@ -269,6 +269,8 @@ def _ver(strat):
 # [2026-10-26 §75] 칸 방식 — "slots"(전략별 칸) | "pool"(칸 없음: 조건 넘은 신호를 전체 MAX_CONCURRENT 까지,
 # 같은 날 후보는 전략 안 순위(그 전략 과거 강도 중 상위 몇 %) 높은 순). 대시보드 '모의매매 전략 설정'에서 고름.
 SLOT_MODE = _ACC.get("slot_mode", "slots")
+if REAL and SLOT_MODE == "slots":   # [§108] 본계좌는 칸 합(1~10)이 최대 보유 수 — 매수 예산은 원래부터 전략별 빈 칸 기준, 여기선 표시·상한을 맞춤
+    MAX_CONCURRENT = max(1, sum(STRATEGY_MAX_SLOTS.values()))
 
 
 def _pool_order(cands, strength):

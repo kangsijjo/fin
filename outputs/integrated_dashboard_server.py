@@ -4806,6 +4806,7 @@ function showTab(id){
   if(id==='backtest' && typeof uniLoad==='function') uniLoad();   // [2026-12-07] 국내 전체 확장 검증 — 열 때마다 새로
   if(id==='real' && typeof realLoad==='function') realLoad();     // [§96] 본계좌 — 열 때마다 새로
   if(id==='stratcurve' && typeof scLoad==='function') scLoad();   // [2026-12-08] 전략별 곡선 — 열 때마다 새로
+  if((id==='real'||id==='mock') && typeof lcLockRefresh==='function') lcLockRefresh();   // [§108] 설정 잠금 상태 새로
 }
 
 // ── fill helpers ──
@@ -6608,6 +6609,15 @@ async function lcLoad(){
   _lcDraft=JSON.parse(JSON.stringify(_lc.config.accounts));
   lcRender();
 }
+// [§108] 잠금(거래일 08:30~15:40) 표시가 낮에 연 화면에 그대로 남아 저녁에도 저장 버튼이 꺼져 있던 문제 —
+//   1분마다(화면이 보일 때) 잠금 상태만 다시 읽는다. 고치던 값(_lcDraft)은 그대로 둔다.
+async function lcLockRefresh(){
+  if(!_lc) return;
+  try{ const d=await fetch('/api/live_config').then(r=>r.json());
+    if(d&&d.ok&&(!!d.locked!==!!_lc.locked||d.lock_msg!==_lc.lock_msg)){ _lc.locked=d.locked; _lc.lock_msg=d.lock_msg; lcRender(); } }catch(e){}
+}
+setInterval(()=>{ if(document.visibilityState==='visible') lcLockRefresh(); }, 60_000);
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible') lcLockRefresh(); });
 function _lcEng(name){ return ((_lc&&_lc.engines)||[]).find(e=>e.engine===name)||{}; }
 // [2026-10-23] 전략 고르기 목록은 알파벳순(대소문자 무시) — 엔진 정의 순서는 계열이 섞여 찾기 어려움
 function _lcSorted(){ return ((_lc&&_lc.engines)||[]).slice().sort((x,y)=>x.engine.localeCompare(y.engine,'en',{sensitivity:'base',numeric:true})); }
@@ -6666,7 +6676,9 @@ function lcRender(){
         <select style="${inp};font-size:12px" title="전략별 칸: 전략마다 칸 수를 나눠 줌(위 순서대로 채움) / 칸 없음: 고른 전략 중 조건을 넘은 신호를 전체 10종목까지, 같은 날 후보는 전략 안 순위(그 전략 과거 강도 중 상위 몇 %) 높은 순 — 백테스트(§74)에선 신호가 많은 전략이 칸을 먼저 차지해 대체로 불리했음" onchange="lcSetAcc('${a}','slot_mode',this.value)">
           <option value="slots"${(A.slot_mode||'slots')==='slots'?' selected':''}>전략별 칸</option>
           <option value="pool"${A.slot_mode==='pool'?' selected':''}>칸 없음(전체 10종목)</option></select>
-        ${A.slot_mode==='pool'?`<span style="font-size:12px;color:#38bdf8">칸 없음 · 전체 ${L.slots_total}종목</span>`:`<span style="font-size:12px;color:${tot===L.slots_total?'#10b981':'#ef4444'}">슬롯 합 ${tot}/${L.slots_total}</span>`}</div>
+        ${A.slot_mode==='pool'?`<span style="font-size:12px;color:#38bdf8">칸 없음 · 전체 ${L.slots_total}종목</span>`
+          :(a==='kiwoom_real'?`<span style="font-size:12px;color:${tot>=1&&tot<=L.slots_total?'#10b981':'#ef4444'}" title="[§108] 본계좌는 슬롯 합 = 최대 보유 종목 수(1~${L.slots_total}) — 주문가능 현금을 남은 빈 칸 수로 나눠 삼">슬롯 합 ${tot} = 최대 ${tot}종목 (1~${L.slots_total})</span>`
+          :`<span style="font-size:12px;color:${tot===L.slots_total?'#10b981':'#ef4444'}">슬롯 합 ${tot}/${L.slots_total}</span>`)}</div>
       <table style="font-size:12px;margin-top:6px;width:100%"><thead><tr><th>순서</th><th>전략</th><th>슬롯</th>
         <th title="기준과 상관없이 삼">${a==='kiwoom_real'?'':'강도 '}면제</th>${a==='kiwoom_real'?'<th title="[§96.9] 전략마다 강도매매 / AI매매">매매 방식</th><th title="그 매매 방식 점수가 이 값 이상인 신호만 삼 — 강도 5.7 과 AI 5 는 걸러지는 비율이 다름(AI 는 5 = 그 전략 평균)">점수(이상)</th>':'<th title="전략마다 다른 기준 — 비우면 위의 계좌 기본값">강도 기준</th>'}<th title="${_lcEsc(stopSem)}">손절 %</th><th title="${_lcEsc(takeSem)}">익절 %</th><th title="신호일에 상한가로 마감(등락률 ≥ +29.5%)한 종목의 이 전략 신호는 사지 않음 — 전략마다 효과가 갈려(§91 검증 — 좋아짐: 52주 신고가·외국인 계열·MACD / 나빠짐: 500일 신고가·신용·스토캐스틱) 전략별로 고름. 토요일 탐색이 해마다 검증해 권장/유지를 알려 줌(§91)">상한가 제외</th>${a==='kiwoom_real'?'<th title="전략 총액 상한(원) — 비우면 주문가능금액을 남은 빈 칸으로 균등, 넣으면 (상한 − 이미 산 금액) ÷ 이 전략 남은 빈 칸">금액 상한(원)</th>':''}<th>보유</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table>
