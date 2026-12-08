@@ -19,7 +19,11 @@ ai_experiment.py — 개선 AI 를 더 잘 가르칠 방법을 **한 번 실행�
 
 실행(평일 18:45 뒤·주말 · 약 1~2시간, 대부분 XGBoost 학습):  python ai_experiment.py
   --variants day,live   일부만     --seeds 1   씨앗 1개(빠르게, base 도 같은 조건으로 다시 학습)
-결과: db/ai_model/experiment.json + 텔레그램 요약 + 화면 표.
+결과: db/ai_model/experiment.json(+ experiment_{시각}.json 기록) + 텔레그램 요약 + 화면 표.
+
+[§107 2026-12-08] 위 결과로 ai_model 목표를 '같은 날 순위'로 바꿈 → 이제 base(지금 AI) = 같은 날 순위,
+  month = 예전(같은 달 순위), recent·live 는 같은 날 순위 위에 얹어 시험. 기본 실행은 base 와 같은 변형을 뺀다.
+  재확인: python ai_experiment.py --seed-base 100 --from 2019 --recent-months 12   (대시보드 [실험 재확인])
 """
 import argparse
 import json
@@ -39,7 +43,8 @@ try:
 except Exception:
     pass
 
-VARIANTS = ("day", "recent", "live", "combo")
+VARIANTS = ("month", "day", "recent", "live", "combo")   # 기본 실행은 이 중 '지금 목표(ai_model.TARGET)와 같은 것'을 뺀다
+SEED_BASE = 42
 HALF_LIFE = 2.0                 # 년 — 최근 가중의 반감기
 LIVE_EXIT_MODE = "close"        # 손절·익절: 종가 판정 → 다음날 시가(KIS 모의매매 손절과 같은 보수적 규칙)
 TRADING_HOURS = ("0830", "1845")   # 장중 + 16:05 일봉 수집·18:30 신호 생성(대시보드 무거운 작업 차단과 같게)
@@ -134,12 +139,24 @@ def add_live(T, lab):
     return T
 
 
-SPECS = {   # 변형 → (회귀 목표 열, 분류 '이익' 열, 최근 가중)
-    "day": ("y_day", "net_pct", False),
-    "recent": ("y_rank", "net_pct", True),
-    "live": ("y_live", "net_live", False),
-    "combo": ("y_live_day", "net_live", True),
-}
+def specs(target=None):
+    """변형 → (회귀 목표 열, 분류 '이익' 열, 최근 가중). [§107] recent·live 는 '지금 목표' 위에 얹어 시험한다
+    (목표를 같은 날 순위로 바꾼 뒤엔 recent = 같은 날 순위 + 최근 가중). month·day 는 목표 자체 비교."""
+    import ai_model as AIM
+    t = target or AIM.TARGET
+    return {"month": ("y_rank", "net_pct", False),
+            "day": ("y_day", "net_pct", False),
+            "recent": (AIM.Y_COLS[t], "net_pct", True),
+            "live": ("y_live_day" if t == "day" else "y_live", "net_live", False),
+            "combo": ("y_live_day", "net_live", True)}
+
+
+def default_variants():
+    import ai_model as AIM
+    return [v for v in VARIANTS if v != AIM.TARGET]
+
+
+SPECS = {k: None for k in VARIANTS}       # 이름 확인용(내용은 specs())
 
 
 # ── 워크포워드 점수 ──────────────────────────────────────────────────────────────
@@ -162,7 +179,10 @@ def wf_scores(T, years, variants, log=_log, retrain_base=False):
             m, meta = AIM.fit(tr)
         else:
             m, meta = AIM.wf_model(T, Y, sig, log)
-        out["base"] = AIM.score_frame(te, m, meta) if m is not None else np.nan
+        if m is None:                       # 그 해 이전 학습 표본 부족(앞쪽 해) — 비교에서 뺀다
+            log(f"  {Y}: 건너뜀 — {meta.get('why') if isinstance(meta, dict) else meta}")
+            continue
+        out["base"] = AIM.score_frame(te, m, meta)
         out["v2"] = np.nan
         for e in te["engine"].unique():
             mm = SM.fit(tr[tr["engine"] == e])
@@ -170,8 +190,9 @@ def wf_scores(T, years, variants, log=_log, retrain_base=False):
                 mk = (te["engine"] == e).to_numpy()
                 out.loc[mk, "v2"] = SM.score_frame(te[mk], mm)
         out["ens"] = out[["base", "v2"]].mean(axis=1, skipna=True)
+        SP = specs()
         for v in variants:
-            yc, wc, rec = SPECS[v]
+            yc, wc, rec = SP[v]
             mv, metav = AIM.fit(tr, y_col=yc, win_col=wc, weight_fn=recency_weight_fn() if rec else None)
             out[v] = AIM.score_frame(te, mv, metav) if mv is not None else np.nan
         parts.append(out)
@@ -200,7 +221,7 @@ def _summ(D, cols, recent_from=None):
     return overall, years, recent
 
 
-def summarize(P, cols, months=6):
+def summarize(P, cols, months=6):    # months: '최근' 구간 길이(데이터 끝에서)
     import ai_model as AIM
     dmax = str(P["date"].astype(str).max())[:8]
     rfrom = (pd.Timestamp(dmax) - pd.DateOffset(months=months)).strftime("%Y%m%d")
@@ -238,7 +259,7 @@ def verdict(S, cols, base="base"):
 
 
 NAME = {"base": "지금 AI", "v2": "강도 v2", "ens": "v2+AI 평균", "day": "같은 날 순위", "recent": "최근 가중",
-        "live": "실제 규칙 정답", "combo": "날+최근+실제"}
+        "live": "실제 규칙 정답", "combo": "날+최근+실제", "month": "같은 달 순위(예전)"}
 
 
 def _in_trading_hours(now=None):
@@ -246,10 +267,15 @@ def _in_trading_hours(now=None):
     return now.weekday() < 5 and TRADING_HOURS[0] <= now.strftime("%H%M") < TRADING_HOURS[1]
 
 
-def run(variants=VARIANTS, seeds=None, log=_log):
+def run(variants=None, seeds=None, log=_log, seed_base=SEED_BASE, year_from=None, recent_months=6):
+    """[§107] seed_base·seeds: 씨앗을 바꿔 운인지 확인(기본과 다르면 base 도 같은 씨앗으로 다시 학습) /
+    year_from: 비교 시작 해(기본 VALIDATE_FROM — 더 앞 해는 학습 표본이 적다) / recent_months: '최근' 구간 길이."""
     import ai_model as AIM
-    if seeds:
-        AIM.SEEDS = tuple(range(42, 42 + int(seeds)))
+    variants = list(variants or default_variants())
+    seed_base = int(seed_base or SEED_BASE)
+    custom_seeds = bool(seeds) or seed_base != SEED_BASE
+    if custom_seeds:
+        AIM.SEEDS = tuple(range(seed_base, seed_base + int(seeds or len(AIM.SEEDS))))
     t0 = time.time()
     if not AIM._acquire():
         return {"ok": False, "why": "다른 AI 학습이 진행 중 — 끝난 뒤 다시"}
@@ -272,20 +298,26 @@ def run(variants=VARIANTS, seeds=None, log=_log):
         del daily
         import gc
         gc.collect()
-        years = [y for y in range(AIM.VALIDATE_FROM, int(T["year"].max()) + 1)]
-        log(f"[3] 워크포워드 {years[0]}~{years[-1]} · 변형 {', '.join(NAME[v] for v in variants)}"
-            f"{' · 씨앗 ' + str(seeds) + '개(base 도 다시 학습)' if seeds else ''}")
-        P = wf_scores(T, years, list(variants), log=log, retrain_base=bool(seeds))
+        years = [y for y in range(int(year_from or AIM.VALIDATE_FROM), int(T["year"].max()) + 1)]
+        log(f"[3] 워크포워드 {years[0]}~{years[-1]} · 지금 AI 목표 {AIM.TARGET_LABEL[AIM.TARGET]} · 변형 "
+            f"{', '.join(NAME[v] for v in variants)} · 씨앗 {list(AIM.SEEDS)}{'(base 도 다시 학습)' if custom_seeds else ''}")
+        P = wf_scores(T, years, list(variants), log=log, retrain_base=custom_seeds)
     finally:
         AIM._release()
     cols = ["base", "v2", "ens"] + list(variants)
-    S = summarize(P, cols)
+    if P.empty:
+        return {"ok": False, "why": "비교할 해 없음(학습 표본 부족)"}
+    S = summarize(P, cols, months=recent_months)
     rows, best = verdict(S, cols)
     res = {"ok": True, "made": datetime.now().strftime("%Y-%m-%d %H:%M"), "min": round((time.time() - t0) / 60, 1),
-           "variants": list(variants), "names": {c: NAME.get(c, c) for c in cols}, "seeds": seeds or len(AIM.SEEDS),
+           "variants": list(variants), "names": dict({c: NAME.get(c, c) for c in cols},
+                                                     base=f"지금 AI({AIM.TARGET_LABEL[AIM.TARGET]})"),
+           "seeds": list(AIM.SEEDS), "years": [int(P["Y"].min()), int(P["Y"].max())], "recent_months": recent_months,
+           "target": AIM.TARGET,
            "half_life": HALF_LIFE, "live_exit_mode": LIVE_EXIT_MODE, "summary": S, "vs_base": rows, "best": best}
-    with open(os.path.join(AIM.model_dir(), "experiment.json"), "w", encoding="utf-8") as f:
-        json.dump(res, f, ensure_ascii=False, indent=1)
+    for nm in ("experiment.json", f"experiment_{datetime.now():%Y%m%d_%H%M}.json"):   # 최신 + 기록(덮어쓰지 않게)
+        with open(os.path.join(AIM.model_dir(), nm), "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False, indent=1)
     return res
 
 
@@ -295,8 +327,8 @@ def report(res, log=print):
         return
     S, N = res["summary"], res["names"]
     cols = list(N)
-    log(f"\n{'=' * 92}\n개선 AI 학습 실험 — 같은 날 상위 2개 효과(%p, 클수록 좋음) · {res['min']}분\n{'=' * 92}")
-    log(f"{'방식':<14}{'①전체':>8}{'①최근6개월':>12}{'②실제전략·실제규칙':>18}{'②최근':>8}")
+    log(f"\n{'=' * 92}\n개선 AI 학습 실험 — 같은 날 상위 2개 효과(%p, 클수록 좋음) · {res['min']}분 · {_cond(res)}\n{'=' * 92}")
+    log(f"{'방식':<14}{'①전체':>8}{'①최근':>12}{'②실제전략·실제규칙':>18}{'②최근':>8}")
     for c in cols:
         log(f"{N[c]:<14}{_f(S['all']['overall'].get(c)):>8}{_f(S['all']['recent'].get(c)):>12}"
             f"{_f(S['live']['overall'].get(c)):>18}{_f(S['live']['recent'].get(c)):>8}")
@@ -308,14 +340,22 @@ def report(res, log=print):
     log(f"② 대상 전략: {', '.join(S['live']['engines'])}")
 
 
+def _cond(res):
+    y, sd = res.get("years") or ["?", "?"], res.get("seeds") or []
+    return f"{y[0]}~{y[1]}년 · 씨앗 {sd[0] if sd else '?'}~{sd[-1] if sd else '?'} · 최근 {res.get('recent_months', 6)}개월"
+
+
 def _f(v):
     return "-" if v is None else f"{v:+.2f}"
 
 
 def main():
     ap = argparse.ArgumentParser(description="개선 AI 학습 방법 비교(한 번 실행)")
-    ap.add_argument("--variants", default=",".join(VARIANTS))
+    ap.add_argument("--variants", default="", help="쉼표(비우면 지금 목표와 같은 것을 뺀 전부: month,day,recent,live,combo)")
     ap.add_argument("--seeds", type=int, default=None, help="씨앗 수(빠르게 = 1, base 도 같은 조건으로 다시 학습)")
+    ap.add_argument("--seed-base", type=int, default=SEED_BASE, help="첫 씨앗(기본 42 — 다르면 base 도 그 씨앗으로 다시 학습)")
+    ap.add_argument("--from", dest="year_from", type=int, default=None, help="비교 시작 해(기본 ai_model.VALIDATE_FROM=2021)")
+    ap.add_argument("--recent-months", type=int, default=6, help="'최근' 구간 길이(개월)")
     ap.add_argument("--force", action="store_true", help="장중에도 실행(권장 안 함)")
     a = ap.parse_args()
     os.chdir(HERE)
@@ -324,7 +364,7 @@ def main():
         return 1
     vs = [v for v in a.variants.split(",") if v in SPECS]
     try:
-        res = run(vs or list(VARIANTS), seeds=a.seeds)
+        res = run(vs or None, seeds=a.seeds, seed_base=a.seed_base, year_from=a.year_from, recent_months=a.recent_months)
     except Exception as e:                      # 잠금은 run 의 finally 가 푼다
         res = {"ok": False, "why": f"{type(e).__name__}: {str(e)[:200]}"}
     report(res)
@@ -332,7 +372,7 @@ def main():
         from notifier import safe_send
         if res.get("ok"):
             S, N = res["summary"], res["names"]
-            safe_send("🧪 [AI 학습 실험] " + f"{res['min']}분 · 같은 날 상위 2개 효과 %p\n" + "\n".join(
+            safe_send("🧪 [AI 학습 실험] " + f"{res['min']}분 · {_cond(res)} · 같은 날 상위 2개 효과 %p\n" + "\n".join(
                 f"  {N[c]}: 전체 {_f(S['all']['overall'].get(c))} · 최근 {_f(S['all']['recent'].get(c))} · "
                 f"실제 {_f(S['live']['overall'].get(c))}" for c in N)
                 + f"\n결론: {('「' + N[res['best']] + '」 추천 — 확인 후 반영') if res['best'] else '지금 AI 유지'}")

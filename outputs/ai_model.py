@@ -23,6 +23,11 @@ ai_model.py — 개선 AI(설명서 §84 연구 → §85 적용): '같은 전략
      둘을 평균하면 6년 모두 현행보다 좋았다(전체 1.10 → 1.42, 2024~26 1.26 → 1.55).
   시험했지만 뺀 것: 순위학습(LTR pairwise) 1.01 · 표본 고유성 가중 0.95 · 분류만(메타라벨링) 1.12 · 수급 규모 정규화(효과 없음).
 
+[§107 2026-12-08] 목표를 '같은 전략·같은 **날** 안 수익 순위'로(TARGET="day") — ai_experiment 6년 워크포워드에서
+  같은 달 순위보다 전체 +0.10 · 최근 6개월 +0.50 · 실제 계좌 전략 +0.12%p, 2023~2026 4년 연속 우세(2021·22 열세).
+  실제 쓰임(그날 후보 중 점수 높은 순 최대 3종목)과 같은 비교라서. 되돌리기: TARGET="month" + python ai_model.py --rollback.
+  학습할 때마다 바로 전 라이브 모델을 db/ai_model/_backup/{시각}/ 에 보관(최근 BACKUP_KEEP 개).
+
 저장: db/ai_model/model.json(XGBoost) · meta.json(피처·전략·분위·검증) · registry.csv(학습 기록) · wf/{Y}.*(워크포워드 캐시)
 사용: python ai_model.py --train [--no-validate]     /  python ai_model.py   (상태)
 """
@@ -31,6 +36,7 @@ import glob
 import hashlib
 import json
 import os
+import shutil
 import sys
 from datetime import datetime
 
@@ -57,6 +63,11 @@ MAX_ENGINE_N = 20000        # [§86] 전략당 학습 표본 상한(무작위 �
                             # 학습이 몇 분 안에 끝나게. 전략마다 가중이 같아 이보다 많아도 얻는 게 적다. 점수 분위는 전체로 잰다.
 QN = 1001
 VALIDATE_FROM = 2021
+# [§107] 회귀 목표 — "day": 같은 전략·같은 신호일 안 수익 순위(후보 1개뿐인 날은 0) / "month": 같은 전략·같은 달 안(예전)
+TARGET = "day"
+Y_COLS = {"day": "y_day", "month": "y_rank"}
+TARGET_LABEL = {"day": "같은 날 순위", "month": "같은 달 순위"}
+BACKUP_KEEP = 5             # 학습 전 라이브 모델 보관 개수(db/ai_model/_backup/)
 TOP_K = 2
 RECENT_MONTHS = 6           # [2026-12-08] 검증 '최근 구간'(데이터 끝에서 6개월) — 재현(6/30~)에서 AI 가 v2 보다 못했던 게
                             # 표본(계좌당 수십 건) 탓인지, 최근 시장에서 정말 그런지 59전략 전체로 확인
@@ -133,6 +144,8 @@ def _load_tables(engines=None, extra=None):
     T["year"] = T["entry_date"].str[:4]
     T = T.replace([np.inf, -np.inf], np.nan).reset_index(drop=True)
     T["y_rank"] = T.groupby(["engine", "ym"])["net_pct"].rank(pct=True) - 0.5
+    g = T.groupby(["engine", "date"])["net_pct"]      # [§107] 같은 날 순위(후보 1개뿐인 날은 정보 없음 → 0)
+    T["y_day"] = np.where(g.transform("size") >= 2, g.rank(pct=True) - 0.5, 0.0)
     return T
 
 
@@ -198,10 +211,11 @@ def _avgq(raw, win, ref, ref_c):
             + np.interp(np.asarray(win, float), np.asarray(ref_c, float), uc)) / 2
 
 
-def fit(T, feats=None, y_col="y_rank", win_col="net_pct", weight_fn=None):
+def fit(T, feats=None, y_col=None, win_col="net_pct", weight_fn=None):
     """학습표 → (Ensemble, meta) 또는 (None, 이유). meta: feats·engines·n·ref(전략별 회귀 예측 분위)·
     [§97] ref_c(분류 확률 분위)·ref_a(두 분위 평균의 분위 → 최종 0~10)·importance.
-    [2026-12-08] y_col(회귀 목표 열)·win_col(분류 '이익' 판정 열)·weight_fn(표본 가중) — ai_experiment 비교용, 기본값은 지금 그대로."""
+    [2026-12-08] y_col(회귀 목표 열 — 비우면 TARGET 의 열)·win_col(분류 '이익' 판정 열)·weight_fn(표본 가중) — ai_experiment 비교용."""
+    y_col = y_col or Y_COLS[TARGET]
     import xgboost as xgb
     feats = feats or feature_list()
     if T is None or len(T) == 0:
@@ -239,7 +253,8 @@ def fit(T, feats=None, y_col="y_rank", win_col="net_pct", weight_fn=None):
     meta = {"version": VERSION, "feats": feats, "engines": engines, "n": {e: int(cnt[e]) for e in engines},
             "n_total": int(len(T)), "ref": ref, "importance": imp, "params": PARAMS, "seeds": list(SEEDS),
             "data_max": str(T["entry_date"].max()), "price_version": AF.VERSION,
-            "ensemble": "회귀+분류" if cs else "회귀"}
+            "ensemble": "회귀+분류" if cs else "회귀", "target": y_col,
+            "target_label": next((TARGET_LABEL[k] for k, c in Y_COLS.items() if c == y_col), y_col)}
     if cs:
         meta["ref_c"], meta["ref_a"] = ref_c, ref_a
     return m, meta
@@ -363,7 +378,7 @@ def score(engine, feats):
 
 def _signature(T):
     s = T.groupby("engine").agg(n=("net_pct", "size"), mx=("exit_date", "max")).reset_index()
-    txt = "|".join(f"{r.engine}:{r.n}:{r.mx}" for r in s.itertuples()) + f"|v{VERSION}|{json.dumps(PARAMS, sort_keys=True)}|{SEEDS}|{MAX_ENGINE_N}|{','.join(feature_list())}|pf{AF.VERSION}"
+    txt = "|".join(f"{r.engine}:{r.n}:{r.mx}" for r in s.itertuples()) + f"|v{VERSION}|t{TARGET}|{json.dumps(PARAMS, sort_keys=True)}|{SEEDS}|{MAX_ENGINE_N}|{','.join(feature_list())}|pf{AF.VERSION}"
     return hashlib.sha1(txt.encode("utf-8")).hexdigest()[:16]
 
 
@@ -627,6 +642,66 @@ def _release():
         pass
 
 
+def _backup_root():
+    return os.path.join(model_dir(), "_backup")
+
+
+def backup_live(tag=""):
+    """[§107] 지금 라이브 모델(meta.json + 씨앗 모델들)을 _backup/{시각}{tag}/ 에 복사 → 그 폴더(없으면 None). 오래된 건 BACKUP_KEEP 개만."""
+    meta = meta_info()
+    if not meta:
+        return None
+    d = os.path.join(_backup_root(), datetime.now().strftime("%Y%m%d_%H%M%S") + tag)
+    os.makedirs(d, exist_ok=True)
+    for nm in list(meta.get("parts") or []) + list(meta.get("parts_cls") or []) + ["meta.json"]:
+        if os.path.exists(_p(nm)):
+            shutil.copy2(_p(nm), os.path.join(d, nm))
+    olds = sorted(x for x in os.listdir(_backup_root()) if os.path.isdir(os.path.join(_backup_root(), x)))
+    for x in olds[:-BACKUP_KEEP]:
+        shutil.rmtree(os.path.join(_backup_root(), x), ignore_errors=True)
+    return d
+
+
+def list_backups():
+    r = _backup_root()
+    if not os.path.isdir(r):
+        return []
+    out = []
+    for x in sorted(os.listdir(r), reverse=True):
+        try:
+            m = json.load(open(os.path.join(r, x, "meta.json"), encoding="utf-8"))
+        except Exception:
+            continue
+        out.append({"name": x, "trained": m.get("trained"), "target": m.get("target_label") or "같은 달 순위(예전)"})
+    return out
+
+
+def rollback(name=None):
+    """[§107] 보관한 모델로 되돌리기(이름 없으면 가장 최근). 지금 모델도 _backup/{시각}_before_rollback 으로 먼저 보관.
+    모델 파일 → meta.json 순서로 복사(메타가 있으면 모델이 다 써진 것 — _save 와 같은 규칙)."""
+    bs = list_backups()
+    pick = name or (bs[0]["name"] if bs else None)
+    src = os.path.join(_backup_root(), pick) if pick else None
+    if not src or not os.path.exists(os.path.join(src, "meta.json")):
+        return {"ok": False, "why": "되돌릴 보관 모델 없음" if not pick else f"{pick} 없음"}
+    if not _acquire():
+        return {"ok": False, "why": "다른 AI 학습이 진행 중 — 끝난 뒤 다시"}
+    try:
+        backup_live("_before_rollback")
+        meta = json.load(open(os.path.join(src, "meta.json"), encoding="utf-8"))
+        for nm in list(meta.get("parts") or []) + list(meta.get("parts_cls") or []):
+            shutil.copy2(os.path.join(src, nm), _p(nm) + ".tmp")
+            os.replace(_p(nm) + ".tmp", _p(nm))
+        shutil.copy2(os.path.join(src, "meta.json"), _p("meta.json.tmp"))
+        os.replace(_p("meta.json.tmp"), _p("meta.json"))
+        _CACHE.clear()
+    finally:
+        _release()
+    return {"ok": True, "restored": pick, "trained": meta.get("trained"),
+            "target": meta.get("target_label") or "같은 달 순위(예전)",
+            "note": "라이브 점수만 되돌림 — 검증·기간 백테스트의 워크포워드도 예전 방식으로 하려면 ai_model.py 의 TARGET = \"month\""}
+
+
 def train(do_validate=True, log=print, extra_engines=None):
     if not _acquire():
         return {"ok": False, "why": "다른 AI 학습이 진행 중(잠금 3시간 이내) — 이번은 건너뜀", "busy": True}
@@ -673,6 +748,12 @@ def _train(do_validate=True, log=print, extra_engines=None):
         except Exception as e:
             meta["validation"] = None
             log(f"[ai_model] 검증 실패(모델은 저장): {type(e).__name__}: {str(e)[:150]}")
+    try:                                        # [§107] 덮어쓰기 전 지금 라이브 모델 보관(되돌리기용)
+        bk = backup_live()
+        if bk:
+            log(f"[ai_model] 이전 모델 보관 → {bk}")
+    except Exception as e:
+        log(f"[ai_model] 이전 모델 보관 실패(무시): {e}")
     _save(m, meta)
     v = (meta.get("validation") or {}).get("overall") or {}
     row = {"trained": meta["trained"], "data_max": meta["data_max"], "n_engines": len(meta["engines"]),
@@ -682,7 +763,8 @@ def _train(do_validate=True, log=print, extra_engines=None):
     rp = _p("registry.csv")
     new = not os.path.exists(rp) or os.path.getsize(rp) == 0
     pd.DataFrame([row]).to_csv(rp, mode="a", header=new, index=False, encoding="utf-8-sig")
-    return {"ok": True, "n": meta["n_total"], "engines": len(meta["engines"]), "validation": v, "built": built}
+    return {"ok": True, "n": meta["n_total"], "engines": len(meta["engines"]), "validation": v, "built": built,
+            "target": meta.get("target_label")}
 
 
 def validate_only(log=print):
@@ -731,7 +813,23 @@ def main():
     ap.add_argument("--learn", default="", help="[§86] 기간 백테스트한 전략(쉼표) — 학습표 저장 + 모델에 없으면 재학습")
     ap.add_argument("--validate", action="store_true",
                     help="[2026-12-08] 검증만(모델은 그대로) — AI·강도 v2·평균(ens)·최근 6개월·auto 비교를 validation_ext.json 에")
+    ap.add_argument("--rollback", nargs="?", const="", default=None,
+                    help="[§107] 보관한 모델로 되돌리기(이름 없으면 가장 최근 — 목록: --backups)")
+    ap.add_argument("--backups", action="store_true", help="[§107] 보관한 모델 목록")
     a = ap.parse_args()
+    if a.backups:
+        print(json.dumps(list_backups(), ensure_ascii=False, indent=1))
+        return 0
+    if a.rollback is not None:
+        res = rollback(a.rollback or None)
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        try:
+            from notifier import safe_send
+            safe_send("🤖 [AI 모델 되돌리기] " + (f"✅ {res['restored']}(학습 {res['trained']}, 목표 {res['target']}) 로 되돌림"
+                                                 if res.get("ok") else f"⚠ 실패: {res.get('why')}"))
+        except Exception:
+            pass
+        return 0 if res.get("ok") else 1
     if a.validate:
         res = validate_only()
         print(json.dumps(res, ensure_ascii=False, indent=1)[:4000])
@@ -759,7 +857,7 @@ def main():
     try:
         from notifier import safe_send
         v = res.get("validation") or {}
-        safe_send("🤖 [AI 모델 학습] " + (f"✅ {res['engines']}전략 {res['n']:,}건"
+        safe_send("🤖 [AI 모델 학습] " + (f"✅ {res['engines']}전략 {res['n']:,}건 · 목표 {res.get('target')}"
                   + (f" · 검증(같은 날 상위 2개) AI {v.get('ai')} vs v2 {v.get('v2')}%p, 전략 {v.get('engines_better')} · 해 {v.get('years_better')}"
                      if v else "") if res.get("ok") else f"⚠ 실패: {res.get('why')}"))
     except Exception:

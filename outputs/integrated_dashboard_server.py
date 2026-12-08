@@ -2498,6 +2498,9 @@ _RUN_TASKS = {
     "universe_replay": [_VENV_PYTHON, str(BASE / "universe_replay.py")],               # 6/30~ 계좌 규칙 재현
     # [2026-12-08] 개선 AI 학습 방법 비교(같은 날 순위·최근 가중·실제 규칙 정답) — 모델은 안 바꾸고 결과만(1~2시간)
     "ai_experiment": [_VENV_PYTHON, str(BASE / "ai_experiment.py")],
+    # [§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운인지 확인
+    "ai_experiment_alt": [_VENV_PYTHON, str(BASE / "ai_experiment.py"), "--seed-base", "100", "--from", "2019",
+                          "--recent-months", "12"],
     # [2026-12-08] '전략별 곡선' 탭 — 모든 전략 × (강도 v2 / 개선 AI) 최대 N종목 자본 곡선(기간·종목 수는 화면에서)
     "strategy_curves": [_VENV_PYTHON, str(BASE / "strategy_curves.py")],
 }
@@ -2514,7 +2517,7 @@ _RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"}}   # [§96] 작업별 환�
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
-_HEAVY_TASKS = {"universe_replay", "ai_experiment", "strategy_curves"}
+_HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "strategy_curves"}
 _HEAVY_WINDOW = ("0830", "1845")
 
 
@@ -2575,7 +2578,7 @@ _RUN_PROCS: dict = {}   # task -> 마지막 Popen. 중복실행 가드용(2026-0
 # ai_data/ 산출물(historical_features·trades_history·meta_model)을 공유하는 작업군 —
 # 동시 실행 시 학습이 재작성 중인 파일을 읽는 오염 발생(12:44 실사례) → 상호배제.
 _AI_GROUP = {"ai_dataset", "ai_train", "ai_pipeline", "setting_sweep", "strength_v2", "ai_experiment",
-             "strategy_curves"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
+             "ai_experiment_alt", "strategy_curves"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
 
 
 @app.after_request
@@ -4457,7 +4460,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <span style="flex:1"></span>
       <label style="font-size:13px;color:#cbd5e1"><span class="pbt-tip" data-tip="강도 비교(선택)|쉼표로 여러 값: 예 4, 5, 5.7 → 전략마다 [강도 없음] + [≥4] [≥5] [≥5.7] 줄이 나란히 나옴|강도 줄은 그날 후보를 강도 높은 순으로 담음(모의매매와 같은 규칙) · 0 = 거르지 않고 강도순으로만 담기|강도는 신호마다 그날 데이터로 다시 계산 — 가중치는 해마다 그 이전 매매로만 학습(미래 미사용)|처음 한 번은 수 분, 같은 날 다시 돌리면 저장분 사용">강도 비교</span>
         <input type="text" id="pbt-strength" placeholder="예: 4, 5, 5.7" style="width:110px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
-      <select id="pbt-sver" title="강도 방식 — v1: 라이브 6전략 공통 가중치(종전) / v2: 전략마다 자기 과거 매매로 학습(§62) / 개선 AI: 같은 전략·같은 달 안 수익 순위를 배우는 풀링 모델(§85, 0~10·5=보통, 해마다 그 이전 매매로만 학습)" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px;font-size:12px">
+      <select id="pbt-sver" title="강도 방식 — v1: 라이브 6전략 공통 가중치(종전) / v2: 전략마다 자기 과거 매매로 학습(§62) / 개선 AI: 같은 전략·같은 날 안 수익 순위를 배우는 풀링 모델(§85, 0~10·5=보통, 해마다 그 이전 매매로만 학습)" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px;font-size:12px">
         <option value="v2" selected>강도 v2(전략별)</option><option value="ai">개선 AI(0~10)</option><option value="v1">강도 v1(공통·예전 방식)</option></select>
       <label style="font-size:13px;color:#cbd5e1" title="[12-08] 전략마다 동시에 들고 있을 최대 종목 수(기본 3). 차 있으면 매도로 빌 때까지 새로 안 삼. 같은 날 신호가 많으면 전략 설정 점수(강도 v2 / 개선 AI, 해마다 그 이전 매매로만 학습) 높은 순으로 끊음">최대 보유
         <input type="number" id="pbt-slots" value="3" min="1" max="20" step="1" style="width:52px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px">종목</label>
@@ -4620,7 +4623,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
 <div id="tab-aimodel" class="tab-content">
   <div id="ai-err-box" style="display:none" class="err-box"></div>
   <div class="section">
-    <h2>개선 AI 모델 <span style="color:#8b949e;font-size:12px;font-weight:400">&mdash; 같은 전략·같은 달 안 '수익 순위'를 배우는 풀링 XGBoost(§85) · 점수 0~10(5 = 그 전략 과거 신호 중 보통) · 쓰는 곳: AI 가상매매 순위(11-02 신호부터)·기간 백테스트 [개선 AI] · 모의계좌 매매에는 아직 안 씀</span></h2>
+    <h2>개선 AI 모델 <span style="color:#8b949e;font-size:12px;font-weight:400">&mdash; 같은 전략·같은 <b>날</b> 안 '수익 순위'(§107 — 12-08 까지는 같은 달)와 이익 확률을 배우는 풀링 XGBoost(§85) · 점수 0~10(5 = 그 전략 과거 신호 중 보통) · 쓰는 곳: AI 가상매매 순위(11-02 신호부터)·기간 백테스트 [개선 AI] · 모의계좌 매매에는 아직 안 씀</span></h2>
     <div class="stats-row">
       <div class="stat"><div class="v" id="ai-date">-</div><div class="l">마지막 학습</div></div>
       <div class="stat"><div class="v" id="ai-age">-</div><div class="l">경과일</div></div>
@@ -4744,6 +4747,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('ai_dataset','AI 학습 데이터셋')">AI 데이터셋</button>
         <button class="runbtn" title="개선 AI 재학습 + 해마다 검증(수 분) — 평소엔 일요일 AI 파이프라인이 자동" onclick="runTask('ai_train','개선 AI 학습')">AI 학습</button>
         <button class="runbtn" title="개선 AI 를 더 잘 가르칠 방법 비교 — 같은 날 순위 목표 · 최근 해 가중 · 실제 계좌 규칙(보유일·손절·익절) 정답 · 셋 함께를 지금 AI·강도 v2·평균과 해마다 워크포워드로 나란히(1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment','AI 학습 실험')">AI 학습 실험</button>
+        <button class="runbtn" title="[§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운이었는지 확인(1~2시간, 장 마감 18:45 뒤). 지금 AI(같은 날 순위)와 예전(같은 달 순위)·최근 가중·실제 규칙 정답을 비교" onclick="runTask('ai_experiment_alt','AI 학습 실험(다른 씨앗·기간)')">실험 재확인</button>
         <button class="runbtn" title="강도 v2 재학습 — 모의계좌 두 계좌 + 강도매매 탭 전략(전략당 1~3분). 학습할 매매가 모자라면 기존 학습표·모델을 그대로 둠 · 평소엔 일요일 AI 파이프라인 [7]이 자동. 끝난 뒤 [AI 학습]을 누르면 개선 AI 도 새 학습표로 학습" onclick="runTask('strength_v2','강도 v2 학습')">강도 v2 학습</button>
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>

@@ -102,7 +102,8 @@ def _stub_models(monkeypatch):
     import ai_model as AIM
     import strength_model as SM
 
-    def fit(T, feats=None, y_col="y_rank", win_col="net_pct", weight_fn=None):
+    def fit(T, feats=None, y_col=None, win_col="net_pct", weight_fn=None):
+        y_col = y_col or AIM.Y_COLS[AIM.TARGET]
         if weight_fn is not None:
             weight_fn(T)
         return SimpleNamespace(k=y_col), {"k": y_col}
@@ -121,6 +122,8 @@ def _stub_models(monkeypatch):
 
 def test_wf_summary_verdict(monkeypatch):
     import ai_experiment as X
+    import ai_model as AIM
+    monkeypatch.setattr(AIM, "TARGET", "month")      # 실험 당시(지금 AI = 같은 달 순위) 조건
     _stub_models(monkeypatch)
     T = X.add_day_rank(_T())
     X.add_live(T, {(e, c, d): n for e, c, d, n in T[T["engine"] == "a"][["engine", "code", "entry_date", "net_pct"]]
@@ -170,10 +173,100 @@ def test_trading_hours_guard():
     assert not X._in_trading_hours(datetime(2026, 12, 6, 10, 0))      # 토요일
 
 
-def test_ai_model_fit_defaults_unchanged():
+def test_ai_model_fit_target():
+    """[§107] 기본 목표 = 같은 날 순위(TARGET) — fit 이 y_col 을 비우면 TARGET 의 열."""
+    import ai_model as AIM
     src = open(os.path.join(HERE, "ai_model.py"), encoding="utf-8").read()
-    assert 'def fit(T, feats=None, y_col="y_rank", win_col="net_pct", weight_fn=None):' in src
+    assert 'def fit(T, feats=None, y_col=None, win_col="net_pct", weight_fn=None):' in src
+    assert "y_col = y_col or Y_COLS[TARGET]" in src
     assert "y, w = Tt[y_col].to_numpy(float), (weight_fn or _weights)(Tt)" in src
+    assert AIM.TARGET == "day" and AIM.Y_COLS == {"day": "y_day", "month": "y_rank"}
+    assert "|t{TARGET}|" in src, "목표가 바뀌면 워크포워드 캐시도 새로"
+
+
+def test_load_tables_day_rank(monkeypatch, tmp_path):
+    """학습표에 y_day(같은 전략·같은 날 순위, 후보 1개뿐인 날 0) — 실험의 add_day_rank 와 같은 값."""
+    import ai_experiment as X
+    import ai_model as AIM
+    import strength_model as SM
+    T = _T()
+    for e in ("a", "b"):
+        T[T["engine"] == e].drop(columns=["engine", "ym", "year", "y_rank"]).to_pickle(tmp_path / f"{e}.pkl")
+    lone = pd.DataFrame({"code": ["000009"], "date": ["20300101"], "entry_date": ["20300101"], "exit_date": ["20300105"],
+                         "net_pct": [5.0], "f1": [0.0]})
+    pd.concat([pd.read_pickle(tmp_path / "a.pkl"), lone]).to_pickle(tmp_path / "a.pkl")
+    monkeypatch.setattr(SM, "train_path", lambda e: str(tmp_path / f"{e}.pkl"))
+    monkeypatch.setattr(AIM, "available_engines", lambda: ["a", "b"])
+    L = AIM.load_tables(price=False)
+    ref = X.add_day_rank(L.drop(columns=["y_day"]).copy())
+    assert np.allclose(L["y_day"].to_numpy(), ref["y_day"].to_numpy())
+    assert L.loc[L["date"] == "20300101", "y_day"].iloc[0] == 0.0
+
+
+def test_specs_follow_target(monkeypatch):
+    import ai_experiment as X
+    import ai_model as AIM
+    monkeypatch.setattr(AIM, "TARGET", "day")
+    sp = X.specs()
+    assert sp["recent"] == ("y_day", "net_pct", True) and sp["live"][0] == "y_live_day" and sp["month"][0] == "y_rank"
+    assert X.default_variants() == ["month", "recent", "live", "combo"], "지금 목표(day)는 base 와 같아서 뺀다"
+    monkeypatch.setattr(AIM, "TARGET", "month")
+    assert X.specs()["recent"][0] == "y_rank" and "day" in X.default_variants()
+
+
+def test_backup_and_rollback(monkeypatch, tmp_path):
+    """[§107] 학습 전 라이브 모델 보관 → 되돌리기(지금 모델도 먼저 보관)."""
+    import json as _j
+    import ai_model as AIM
+    monkeypatch.setattr(AIM, "model_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(AIM, "_p", lambda n: str(tmp_path / n))
+    monkeypatch.setattr(AIM, "BACKUP_KEEP", 2)
+
+    def put(tag, trained):
+        (tmp_path / "model.s0.json").write_text(tag)
+        (tmp_path / "model.c0.json").write_text(tag + "c")
+        (tmp_path / "meta.json").write_text(_j.dumps({"parts": ["model.s0.json"], "parts_cls": ["model.c0.json"],
+                                                      "trained": trained, "target_label": tag}))
+    assert AIM.backup_live() is None or True
+    put("OLD", "t1")
+    d = AIM.backup_live()
+    assert open(os.path.join(d, "model.s0.json")).read() == "OLD" and os.path.exists(os.path.join(d, "meta.json"))
+    put("NEW", "t2")
+    bs = AIM.list_backups()
+    assert bs[0]["trained"] == "t1"
+    r = AIM.rollback()
+    assert r["ok"] and r["restored"] == os.path.basename(d) and r["target"] == "OLD"
+    assert (tmp_path / "model.s0.json").read_text() == "OLD" and (tmp_path / "model.c0.json").read_text() == "OLDc"
+    assert _j.loads((tmp_path / "meta.json").read_text())["trained"] == "t1"
+    names = [b["name"] for b in AIM.list_backups()]
+    assert any(n.endswith("_before_rollback") for n in names), "되돌리기 전 모델(NEW)도 보관"
+    assert not os.path.exists(tmp_path / "train.lock"), "잠금 해제"
+    assert len(names) <= 2, "BACKUP_KEEP 개만"
+    assert AIM.rollback("없는이름")["ok"] is False
+
+
+def test_run_seed_period_options(monkeypatch, tmp_path):
+    """[§107] 다른 씨앗·기간: 씨앗이 기본과 다르면 base 도 다시 학습, 비교 시작 해, 앞 해 표본 부족이면 건너뜀."""
+    import ai_experiment as X
+    import ai_model as AIM
+    import live_config as LC
+    import strategies.daily_loader as DL
+    _stub_models(monkeypatch)
+    calls = {"wf": 0}
+    monkeypatch.setattr(AIM, "wf_model", lambda *a, **k: calls.__setitem__("wf", calls["wf"] + 1) or (None, {}))
+    real_fit = AIM.fit
+    monkeypatch.setattr(AIM, "fit", lambda T, **k: (None, "적음") if len(T) < 200 else real_fit(T, **k))
+    monkeypatch.setattr(AIM, "model_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(AIM, "_p", lambda n: str(tmp_path / n))
+    monkeypatch.setattr(AIM, "load_tables", lambda daily=None, **k: _T())
+    monkeypatch.setattr(DL, "load_macro_daily", lambda: pd.DataFrame({"code": [5930], "date": [20240102]}))
+    monkeypatch.setattr(LC, "ALL_ACCOUNTS", [])
+    monkeypatch.setattr(AIM, "SEEDS", (42, 43, 44))
+    res = X.run(["month"], log=lambda *a: None, seed_base=100, year_from=2019, recent_months=12)
+    assert res["ok"] and res["seeds"] == [100, 101, 102] and calls["wf"] == 0, "씨앗이 다르면 캐시(wf) 대신 다시 학습"
+    assert res["years"][0] == 2020, "2019 는 그 전 학습 표본이 없어 건너뜀"
+    assert res["recent_months"] == 12 and res["names"]["base"].startswith("지금 AI(")
+    assert len([f for f in os.listdir(tmp_path) if f.startswith("experiment_")]) == 1, "기록 파일도 남김"
 
 
 def test_dashboard_task_button():
@@ -182,3 +275,7 @@ def test_dashboard_task_button():
     assert "ai_experiment" in D._HEAVY_TASKS and "ai_experiment" in D._AI_GROUP, "장중 차단 + AI 학습과 동시 실행 금지"
     src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
     assert "runTask('ai_experiment','AI 학습 실험')" in src
+    alt = D._RUN_TASKS["ai_experiment_alt"]
+    assert alt[1].endswith("ai_experiment.py") and alt[2:] == ["--seed-base", "100", "--from", "2019", "--recent-months", "12"]
+    assert "ai_experiment_alt" in D._HEAVY_TASKS and "ai_experiment_alt" in D._AI_GROUP
+    assert "runTask('ai_experiment_alt'" in src
