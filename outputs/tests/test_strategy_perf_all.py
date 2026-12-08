@@ -80,7 +80,7 @@ def test_perf_all_period_filter_by_entry_date(dash):
     with dash.app.test_client() as c:
         j = c.get("/api/strategy_perf_all?from=20261101", environ_base=LOCAL).get_json()
     assert j["ok"] and j["from"] == "20261101" and [p["key"] for p in j["places"]] == \
-        ["kiwoom", "kis", "kiwoom_real", "ai", "strength", "replay"]
+        ["kiwoom", "kis", "kiwoom_real", "ai", "strength", "replay_v2", "replay_ai"]
 
 
 def test_wiring_ui():
@@ -94,11 +94,14 @@ def test_wiring_ui():
 # ── [2026-12-07] 재현 칸(국내 전체 하나) + 전략 클릭 매매내역 ───────────────────────────────
 def _replay(dash, tmp_path):
     import json
-    t = lambda uni, code, bd, pct, pnl, why: {"계좌": "KIS 안D", "유니버스": uni, "전략": "gc_for3d", "종목코드": code,  # noqa: E731
+    t = lambda uni, code, bd, pct, pnl, why: {"계좌": "KIS 안D", "유니버스": uni, "모드": "account",  # noqa: E731
+                                            "선정": "계좌 설정(강도 v2)", "전략": "gc_for3d", "종목코드": code,
                                             "종목명": "x", "시장": "코스피" if code == "005930" else "코스닥", "매수일": bd,
                                             "매수가": 1000, "수량": 10, "매도일": "" if why == "보유중(평가)" else "20261120",
                                             "매도가": 1100, "청산사유": why, "보유일": 15, "수익률%": pct, "손익(원)": pnl}
-    (tmp_path / "results" / "universe_replay_latest.json").write_text(json.dumps({"generated": "2026-12-07 23:00", "trades": [
+    (tmp_path / "results" / "universe_replay_latest.json").write_text(json.dumps({
+        "generated": "2026-12-07 23:00", "mode_labels": {"account": "계좌 설정(강도 v2)"},
+        "mode_notes": {"v2": "모든 계좌에서 '계좌 설정(강도 v2)'와 고르는 규칙이 같아 생략"}, "trades": [
         t("국내 전체", "005930", "20260801", 9.67, 967, "만기"), t("국내 전체", "000004", "20261203", -1.0, -100, "보유중(평가)"),
         t("코스닥만", "000005", "20260805", -5.0, -500, "손절(-26%)")]}, ensure_ascii=False), encoding="utf-8")
 
@@ -107,9 +110,9 @@ def test_perf_all_replay_places_not_in_total(dash, tmp_path):
     _replay(dash, tmp_path)
     r = dash.get_strategy_perf_all()
     g = {x["engine"]: x for x in r["rows"]}["gc_for3d"]
-    assert g["cells"]["replay"]["n"] == 1 and g["cells"]["replay"]["open_n"] == 1, "통합 전 결과의 '코스닥만' 줄은 버림"
+    assert g["cells"]["replay_v2"]["n"] == 1 and g["cells"]["replay_v2"]["open_n"] == 1, "통합 전 결과의 '코스닥만' 줄은 버림"
     assert g["total"]["n"] == 1, "재현(가정 매매)은 실제·가상 합계에 넣지 않는다"
-    assert "3계좌 합" in {p["key"]: p["note"] for p in r["places"]}["replay"]
+    assert "3계좌 합" in {p["key"]: p["note"] for p in r["places"]}["replay_v2"]
 
 
 def test_perf_all_trades_for_lists_every_place(dash, tmp_path):
@@ -117,12 +120,12 @@ def test_perf_all_trades_for_lists_every_place(dash, tmp_path):
     with dash.app.test_client() as c:
         j = c.get("/api/strategy_perf_all?trades=gc_for3d", environ_base=LOCAL).get_json()
     places = [t["place"] for t in j["trades"]]
-    assert j["engine"] == "gc_for3d" and set(places) == {"ai", "replay"}
+    assert j["engine"] == "gc_for3d" and set(places) == {"ai", "replay_v2"}
     assert j["trades"][0]["buy_date"] == "20261203" and j["trades"][0]["status"] == "보유중", "최근 진입 먼저"
     kp = [t for t in j["trades"] if t.get("code") == "005930"][0]
     assert kp["account"] == "KIS 안D" and kp["pct"] == 9.67 and "market" not in kp, "시장 구분 표시 없음"
-    assert kp["selection"].startswith("거래대금 순"), "재현 매매는 선정 방식(강도·AI 아님)을 함께 보여준다"
-    assert j["places"][-1]["note"].startswith("선정: 거래대금 순")
+    assert kp["selection"].startswith("계좌 설정"), "재현 매매는 선정 방식을 함께 보여준다"
+    assert {p["key"]: p["note"] for p in j["places"]}["replay_v2"].startswith("선정: 강도 v2 점수 순 (= 계좌 설정(강도 v2))")
     k = dash.get_strategy_perf_all(trades_for="high_500d_filt")       # 라이브 별칭으로 불러도 엔진으로 맞춤
     assert k["engine"] == "star_high_500d_20" and {t["status"] for t in k["trades"]} >= {"보유중"}
     assert "trades" not in dash.get_strategy_perf_all(), "평소 표 요청엔 목록을 안 싣는다"
@@ -134,16 +137,37 @@ def test_wiring_trade_dropdown():
     assert "&trades=${encodeURIComponent(eng)}" in src and "d.dataset.detailOf" in src, "정렬 뒤에도 펼침 행 유지"
 
 
-def test_perf_all_replay_uses_account_mode_only(dash, tmp_path):
-    """[2026-12-07] 재현이 4가지 선정 방식으로 돌아도 천억이 칸은 '계좌 설정 그대로'(라이브와 같은 판단)만."""
+def test_perf_all_replay_columns_by_selection(dash, tmp_path):
+    """[2026-12-08] 천억이 탭 재현 = 국내 전체 '강도 v2' 칸 + '개선 AI' 칸. 계좌 설정은 규칙이 같은 칸으로, 거래대금 순은 안 실음."""
     import json
-    t = lambda mode, pct: {"계좌": "KIS 안D", "유니버스": "국내 전체", "모드": mode, "선정": mode, "전략": "gc_for3d",  # noqa: E731
-                           "종목코드": "000001", "종목명": "x", "시장": "코스닥", "매수일": "20260801", "매수가": 1000,
+    t = lambda mode, pct: {"계좌": "KIS 안D", "모드": mode, "선정": mode, "전략": "gc_for3d",  # noqa: E731
+                           "종목코드": "000001", "종목명": "x", "매수일": "20260801", "매수가": 1000,
                            "수량": 1, "매도일": "20260820", "매도가": 1000, "청산사유": "만기", "수익률%": pct, "손익(원)": 0}
-    (tmp_path / "results" / "universe_replay_latest.json").write_text(json.dumps(
-        {"mode_labels": {"account": "계좌 설정(강도 v2)"}, "trades": [t("account", 5.0), t("tv", -9.0), t("ai", 1.0)]},
-        ensure_ascii=False), encoding="utf-8")
+    f = tmp_path / "results" / "universe_replay_latest.json"
+    f.write_text(json.dumps({"mode_labels": {"account": "계좌 설정(강도 v2)"}, "universe": "국내 전체", "max_hold": 3,
+                             "mode_notes": {"v2": "같아 생략"},
+                             "trades": [t("account", 5.0), t("tv", -9.0), t("ai", 1.0)]}, ensure_ascii=False), encoding="utf-8")
     r = dash.get_strategy_perf_all()
-    c = {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]["replay"]
-    assert c["n"] == 1 and c["avg_pct"] == 5.0
-    assert {p["key"]: p["note"] for p in r["places"]}["replay"].startswith("선정: 계좌 설정(강도 v2)")
+    c = {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]
+    assert c["replay_v2"]["n"] == 1 and c["replay_v2"]["avg_pct"] == 5.0, "세 계좌가 다 강도 v2 → 계좌 설정 = 강도 v2 칸"
+    assert c["replay_ai"]["n"] == 1 and c["replay_ai"]["avg_pct"] == 1.0
+    notes = {p["key"]: p["note"] for p in r["places"]}
+    assert "replay_acct" not in notes and "국내 전체 · 계좌마다 최대 3종목" in notes["replay_ai"]
+    f.write_text(json.dumps({"mode_labels": {"account": "계좌 설정(전략별 강도 v2·개선 AI)"},
+                             "trades": [t("account", 5.0), t("v2", 2.0), t("ai", 1.0)]}, ensure_ascii=False), encoding="utf-8")
+    r = dash.get_strategy_perf_all()
+    c = {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]
+    assert c["replay_acct"]["avg_pct"] == 5.0 and c["replay_v2"]["avg_pct"] == 2.0, "섞여 있으면 '재현·계좌 설정' 칸을 따로"
+    assert [p["key"] for p in r["places"]][-1] == "replay_acct"
+
+
+def test_perf_all_replay_ensemble_column(dash, tmp_path):
+    import json
+    t = {"계좌": "KIS 안D", "모드": "ens", "선정": "강도 v2+AI 평균 순", "전략": "gc_for3d", "종목코드": "000001",
+         "종목명": "x", "매수일": "20260801", "매수가": 1000, "수량": 1, "매도일": "20260820", "매도가": 1000,
+         "청산사유": "만기", "수익률%": 3.0, "손익(원)": 0}
+    (tmp_path / "results" / "universe_replay_latest.json").write_text(json.dumps(
+        {"mode_notes": {"v2": "같아 생략"}, "trades": [t]}, ensure_ascii=False), encoding="utf-8")
+    r = dash.get_strategy_perf_all()
+    assert {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]["replay_ens"]["avg_pct"] == 3.0
+    assert [p["key"] for p in r["places"]][-1] == "replay_ens"

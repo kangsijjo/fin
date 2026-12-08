@@ -3538,7 +3538,20 @@ def _sweep_advice(sw, engine, place, fam):
 
 _PERF_PLACES = (("kiwoom", "키움 모의"), ("kis", "KIS 모의"), ("kiwoom_real", "본계좌"),
                 ("ai", "AI 가상"), ("strength", "강도 가상"),
-                ("replay", "재현(6/30~)"))   # [2026-12-07] universe_replay 결과 — 국내 전체 하나(코스닥/코스피 구분 없음)
+                ("replay_v2", "재현·강도 v2"), ("replay_ai", "재현·개선 AI"))
+# [2026-12-08] 재현(universe_replay, 국내 전체)은 선정 방식별로 칸을 나눈다 — 강도 v2 순 / 개선 AI 순.
+#   '계좌 설정' 재현은 규칙이 같은 방식의 칸으로(세 계좌가 다 강도 v2 면 = 재현·강도 v2). 섞여 있으면(본계좌 일부 전략만 AI 등)
+#   '재현·계좌 설정' 칸을 따로 붙인다. 거래대금 순(비교용)은 천억이 탭에 싣지 않음.
+_REPLAY_ACCT = ("replay_acct", "재현·계좌 설정")
+_REPLAY_ENS = ("replay_ens", "재현·v2+AI 평균")      # [2026-12-08] 두 점수 평균으로 고른 재현 — 결과에 있을 때만 칸
+
+
+def _replay_place_map(rp):
+    """재현 결과 → {모드: 천억이 칸}. mode_notes 에 빠진(계좌 설정과 같은) 방식이 있으면 계좌 설정 매매를 그 칸으로."""
+    m = {"v2": "replay_v2", "ai": "replay_ai", "ens": _REPLAY_ENS[0]}
+    notes = (rp or {}).get("mode_notes") or {}
+    m["account"] = "replay_v2" if "v2" in notes else "replay_ai" if "ai" in notes else _REPLAY_ACCT[0]
+    return m
 
 
 def _perf_cell():
@@ -3672,13 +3685,16 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
         f = RESULTS_DIR / "universe_replay_latest.json"
         rp = json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
     except Exception as e:
-        notes["replay"] = f"읽기 실패: {type(e).__name__}"
+        notes["replay_v2"] = notes["replay_ai"] = f"읽기 실패: {type(e).__name__}"
+    pmap = _replay_place_map(rp)
+    used_pl = set()
     for t in (rp or {}).get("trades") or []:
-        if t.get("모드", "account") != "account":      # 천억이 칸 = '계좌 설정 그대로'(라이브와 같은 판단) 재현만
+        pl = pmap.get(t.get("모드", "account"))
+        if not pl:                                       # 거래대금 순(비교용)은 싣지 않음
             continue
         if t.get("유니버스") not in (None, "국내 전체"):   # 통합 전 결과 파일의 '코스닥만' 줄은 버림
             continue
-        pl = "replay"
+        used_pl.add(pl)
         if not inr(t.get("매수일")):
             continue
         try:
@@ -3701,12 +3717,18 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
              account=t.get("계좌", ""),
              selection=t.get("선정") or (rp or {}).get("selection") or "거래대금 순")
     if rp:
-        nt = (f"선정: {((rp.get('mode_labels') or {}).get('account') or rp.get('selection') or '거래대금 순')}"
-              + (f" · 계좌마다 최대 {rp['max_hold']}종목" if rp.get("max_hold") else "") + " · 6/30~ 지금 설정 재현"
-              f"({rp.get('generated', '')}) · 3계좌 합 — 가정 매매라 합계 제외")
+        tail = (f" · {rp.get('universe') or '국내 전체'}" + (f" · 계좌마다 최대 {rp['max_hold']}종목" if rp.get("max_hold") else "")
+                + f" · 6/30~ 지금 계좌 규칙({rp.get('generated', '')}) · 3계좌 합 — 가정 매매라 합계 제외")
+        ml = rp.get("mode_labels") or {}
+        acct = ml.get("account") or "계좌 설정"
+        for pl, lab in (("replay_v2", "강도 v2 점수 순"), ("replay_ai", "개선 AI 점수 순"),
+                        (_REPLAY_ENS[0], "강도 v2·개선 AI 점수 평균 순"), (_REPLAY_ACCT[0], acct)):
+            if pmap["account"] == pl and pl != _REPLAY_ACCT[0]:
+                lab += f" (= {acct})"
+            notes.setdefault(pl, f"선정: {lab}{tail}")
     else:
-        nt = "아직 없음 — 백테스트 탭 6/30~ 계좌 재현"
-    notes.setdefault("replay", nt)
+        notes.setdefault("replay_v2", "아직 없음 — 백테스트 탭 6/30~ 계좌 재현")
+        notes.setdefault("replay_ai", notes["replay_v2"])
     if ap:
         notes.setdefault("ai", f"가상(1천만원·{ap.get('start', '')}~, 갱신 {ap.get('updated', '')})")
         notes.setdefault("strength", notes["ai"])
@@ -3727,7 +3749,8 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
         rows.append({"engine": e, "cells": cs, "total": _perf_out(tot),
                      "uses": [{"place": u["place"], "label": u["label"], "slots": u.get("slots")} for u in usage.get(e, [])]})
     rows.sort(key=lambda r: (-(r["total"]["n"] + r["total"]["open_n"]), r["engine"]))
-    out = {"places": [{"key": k, "label": lab, "note": notes.get(k, "")} for k, lab in _PERF_PLACES],
+    pls = list(_PERF_PLACES) + [x for x in (_REPLAY_ENS, _REPLAY_ACCT) if x[0] in used_pl]
+    out = {"places": [{"key": k, "label": lab, "note": notes.get(k, "")} for k, lab in pls],
            "rows": rows, "from": lo, "to": hi}
     if want:
         items.sort(key=lambda x: (str(x.get("buy_date") or ""), str(x.get("sell_date") or "99999999")), reverse=True)
@@ -4434,7 +4457,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       지금 계좌 설정 그대로 <b>6/30부터 매매했다면</b>을 하루씩 재현합니다(매매에는 영향 없음). 유니버스는 일봉 그대로 —
       코스닥·코스피를 구분하지 않는 <b>국내 전체</b>입니다(unify_market.py 로 합친 뒤).<br>
       <b style="color:#fbbf24">선정 방식</b>: 한 번에 여러 방식으로 돌립니다 — <b>계좌 설정</b>(각 계좌의 강도 v2·개선 AI 판단·기준 그대로 = 라이브와 같은 판단) ·
-      <b>강도 v2 순</b> · <b>개선 AI 순</b> · <b>거래대금 순</b>(점수 없이, 비교용). 계좌 설정과 같은 결과가 나오는 방식은 자동으로 뺍니다 ·
+      <b>강도 v2 순</b> · <b>개선 AI 순</b> · <b>강도 v2+AI 평균 순</b>(두 점수 평균) · <b>거래대금 순</b>(점수 없이, 비교용). 계좌 설정과 같은 결과가 나오는 방식은 자동으로 뺍니다 ·
       점수는 워크포워드(해마다 그 이전 매매로 학습) · 손절은 종가 기준 · 왕복 0.33% — 실제 계좌 성적과 다를 수 있습니다.
       버튼은 거래일 08:30~18:45 엔 막힙니다(수집·매매·신호 생성과 겹침).
     </div>
@@ -4836,6 +4859,93 @@ function _chpRender(tr, eng, place){
       <th class="r">매도일</th><th class="r">매도가</th><th class="r">수익률</th><th class="r">손익(원)</th><th>상태·사유</th></tr></thead>
       <tbody>${body||'<tr><td colspan="10" style="color:#9ca3af;text-align:center">매매 없음</td></tr>'}</tbody></table></div></td>`;
 }
+// ── [2026-12-08] 전략 줄 클릭 → 그 전략 매매내역 펼침(천억이 탭과 같은 모양) ─────────────────────────
+//   모의계좌(키움·KIS) 전략별 성과 · 강도매매 '전략별 강도 요약' · AI/강도 가상매매 전략별 · 재현 전략별.
+//   매매내역은 천억이 탭과 같은 /api/strategy_perf_all?trades= (그 표의 매매처만 · 강도 요약은 모든 매매처),
+//   재현은 이미 받은 재현 결과에서. 5분마다 표를 다시 그려도 펼친 줄은 다시 펼친다(_sdRestore).
+const _sdOpen={};    // 상자 id -> Set(줄 키)
+const _sdCache={};   // 전략 -> {at, trades}
+const _SD_PLACE={kiwoom:'키움 모의',kis:'KIS 모의',kiwoom_real:'본계좌',ai:'AI 가상',strength:'강도 가상',
+  replay:'재현',replay_v2:'재현·강도 v2',replay_ai:'재현·개선 AI',replay_ens:'재현·v2+AI 평균',replay_acct:'재현·계좌 설정'};   // 서버 _PERF_PLACES 와 같은 이름
+const _sdEsc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function _sdCell(box, key, eng, place, inner, style){
+  return `<td class="sd-cell" data-sd-box="${_sdEsc(box)}" data-sd-key="${_sdEsc(key)}" data-sd-eng="${_sdEsc(eng)}" data-sd-place="${_sdEsc(place)}" data-v="${_sdEsc(eng)}"
+    onclick="sdToggle(this)" style="cursor:pointer;${style||''}" title="클릭: 이 전략 매매내역 펼치기/접기"><span class="sd-arrow" style="color:#64748b">▸</span> ${inner}</td>`;
+}
+function _sdDetailRow(td){
+  const row=td.closest('tr'), nx=row&&row.nextElementSibling;
+  return (nx&&nx.dataset&&nx.dataset.detailOf===td.dataset.sdKey)?nx:null;
+}
+function sdToggle(td){
+  const box=td.dataset.sdBox, key=td.dataset.sdKey, set=_sdOpen[box]||(_sdOpen[box]=new Set());
+  const ex=_sdDetailRow(td);
+  if(ex){ ex.remove(); set.delete(key); const a=td.querySelector('.sd-arrow'); if(a) a.textContent='▸'; return; }
+  set.add(key); _sdShow(td);
+}
+function sdClose(btn){
+  const det=btn.closest('tr[data-detail-of]'); if(!det) return;
+  const tb=det.parentNode, key=det.dataset.detailOf;
+  const td=Array.from(tb.querySelectorAll(':scope > tr > td.sd-cell')).find(x=>x.dataset.sdKey===key);
+  if(td) sdToggle(td); else det.remove();
+}
+function _sdRestore(box){
+  const set=_sdOpen[box]; if(!set||!set.size) return;
+  document.querySelectorAll(`td.sd-cell[data-sd-box="${box}"]`).forEach(td=>{ if(set.has(td.dataset.sdKey)&&!_sdDetailRow(td)) _sdShow(td); });
+}
+async function _sdTrades(eng){
+  const c=_sdCache[eng]; if(c&&Date.now()-c.at<60000) return c.trades;
+  const d=await fetch(`/api/strategy_perf_all?trades=${encodeURIComponent(eng)}`).then(r=>r.json());
+  if(!d||!d.ok) throw new Error((d&&d.msg)||'오류');
+  _sdCache[eng]={at:Date.now(), trades:d.trades||[]};
+  return d.trades||[];
+}
+async function _sdShow(td){
+  const row=td.closest('tr'); if(!row) return;
+  const key=td.dataset.sdKey, eng=td.dataset.sdEng, place=td.dataset.sdPlace;
+  row.dataset.eng=key;                       // 표를 정렬해도 펼친 줄이 이 줄 바로 아래로(_applyTblSort)
+  let tr=_sdDetailRow(td);
+  if(!tr){ tr=document.createElement('tr'); tr.dataset.detailOf=key; tr.dataset.pin='1'; row.after(tr); }
+  const a=td.querySelector('.sd-arrow'); if(a) a.textContent='▾';
+  const span=row.children.length;
+  if(!tr.firstChild) tr.innerHTML=`<td colspan="${span}" style="background:#0b1220;padding:6px 10px;color:#94a3b8">${_sdEsc(eng)} 매매내역 불러오는 중…</td>`;
+  let list;
+  try{
+    if(place==='replay-local'){
+      const R=(_uni&&_uni.replay)||{}, [acc,mode]=(td.dataset.sdKey||'').split('|');
+      list=(R.trades||[]).filter(t=>_uniKeep(t)&&t['전략']===eng&&t['계좌']===acc&&(t['모드']||'tv')===mode).map(t=>({
+        place:'replay', account:t['계좌'], code:t['종목코드'], name:t['종목명'], buy_date:t['매수일'], buy_price:t['매수가'], qty:t['수량'],
+        sell_date:t['매도일'], sell_price:t['매도가'], pct:t['수익률%'], pnl:t['손익(원)'], status:t['청산사유'], score:t['점수']}));
+    } else {
+      const all=await _sdTrades(eng);
+      list=place?all.filter(t=>t.place===place):all;
+    }
+  }catch(e){ tr.innerHTML=`<td colspan="${span}" style="background:#0b1220;padding:6px 10px;color:#f87171">불러오기 실패: ${_sdEsc(e.message)}</td>`; return; }
+  if(!tr.isConnected) return;
+  list=list.slice().sort((x,y)=>String(y.buy_date||'').localeCompare(String(x.buy_date||'')));   // 최근 진입 먼저
+  const D=v=>v?String(v).replace(/^(\\d{4})(\\d{2})(\\d{2}).*$/,'$1-$2-$3'):'';
+  const N=v=>(v===''||v==null||isNaN(Number(v)))?'-':Number(v).toLocaleString();
+  const C=v=>(v===''||v==null||isNaN(Number(v)))?'#9ca3af':(Number(v)>=0?'#10b981':'#f87171');
+  const multi=new Set(list.map(t=>t.place)).size>1, hasScore=list.some(t=>t.score!=null&&t.score!=='');
+  const closed=list.filter(t=>t.pct!=null&&t.pct!==''&&t.status!=='보유중'&&t.status!=='보유중(평가)');
+  const win=closed.length?Math.round(closed.filter(t=>Number(t.pct)>0).length/closed.length*100):null;
+  const body=list.map(t=>`<tr>${multi?`<td style="white-space:nowrap">${_sdEsc((_chpPlaces||{})[t.place]||_SD_PLACE[t.place]||t.place)}${t.account?' <span style="color:#64748b">'+_sdEsc(t.account)+'</span>':''}</td>`:''}
+    <td>${_sdEsc(t.name||'')} <span style="color:#64748b">${_sdEsc(t.code||'')}</span></td>${hasScore?`<td class="r">${t.score==null||t.score===''?'-':Number(t.score).toFixed(2)}</td>`:''}
+    <td class="r">${D(t.buy_date)}</td><td class="r">${N(t.buy_price)}</td><td class="r">${N(t.qty)}</td>
+    <td class="r">${D(t.sell_date)||'-'}</td><td class="r">${t.sell_price===''||t.sell_price==null?'-':N(t.sell_price)}</td>
+    <td class="r" style="color:${C(t.pct)};font-weight:600" data-v="${t.pct==null?'':t.pct}">${t.pct==null||t.pct===''?'-':((Number(t.pct)>=0?'+':'')+Number(t.pct).toFixed(2)+'%')}</td>
+    <td class="r" style="color:${C(t.pnl)}">${t.pnl===''||t.pnl==null?'-':N(t.pnl)}</td>
+    <td style="color:${String(t.status||'').startsWith('보유중')?'#93c5fd':'#cbd5e1'}">${_sdEsc(t.status||'')}</td></tr>`).join('');
+  const nc=8+(multi?1:0)+(hasScore?1:0);
+  tr.innerHTML=`<td colspan="${span}" style="background:#0b1220;padding:6px 10px">
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;font-size:12px;color:#cbd5e1"><b>${_sdEsc(eng)}</b> 매매내역 ${list.length}건
+      ${closed.length?`<span style="color:#94a3b8">· 청산 ${closed.length}건 승률 ${win}%</span>`:''}
+      <span style="color:#64748b">최근 진입 먼저 · 수익률은 매매비용 뺀 값 · 머리글 클릭 = 정렬</span>
+      <button class="runbtn" style="padding:0 6px;margin-left:auto" onclick="sdClose(this)">접기</button></div>
+    <div style="max-height:360px;overflow:auto"><table style="font-size:12px;width:100%"><thead><tr>${multi?'<th>매매처</th>':''}<th>종목</th>${hasScore?'<th class="r">점수</th>':''}<th class="r">매수일</th><th class="r">매수가</th><th class="r">수량</th>
+      <th class="r">매도일</th><th class="r">매도가</th><th class="r">수익률</th><th class="r">손익(원)</th><th>상태·사유</th></tr></thead>
+      <tbody>${body||`<tr><td colspan="${nc}" style="color:#9ca3af;text-align:center">매매 없음</td></tr>`}</tbody></table></div></td>`;
+}
+
 function fillCheonok(ch){
   if(!ch)return;
   chPerfLoad();
@@ -4952,8 +5062,9 @@ function fillStopMonitor(elId, tsId, mon){
 
 function fillStratPerf(elId, perf){
   const rows=perf||[];
+  const place={'mock-stratperf':'kiwoom','kis-stratperf':'kis'}[elId]||'';
   setHtml(elId, rows.length?rows.map(r=>`<tr>
-    <td style="color:#cbd5e1;font-weight:500">${r.strategy||''}</td>
+    ${_sdCell(elId, r.strategy||'', r.strategy||'', place, _sdEsc(r.strategy||''), 'color:#cbd5e1;font-weight:500')}
     <td class="r">${r.closed_n||0}</td>
     <td class="r" style="font-weight:600">${r.win_pct!=null?r.win_pct+'%':'-'}</td>
     <td class="r ${clr(r.avg_pct)}" style="font-weight:600">${r.avg_pct!=null?pct(r.avg_pct):'-'}</td>
@@ -4961,6 +5072,7 @@ function fillStratPerf(elId, perf){
     <td class="r">${r.open_n||0}</td>
     <td class="r ${clr(r.unreal_pnl)}" style="font-weight:600">${fmt(r.unreal_pnl)}원</td></tr>`).join('')
     :'<tr><td colspan="7" style="color:#9ca3af;text-align:center">완료·보유 거래 없음</td></tr>');
+  _sdRestore(elId);
 }
 
 function fillMock(mock, kis){
@@ -5115,9 +5227,10 @@ function fillStrength(st){
   ` : '<div style="color:#9ca3af;font-size:13px">강도 기록 없음 &mdash; 다음 신호생성(18:30) 때 첫 데이터가 누적됩니다.</div>');
   const bs=st.by_strategy||[];
   setHtml('st-bystrat', bs.length?bs.map(r=>
-    `<tr><td style="font-weight:500">${r.strategy||''}</td><td class="r">${fmt(r.n)}</td>
+    `<tr>${_sdCell('st-bystrat', r.strategy||'', r.strategy||'', '', _sdEsc(r.strategy||''), 'font-weight:500')}<td class="r">${fmt(r.n)}</td>
      <td class="r" style="font-weight:600;color:#e2e8f0">${safe(r.avg_ic,'-')}</td><td class="r">${safe(r.avg_tv,'-')}</td></tr>`
   ).join(''):'<tr><td colspan="4" style="color:#9ca3af;text-align:center">데이터 없음</td></tr>');
+  _sdRestore('st-bystrat');   // [2026-12-08] 전략 클릭 → 모든 매매처의 매매내역
 
   const vt=st.virtual;
   setHtml('st-virtual', (vt&&vt.buckets&&vt.buckets.length)?
@@ -5180,7 +5293,7 @@ function fillAiPaper(ap){
       const td=s.top_day?`${s.top_day.slice(4,6)}/${s.top_day.slice(6,8)}`:'';
       const topCell=s.top_day?`<span style="${conc?'color:#fbbf24;font-weight:700':'color:#94a3b8'}">${conc?'⚠ ':''}${td} · ${s.top_day_n}건 · ${s.top_day_share}%</span>`:'-';
       return `<tr>
-      <td style="color:#cbd5e1;font-weight:500">${s.strategy||''}</td>
+      ${_sdCell('ap-bystrat', k+'|'+(s.strategy||''), s.strategy||'', k, _sdEsc(s.strategy||''), 'color:#cbd5e1;font-weight:500')}
       <td class="r">${s.n}</td>
       <td class="r" style="font-weight:600">${s.win_pct!=null?s.win_pct+'%':'-'}</td>
       <td class="r ${clr(s.avg_net)}" style="font-weight:600">${pct(s.avg_net)}</td>
@@ -5195,6 +5308,7 @@ function fillAiPaper(ap){
       <div style="font-size:11px;color:#64748b;margin-top:8px">⚠ = 하루 진입분이 손익의 절반 이상 — 평균보다 중앙값·그날 제외 평균을 보세요 (§44)</div></div>`;
   }).join('');
   setHtml('ap-bystrat', bsHtml||'완료 거래 없음');
+  _sdRestore('ap-bystrat');
 
   // [§95] 5분마다 다시 그려도 펼친 상태·정렬을 유지(정렬은 _tblReapply)
   const _apOpen=new Set(Array.from(document.querySelectorAll('#ap-trades details[open]')).map(x=>x.dataset.k));
@@ -5413,7 +5527,7 @@ function uniReplay(){
     setHtml('uni-chart',''); setHtml('uni-strat',''); setHtml('uni-rep-meta',''); return;
   }
   const SEL=R.selection||'거래대금 순(강도 v2·개선 AI 미사용)';
-  const VN={v1:'강도 v1',v2:'강도 v2',ai:'개선 AI'};
+  const VN={v1:'강도 v1',v2:'강도 v2',ai:'개선 AI',ens:'v2+AI 평균'};
   const pc=x=>Array.isArray(x)&&x[1]?Math.round(x[0]/x[1]*100)+'%':'-';
   let cov=R.coverage||{}; if(cov.all) cov=Object.fromEntries(Object.entries(cov.all).map(([v,c])=>[v,[(c['코스닥']||[0,0])[0]+(c['코스피']||[0,0])[0],(c['코스닥']||[0,0])[1]+(c['코스피']||[0,0])[1]]]));
   const covTxt=Object.entries(cov).filter(([v,c])=>Array.isArray(c)).map(([v,c])=>`${VN[v]||v} ${pc(c)}`).join(' · ');
@@ -5467,9 +5581,10 @@ function uniReplayDraw(){
   }).join(''));
   const B=(R.by_strategy||[]).filter(r=>_uniKeep(r)&&(!fs||(r['모드']?r['모드']===fs:r['선정']===ML[fs])));   // 예전 결과엔 '모드' 없음 → 라벨로
   setHtml('uni-strat',B.length?`<table><thead><tr><th>계좌</th><th>선정</th><th>전략</th><th class="r">매매</th><th class="r">승률%</th><th class="r">평균수익%</th><th class="r">손익합(원)</th></tr></thead><tbody>`+
-    B.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td style="font-size:11px;color:#fbbf24">${_uniEsc(r['선정']||'')}</td><td>${_uniEsc(r['전략'])}</td><td class="r">${r['매매']}</td><td class="r">${_uniN(r['승률%'])}</td>
+    B.map(r=>`<tr><td>${_uniEsc(r['계좌'])}</td><td style="font-size:11px;color:#fbbf24">${_uniEsc(r['선정']||'')}</td>${_sdCell('uni-strat', r['계좌']+'|'+(r['모드']||Object.keys(ML).find(m=>ML[m]===r['선정'])||'tv')+'|'+r['전략'], r['전략'], 'replay-local', _uniEsc(r['전략']))}<td class="r">${r['매매']}</td><td class="r">${_uniN(r['승률%'])}</td>
       <td class="r" style="${_uniC(r['평균수익%'])}">${_uniN(r['평균수익%'],2)}</td><td class="r" style="${_uniC(r['손익합(원)'])}">${Number(r['손익합(원)']||0).toLocaleString()}</td></tr>`).join('')+'</tbody></table>'
     :'<div style="color:#8b949e;font-size:12px">매매 없음</div>');
+  _sdRestore('uni-strat');   // [2026-12-08] 전략 클릭 → 그 계좌·선정 방식의 재현 매매내역
   const tr=(R.trades||[]).filter(_uniKeep);
   const fill=(id,lab,vals)=>{ const el=document.getElementById(id); if(!el) return; const cur=el.value;
     el.innerHTML=`<option value="">${lab} 전체</option>`+vals.map(v=>`<option value="${_uniEsc(v)}">${_uniEsc(v)}</option>`).join(''); el.value=vals.includes(cur)?cur:''; };
@@ -6179,6 +6294,32 @@ const SORTABLE_TBODIES = [
   'dl-files',                       // 데이터+로그: 파일 목록
 ];
 const DYN_SORT_TBODIES = ['ap-trades-ai','ap-trades-strength','pbt-res-rows','ch-perf','uni-trades-rows'];   // [§95] 나중에 그려지는 표(정렬만) · [§98] 천억이 전략별 성과
+// [2026-12-08] 위 목록에 없는 표도 **모두** 머리글 클릭 정렬(재현 요약·전략별·AI 기록·장중 지수·매매내역 펼침 표 …).
+//   제외: 줄에 입력칸·선택칸이 있는 표(전략 순서·설정 편집 — 줄 순서가 곧 값) · <table data-nosort> · 머리글(thead) 없는 표.
+//   id 없는 표는 '가장 가까운 id 있는 상자 + 그 안의 몇 번째 표'로 이름을 붙여, 다시 그려져도 정렬을 다시 건다.
+function _tbSortable(tb){
+  if(!tb||tb.tagName!=='TBODY') return false;
+  if(tb.id&&(SORTABLE_TBODIES.includes(tb.id)||DYN_SORT_TBODIES.includes(tb.id))) return true;
+  const tbl=tb.parentNode;
+  if(!tbl||tbl.tagName!=='TABLE'||tbl.hasAttribute('data-nosort')||!tbl.tHead) return false;
+  return !tb.querySelector('input,select,textarea');
+}
+function _tbId(tb){
+  if(tb.id) return tb.id;
+  const tbl=tb.parentNode, host=tbl.parentNode&&tbl.parentNode.closest?tbl.parentNode.closest('[id]'):null;
+  const k=Array.prototype.indexOf.call((host||document).querySelectorAll('table'), tbl);
+  tb.id=`autosort-${host?host.id:'doc'}-${k}`;
+  return tb.id;
+}
+function _tbFind(id){
+  let tb=document.getElementById(id);
+  if(tb||!id.startsWith('autosort-')) return tb;
+  const j=id.lastIndexOf('-'), hid=id.slice(9,j), k=Number(id.slice(j+1));
+  const host=hid==='doc'?document:document.getElementById(hid); if(!host) return null;
+  const tbl=host.querySelectorAll('table')[k]; tb=tbl&&tbl.tBodies[0];
+  if(!tb||tb.id) return null;
+  tb.id=id; return tb;
+}
 const _tblSort = {};      // tbodyId -> {idx, asc}
 const _tblFilter = {};    // tbodyId -> 소문자 검색어
 let _tblSorting = false;
@@ -6196,7 +6337,7 @@ function _cellKey(td){
 
 function _applyTblSort(id){
   const st=_tblSort[id]; if(!st) return;
-  const tb=document.getElementById(id); if(!tb) return;
+  const tb=_tbFind(id); if(!tb) return;
   const rows=Array.from(tb.children).filter(r=>r.tagName==='TR'&&r.children.length>st.idx&&!r.dataset.pin);
   if(rows.length<2) return;   // '데이터 없음' 안내행(colspan)은 자동 제외됨
   const orig=rows.slice();
@@ -6231,18 +6372,19 @@ function _markTblHeaders(tbl,id){
     const want=(st&&st.idx===i)?(st.asc?' ▲':' ▼'):'';
     if(!m&&!want) return;
     if(!m){ m=document.createElement('span'); m.className='sort-mark'; th.appendChild(m); }
-    m.textContent=want;
+    if(m.textContent!==want) m.textContent=want;   // 같은 글자를 다시 쓰면 변이 감시가 또 돈다
   });
 }
 
 function _tblClick(th){
-  const tbl=th.closest('table'); const tb=tbl?tbl.querySelector('tbody'):null;
-  if(!tb||!(SORTABLE_TBODIES.includes(tb.id)||DYN_SORT_TBODIES.includes(tb.id))) return;
+  const tbl=th.closest('table'); const tb=tbl?tbl.tBodies[0]:null;
+  if(!_tbSortable(tb)) return;
+  const id=_tbId(tb);
   const i=Array.prototype.indexOf.call(th.parentNode.children, th);
-  const cur=_tblSort[tb.id];
-  _tblSort[tb.id]=(cur&&cur.idx===i)?{idx:i,asc:!cur.asc}:{idx:i,asc:true};
-  _markTblHeaders(tbl,tb.id);
-  _applyTblSort(tb.id);
+  const cur=_tblSort[id];
+  _tblSort[id]=(cur&&cur.idx===i)?{idx:i,asc:!cur.asc}:{idx:i,asc:true};
+  _markTblHeaders(tbl,id);
+  _applyTblSort(id);
 }
 // 한 곳에서 받는다(위임) — 나중에 그려지는 표도 따로 배선할 필요 없음. 머리글 안 링크·버튼·입력은 그대로 둔다.
 document.addEventListener('click',e=>{
@@ -6252,9 +6394,33 @@ document.addEventListener('click',e=>{
 });
 // 표를 새로 그린 뒤 정렬·표시를 다시 건다(나중에 그려지는 표용)
 function _tblReapply(ids){
-  ids.forEach(id=>{ const tb=document.getElementById(id); if(!tb||!_tblSort[id]) return;
+  ids.forEach(id=>{ const tb=_tbFind(id); if(!tb||!_tblSort[id]) return;
     _markTblHeaders(tb.closest('table'),id); _applyTblSort(id); });
 }
+// [2026-12-08] 어느 표든 다시 그려지면(5분 자동 갱신·필터·펼침) 걸어 둔 정렬을 다시 건다 + 새 표 머리글에 손가락 커서·안내.
+//   변이가 몰려도 한 번만(80ms 모아서). 정렬·표시는 바뀐 게 없으면 DOM 을 건드리지 않으므로 감시가 다시 돌지 않는다.
+function _tblHints(){
+  document.querySelectorAll('table').forEach(tbl=>{
+    const th0=tbl.tHead&&tbl.tHead.querySelector('th'); if(!th0||th0.dataset.sh) return;
+    if(!_tbSortable(tbl.tBodies[0])) return;
+    tbl.tHead.querySelectorAll('th').forEach(th=>{ th.dataset.sh='1'; th.style.cursor='pointer';
+      const hint='클릭: 오름차순 정렬 (한 번 더: 내림차순)';
+      if(!(th.title||'').includes(hint)) th.title=(th.title?th.title+' · ':'')+hint; });
+  });
+}
+let _tblObsT=null;
+function _tblWatchAll(){
+  if(!window.MutationObserver||!document.body) return;
+  new MutationObserver(()=>{
+    if(_tblSorting||_tblObsT) return;
+    _tblObsT=setTimeout(()=>{ _tblObsT=null;
+      Object.keys(_tblSort).forEach(id=>{ const tb=_tbFind(id); if(!tb) return; _markTblHeaders(tb.closest('table'),id); _applyTblSort(id); });
+      _tblHints();
+    },80);
+  }).observe(document.body,{childList:true,subtree:true});
+  _tblHints();
+}
+if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',_tblWatchAll); else _tblWatchAll();
 
 // ── 필터: 표 위 검색창으로 행 숨기기(정렬과 독립적으로 동작) ──
 function _applyTblFilter(id){
