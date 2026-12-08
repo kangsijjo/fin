@@ -198,9 +198,10 @@ def _avgq(raw, win, ref, ref_c):
             + np.interp(np.asarray(win, float), np.asarray(ref_c, float), uc)) / 2
 
 
-def fit(T, feats=None):
+def fit(T, feats=None, y_col="y_rank", win_col="net_pct", weight_fn=None):
     """학습표 → (Ensemble, meta) 또는 (None, 이유). meta: feats·engines·n·ref(전략별 회귀 예측 분위)·
-    [§97] ref_c(분류 확률 분위)·ref_a(두 분위 평균의 분위 → 최종 0~10)·importance."""
+    [§97] ref_c(분류 확률 분위)·ref_a(두 분위 평균의 분위 → 최종 0~10)·importance.
+    [2026-12-08] y_col(회귀 목표 열)·win_col(분류 '이익' 판정 열)·weight_fn(표본 가중) — ai_experiment 비교용, 기본값은 지금 그대로."""
     import xgboost as xgb
     feats = feats or feature_list()
     if T is None or len(T) == 0:
@@ -212,8 +213,8 @@ def fit(T, feats=None):
         return None, f"학습 매매 {len(T)}건 < {MIN_TOTAL_N}"
     Tt = _cap(T)
     Xt = _design(Tt, feats, engines)
-    y, w = Tt["y_rank"].to_numpy(float), _weights(Tt)
-    yc = (Tt["net_pct"].to_numpy(float) > 0).astype(int)
+    y, w = Tt[y_col].to_numpy(float), (weight_fn or _weights)(Tt)
+    yc = (Tt[win_col].to_numpy(float) > 0).astype(int)
     ms, cs = [], []
     for sd in SEEDS:
         r = xgb.XGBRegressor(**dict(PARAMS, random_state=sd))
