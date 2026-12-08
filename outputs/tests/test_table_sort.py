@@ -50,3 +50,26 @@ def test_sort_values_and_markers():
     assert "m.className='sort-mark'" in h, "▲▼ 는 span 으로 — 머리글 안 설명(마우스오버)을 지우지 않음"
     assert "delete _tblSort['pbt-res-rows']" in h, "다른 계산을 열면 정렬 초기화(열 구성이 다를 수 있음)"
     assert "data-k=\"${k}\" ${_apOpen.has(k)?'open':''}" in h, "다시 그려도 펼친 상태 유지"
+
+
+def test_every_table_sortable_except_editors():
+    """[2026-12-08] 목록에 없는 표도 모두 머리글 클릭 정렬 — 입력칸 있는 편집 표·data-nosort·머리글 없는 표만 제외."""
+    h = _html()
+    assert "function _tbSortable(tb)" in h and "return !tb.querySelector('input,select,textarea');" in h
+    assert "if(!_tbSortable(tb)) return;" in h and "const id=_tbId(tb);" in h, "클릭한 표가 어떤 표든 정렬"
+    assert "tb.id=`autosort-${host?host.id:'doc'}-${k}`;" in h and "function _tbFind(id)" in h, \
+        "id 없는 표(재현 요약·펼친 매매내역 등)도 다시 그려진 뒤 같은 표를 찾아 정렬을 다시 건다"
+    assert ".observe(document.body,{childList:true,subtree:true});" in h and "if(m.textContent!==want)" in h, \
+        "다시 그려지면 정렬 재적용 — 바뀐 게 없으면 DOM 을 건드리지 않아 감시가 무한히 돌지 않음"
+
+
+def test_strategy_rows_expand_to_trades():
+    """[2026-12-08] 전략 줄 클릭 → 매매내역 펼침(천억이 탭과 같은 모양): 모의계좌 2곳 · 강도 요약 · AI/강도 가상 · 재현."""
+    h = _html()
+    assert "function sdToggle(td)" in h and "function _sdRestore(box)" in h and "/api/strategy_perf_all?trades=" in h
+    assert "const place={'mock-stratperf':'kiwoom','kis-stratperf':'kis'}[elId]||'';" in h, "모의계좌는 그 계좌 매매만"
+    for box in ("st-bystrat", "ap-bystrat", "uni-strat"):
+        assert f"_sdCell('{box}'" in h and f"_sdRestore('{box}')" in h, box
+    assert "_sdRestore(elId);" in h, "5분마다 다시 그려도 펼친 줄은 다시 펼침"
+    assert "'replay-local'" in h, "재현은 이미 받은 재현 결과에서(계좌·선정 방식 그대로)"
+    assert "row.dataset.eng=key;" in h, "정렬해도 펼친 줄이 그 전략 바로 아래로"
