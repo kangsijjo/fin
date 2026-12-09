@@ -805,10 +805,13 @@ def _attach_realized_pnl(combined, sell_px_mode="close"):
         return combined
 
 
-def _signal_strength_index(account_prefix):
-    """signal_strength_log.csv → {(code, strategy): [(signal_date, score_ic)] 정렬}.
+def _signal_strength_index(account_prefix, acct=None):
+    """signal_strength_log.csv → {(code, strategy): [(signal_date, 점수)] 정렬}.
 
-    account_prefix: 'kiwoom' | 'kis' (강도로그 account 열이 'kiwoom_안C'/'KIS_안D')."""
+    account_prefix: 'kiwoom' | 'kis' | 'real_kiwoom' (강도로그 account 열이 'kiwoom_안C'/'KIS_안D'/'real_kiwoom').
+    [§111 2026-12-09] acct(live_config 계좌)를 주면 **트레이더가 실제로 매수 판정에 쓰는 점수**로 — 전략마다 설정한 방식
+    (v2 → score_v2, 없으면 v1 / AI → score_ai / v1 → score_ic). 종전엔 늘 score_ic(옛 v1 강도)를 보여 줘서
+    '기준 4 인데 3.54 를 샀다'처럼 보였다(실제 판정은 v2 6.02). 방식은 지금 설정 기준(예전 매매는 그때 설정과 다를 수 있음)."""
     idx = {}
     path = BASE / "db" / "signal_strength_log.csv"
     if not path.exists():
@@ -820,6 +823,18 @@ def _signal_strength_index(account_prefix):
         df["code"] = df["code"].astype(str).str.zfill(6)
         df["signal_date"] = df["signal_date"].astype(str).str.replace("-", "", regex=False)
         df["score_ic"] = pd.to_numeric(df["score_ic"], errors="coerce")
+        if acct:
+            try:
+                import live_config as LC
+                A = LC.account(acct)
+                ver = df["strategy"].astype(str).map(lambda st: A["score_by"].get(st, A.get("strength_version", "v2")))
+                if "score_v2" in df.columns:
+                    _v2 = pd.to_numeric(df["score_v2"], errors="coerce")
+                    df["score_ic"] = df["score_ic"].where(~((ver == "v2") & _v2.notna()), _v2)
+                _ai = pd.to_numeric(df["score_ai"], errors="coerce") if "score_ai" in df.columns else float("nan")
+                df["score_ic"] = df["score_ic"].where(ver != "ai", _ai)
+            except Exception:
+                pass
         for _, r in df.iterrows():
             if pd.isna(r["score_ic"]):
                 continue
@@ -1093,7 +1108,7 @@ def get_kiwoom_mock(date_from="", date_to="", base_dir=None, acct="kiwoom", sidx
             except Exception:
                 pass
             out["strategy_perf"] = _strategy_perf(combined, out["positions"])   # 전략별 실현+미실현
-            _sidx = _signal_strength_index(sidx_prefix)
+            _sidx = _signal_strength_index(sidx_prefix, acct)          # [§111] 매수 판정에 쓴 점수(전략별 방식)
             out["trades"] = _round_trip_trades(combined, _sidx)   # 라운드트립 매매내역(한 줄)
             out["trade_total"] = len(out["trades"])
             for p in out["positions"]:   # 보유 포지션 강도 부착
@@ -1259,7 +1274,7 @@ def get_kis_mock(date_from="", date_to=""):
             out["order_total"] = int(len(combined))
             out["orders"] = combined.tail(500).to_dict("records")
             out["strategy_perf"] = _strategy_perf(combined, out.get("positions", []))   # 전략별 실현+미실현
-            _sidx = _signal_strength_index("kis")
+            _sidx = _signal_strength_index("kis", "kis")              # [§111] 매수 판정에 쓴 점수
             out["trades"] = _round_trip_trades(combined, _sidx)   # 라운드트립 매매내역(한 줄)
             out["trade_total"] = len(out["trades"])
             for p in out.get("positions", []):   # 보유 포지션 강도 부착
@@ -4274,7 +4289,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="section">
     <h2>키움 보유 포지션</h2>
     <table><thead><tr>
-      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r">강도</th><th class="r">&#xC218;&#xB7C9;</th>
+      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th><th class="r">&#xC218;&#xB7C9;</th>
       <th class="r">&#xD3C9;&#xADE0;&#xB2E8;&#xAC00;</th><th class="r">&#xD604;&#xC7AC;&#xAC00;</th><th class="r">&#xD3C9;&#xAC00;&#xAE08;&#xC561;</th><th class="r" title="수익금(손해금) − 매매비용(매수·매도 수수료 + 거래세)">손익(원·비용 차감)</th><th class="r">손익률</th><th class="r">진입일</th>
     </tr></thead>
     <tbody id="mock-pos"><tr><td colspan="10" style="color:#8b949e;text-align:center">&#xBCF4;&#xC720; &#xD3EC;&#xC9C0;&#xC158; &#xC5C6;&#xC74C;</td></tr></tbody>
@@ -4283,7 +4298,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="section">
     <h2>키움 매매내역 <span id="mock-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
     <table><thead><tr>
-      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r">강도</th>
+      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
       <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
     </tr></thead>
     <tbody id="mock-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
@@ -4310,7 +4325,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="section">
     <h2>KIS 보유 포지션</h2>
     <table><thead><tr>
-      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r">강도</th><th class="r">&#xC218;&#xB7C9;</th>
+      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th><th class="r">&#xC218;&#xB7C9;</th>
       <th class="r">&#xD3C9;&#xADE0;&#xB2E8;&#xAC00;</th><th class="r">&#xD604;&#xC7AC;&#xAC00;</th><th class="r">&#xD3C9;&#xAC00;&#xAE08;&#xC561;</th><th class="r" title="수익금(손해금) − 매매비용(매수·매도 수수료 + 거래세)">손익(원·비용 차감)</th><th class="r">손익률</th><th class="r">진입일</th>
     </tr></thead>
     <tbody id="kis-pos"><tr><td colspan="10" style="color:#8b949e;text-align:center">&#xBCF4;&#xC720; &#xD3EC;&#xC9C0;&#xC158; &#xC5C6;&#xC74C;</td></tr></tbody>
@@ -4327,7 +4342,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="section">
     <h2>KIS 매매내역 <span id="kis-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
     <table><thead><tr>
-      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r">강도</th>
+      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
       <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
     </tr></thead>
     <tbody id="kis-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
@@ -4380,7 +4395,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="section">
     <h2>본계좌 매매내역 <span id="real-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
     <table><thead><tr>
-      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r">강도</th>
+      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
       <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
     </tr></thead>
     <tbody id="real-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
