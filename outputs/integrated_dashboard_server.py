@@ -2463,6 +2463,9 @@ _RUN_TASKS = {
     # [§109] 본계좌 수동 매수·매도 — 09:00·15:21 자동 실행이 실패했을 때 되살리기용(모의 '키움 매수/매도'와 같은 명령, 본계좌 프로필)
     "real_buy":      [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "buy"],
     "real_sell":     [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "sell"],
+    # [§110] 매매 예고 텔레그램(주문 없음) — 평소엔 작업 스케줄러가 15:10·19:00 자동. 시간이 안 맞으면 스크립트가 이유를 남기고 끝냄
+    "trade_plan_evening":  [_VENV_PYTHON, str(BASE / "trade_plan.py"), "evening"],
+    "trade_plan_preclose": [_VENV_PYTHON, str(BASE / "trade_plan.py"), "preclose"],
     "kis_signal":    [_VENV_PYTHON, str(BASE / "kis_live_signal.py")],
     "kis_daily":     [_VENV_PYTHON, str(BASE / "kis_trader.py"), "daily"],
     "kis_status":    [_VENV_PYTHON, str(BASE / "kis_trader.py"), "status"],
@@ -4780,6 +4783,8 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 현재가 +2% 지정가. 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매도 — 15:21 자동 매도가 실패했을 때. 만기·손절·급락 대상만 시장가(오늘 판 종목은 다시 안 팜, 프로그램이 산 종목만). 거래일 09:25~15:00 에만. 모드가 실주문이면 실제 돈" onclick="realRunTask('real_sell','본계좌 매도')">본계좌 매도</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="본계좌 잔고 조회(주문 없음) — 본계좌 탭 [본계좌 잔고 조회]와 같음" onclick="realRunTask('real_status','본계좌 잔고',5000)">본계좌 잔고</button>
+        <button class="runbtn" style="border-color:#38bdf8" title="[§110] 내일 아침 매매 예고 → 텔레그램(주문 없음) — 본계좌·키움 모의·KIS 모의 각자 지금 잔고·빈 칸·점수 순으로 내일 09:00 에 살 종목(+KIS 09:01 손절 매도). 평소엔 거래일 19:00 자동 · 16:00 뒤에만" onclick="runTask('trade_plan_evening','내일 매매 예고')">내일 매매 예고</button>
+        <button class="runbtn" style="border-color:#38bdf8" title="[§110] 마감 전 매매 예고 → 텔레그램(주문 없음) — ① 오늘 15:21 매도(만기·손절·급락)·빈 칸 보조 매수 ② 내일 살 예비 후보(장중 기준). 평소엔 거래일 15:10 자동 · 09:00~15:17 에만" onclick="runTask('trade_plan_preclose','마감 전 매매 예고')">마감 전 예고</button>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
         <span style="color:#8b949e;font-size:12px;min-width:72px">AI·분석·장중</span>

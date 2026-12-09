@@ -11,6 +11,9 @@ intraday_preview.py — 장중 '예비 후보' 미리보기 (정보용, 2026-06-
 
 출력: db/kiwoom/intraday_preview.json  → 대시보드 장중시황 탭이 읽어 '잠정 후보'로 표시.
 실행: python intraday_preview.py   (장중 매시간 스케줄)
+[§110 2026-12-09] --accounts kiwoom,kiwoom_real,kis --out <파일>: 계좌마다(본계좌·KIS 모의도) 잠정 후보 — 마감 전 매매 예고
+  (trade_plan.py preclose)가 쓴다. 결과 "accounts": {계좌: {items, counts, skipped}} (기존 items/counts 는 키움 모의 그대로).
+  ※ 외국인·기관 수급이 필요한 전략(…for3d 등)은 장중엔 오늘 수급이 없어(0) 후보가 거의 안 나온다.
 """
 import os, sys, json
 from datetime import datetime
@@ -59,7 +62,32 @@ def _provisional_today(df):
     return raw[raw["close"] > 0].copy()
 
 
-def main():
+def _account_groups(acct, df, last_date, all_dates, name_cache, mkt_dict, kiwoom_groups=None):
+    """[§110] 계좌 설정(live_config) 전략으로 잠정 신호 — live_signal / kis_live_signal 과 같은 감지기."""
+    import engine_signals as ES
+    if acct == "kis":
+        from kis_live_signal import detect_h52w_for3d_mkt, detect_for_high20_mkt, detect_gc_for3d
+        known = {"h52w_for3d_mkt": detect_h52w_for3d_mkt, "for_high20_mkt": detect_for_high20_mkt,
+                 "gc_for3d": detect_gc_for3d}
+    else:
+        known = {"high_500d_filt": lambda d, ld, ad, nc: detect_high_500d_filt(d, ld, ad, nc, mkt_dict),
+                 "high_52w_filt": lambda d, ld, ad, nc: detect_high_52w_filt(d, ld, ad, nc, mkt_dict),
+                 "rsi_reversal": detect_rsi_reversal, "rsi_vol": detect_rsi_vol}
+        for ln, rows in (kiwoom_groups or []):          # 본계좌: 모의에서 이미 계산한 전략은 그 행 그대로(live_signal 과 같음)
+            known[ln] = (lambda rs: (lambda *a, **k: [dict(r) for r in rs]))(rows)
+    return ES.run_configured(acct, df, str(last_date), [str(x) for x in all_dates], name_cache,
+                             known, is_excluded, _offset_date)
+
+
+def _items(groups):
+    return [{"code": str(s.get("code", "")).zfill(6), "name": s.get("name", ""), "strategy": strat,
+             "price": s.get("entry_price_close", 0)} for strat, sigs in groups for s in sigs]
+
+
+def main(accounts=("kiwoom",), out=None):
+    global OUT
+    if out:
+        OUT = out
     df = load_macro_daily()
     df["date"] = df["date"].astype(str)
     df["code"] = df["code"].astype(str).str.zfill(6)
@@ -92,19 +120,20 @@ def main():
     groups, _skipped = ES.run_configured("kiwoom", df, str(last_date), [str(x) for x in all_dates], name_cache,
                                          known, is_excluded, _offset_date)
 
-    items = []
-    for strat, sigs in groups:
-        for s in sigs:
-            items.append({
-                "code": str(s.get("code", "")).zfill(6),
-                "name": s.get("name", ""),
-                "strategy": strat,
-                "price": s.get("entry_price_close", 0),  # 잠정 현재가(=장중 종가 대용)
-            })
+    items = _items(groups)                           # price = 잠정 현재가(=장중 종가 대용)
     result["as_of"] = today
     result["items"] = items
     result["counts"] = {strat: len(sigs) for strat, sigs in groups}
     result["skipped"] = [{"strategy": n, "why": w} for n, w in _skipped]
+    result["accounts"] = {"kiwoom": {"items": items, "counts": result["counts"], "skipped": result["skipped"]}}
+    for acct in [a for a in accounts if a != "kiwoom"]:   # [§110] 본계좌·KIS 모의
+        try:
+            g, sk = _account_groups(acct, df, last_date, all_dates, name_cache, mkt_dict, kiwoom_groups=groups)
+            result["accounts"][acct] = {"items": _items(g), "counts": {k: len(v) for k, v in g},
+                                        "skipped": [{"strategy": n, "why": w} for n, w in sk]}
+        except Exception as e:
+            result["accounts"][acct] = {"items": [], "counts": {}, "skipped": [],
+                                        "error": f"{type(e).__name__}: {str(e)[:150]}"}
     _write(result)
     print(f"[preview] 잠정 후보 {len(items)}건 ("
           + " / ".join(f"{k} {v}" for k, v in result["counts"].items()) + f") → {OUT}")
@@ -120,4 +149,9 @@ def _write(result):
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    _ap = argparse.ArgumentParser()
+    _ap.add_argument("--accounts", default="kiwoom", help="쉼표 — kiwoom,kiwoom_real,kis")
+    _ap.add_argument("--out", default=None, help="결과 파일(기본 db/kiwoom/intraday_preview.json)")
+    _a = _ap.parse_args()
+    main(accounts=tuple(x.strip() for x in _a.accounts.split(",") if x.strip()) or ("kiwoom",), out=_a.out)

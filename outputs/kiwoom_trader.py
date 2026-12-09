@@ -293,6 +293,19 @@ def _pool_order(cands, strength):
 
 
 
+# ── [§110 2026-12-09] 매매 예고(plan) — 주문 없이 '이번에 무엇을 사고팔지'만 계산 ─────────────────────────────
+#   PLAN = "next": 저녁(18:30 신호 뒤) — 내일 09:00 매수 예정(오늘 신호·오늘 주문 기록 무시·지금 잔고·빈 칸)
+#   PLAN = "close": 마감 전(15:10) — 오늘 15:21 매도(만기·손절·급락) + 빈 칸 보조 매수 예정
+#   cmd_buy 의 드라이런 갈래를 그대로 써서 라이브와 같은 고르기(칸·점수 순·기준·예산). 주문·원장·전송 기록·후보수 기록 안 씀.
+PLAN = None
+_PLAN = {"buys": [], "sells": [], "notes": [], "short": [], "info": {}}
+
+
+def _plan_note(msg):
+    if PLAN:
+        _PLAN["notes"].append(str(msg))
+
+
 def _strength_gate(strat, sc):
     """주문 직전 강도 게이트 → (통과여부, 사유). 면제 전략은 강도와 무관하게 통과(kis_trader 와 동일 규약)."""
     w = "AI 점수" if _ver(strat) == "ai" else "강도"     # [§96.7·96.9] 그 전략이 개선 AI 면 표기
@@ -975,10 +988,15 @@ def todays_signals():
     s["signal_date"] = s["signal_date"].str.replace("-", "", regex=False)
     target = target_raw.replace("-", "")
     today_raw = datetime.today().strftime("%Y%m%d")
-    if target_raw == today_raw:
+    if PLAN == "next":                     # [§110] 저녁 예고 — 내일 아침이 쓸 '오늘 신호'(오늘 일봉·18:30 신호가 있어야)
+        if target_raw != today_raw:
+            _plan_note(f"오늘 일봉·신호가 아직 없음(최신 {target_raw}) — 16:05 수집·18:30 신호 확인")
+            return []
+    elif target_raw == today_raw:
         return []
     print(f"[buy] 신호 기준일: {target}")
     if not _signals_fresh(target_raw, LABEL):
+        _plan_note("신호 신선도 검사에서 막힘(유니버스 지연)")
         return []
     return s[s["signal_date"] == target].to_dict("records")
 
@@ -1039,6 +1057,8 @@ def _gate_check(n_pass: int, n_signals: int) -> bool:
               + ("— 신규매수 생략" if GATE_ENFORCE else "— 기록만(차단 안 함)"))
     else:
         print(f"[gate][{mode}] 오늘 강도통과 후보 {n_pass}건 ≥ 기준 {GATE_MIN_CANDIDATES}건 — 통과")
+    if PLAN:                               # [§110] 예고는 기록하지 않음(실제 매매 날의 기록만 남게)
+        return (not blocked) if GATE_ENFORCE else True
     try:
         import csv as _csv
         new = not os.path.exists(GATE_LOG) or os.path.getsize(GATE_LOG) == 0
@@ -1132,12 +1152,15 @@ def cmd_buy():
     #   매도·만기청산·손절은 이 게이트를 타지 않는다.
     if REAL:
         if not _real_buy_allowed():
+            _plan_note("신규 매수 정지 상태(손실 한도·수동 정지·전체 정지 등) — 매수 없음")
             return
     elif kill_switch.buy_blocked(LABEL):
+        _plan_note("신규 매수 정지 상태(전체 정지 스위치) — 매수 없음")
         return      # 매수만 건너뜀 — 익절 지정가·잔고 스냅샷·완료 마커는 그대로(2026-11-20)
     sigs = todays_signals()
     if not sigs:
         print("[buy] 오늘 신호 없음 — 종료")
+        _plan_note("매수할 신호 없음")
         return
     if SKIP_LIMITUP:                              # [§91] 전략별 '상한가 마감 신호 제외'
         import signal_filters as _SF
@@ -1161,7 +1184,7 @@ def cmd_buy():
             pass
         return
 
-    already = today_ordered_codes("buy")
+    already = set() if PLAN == "next" else today_ordered_codes("buy")   # [§110] 내일 예고엔 오늘 주문 기록이 무관
     dep = get_deposit(api)
     if REAL:
         if "__unreadable__" in already:
@@ -1235,8 +1258,13 @@ def cmd_buy():
         print(f"  전략별 슬롯: "
               + " / ".join(f"{k}={slot_used[k]}/{STRATEGY_MAX_SLOTS[k]}"
                            for k in STRATEGY_PRIORITY))
+    if PLAN:
+        _PLAN["info"].update(n_signals=len(sigs), held=len(held), avail=int(total_avail), deposit=int(dep),
+                             slot_mode=SLOT_MODE, max_hold=int(MAX_CONCURRENT) if SLOT_MODE == "pool" or REAL else None,
+                             slots={k: f"{slot_used[k]}/{STRATEGY_MAX_SLOTS[k]}" for k in STRATEGY_PRIORITY})
     if total_avail <= 0:
         print("[buy] 모든 슬롯 가득 — 주문 없음")
+        _plan_note("빈 칸 없음 — 매수 없음")
         return
 
     # ── 거래대금 랭킹 맵 ─────────────────────────────────────────────────────
@@ -1384,8 +1412,13 @@ def cmd_buy():
             print(f"    [verify] {code} {name} — {_why} / "
                   f"잔여 {remaining_dep:,.0f} ≥ 주문 {_need:,.0f} → 주문 실행" + (f" ({_lim_msg})" if _lim_msg else ""))
 
-            if DRY:   # [§96] 본계좌 드라이런 — 주문·원장 변경 없이 '냈을 주문'만 기록(칸·예산은 실제처럼 차감해 다음 후보 계산)
-                _dry_record("buy", code, name, strat, qty, px, f"{_why} · {_lim_msg}")
+            if DRY or PLAN:   # [§96] 본계좌 드라이런 · [§110] 예고 — 주문·원장 변경 없이 '냈을 주문'만(칸·예산은 실제처럼 차감)
+                if PLAN:
+                    _PLAN["buys"].append({"code": code, "name": name, "strategy": strat, "score": _sc, "why": _why,
+                                          "qty": int(qty), "price": float(px), "amount": float(_need),
+                                          "ref": _lim_msg or f"신호 종가 {close:,.0f}"})
+                else:
+                    _dry_record("buy", code, name, strat, qty, px, f"{_why} · {_lim_msg}")
                 spent[strat] = spent.get(strat, 0) + _need
                 remaining_dep -= _need
                 n_placed += 1
@@ -1445,6 +1478,10 @@ def cmd_buy():
             time.sleep(0.5)   # 주문 간 간격 — 연속 발사 429 예방(2026-07-14)
 
     print(f"\n[buy] 주문 {n_placed}건 완료")
+    if PLAN:                               # [§110] 예고 — 알림 대신 결과에 담는다
+        _PLAN["short"] = [{"code": c, "name": n, "why": w} for c, n, w in cash_short]
+        _PLAN["failed"] = [{"code": c, "name": n, "why": w} for c, n, w in buy_failures]
+        return
     if buy_failures:
         _alert_buy_failures(buy_failures, n_placed)
     if REAL and cash_short:   # 모의계좌는 대상 아님(사용자 요청 2026-12-02: 본계좌만)
@@ -2310,6 +2347,77 @@ def _real_loss_check():
                         until=datetime.now().strftime("%Y%m%d") if day else None)
 
 
+def _plan_sells(api):
+    """[§110] 오늘 15:21 매도 예정 — cmd_sell 과 같은 대상(만기 · 전략 손절 · 급락 서킷브레이커, 프로그램 몫만).
+    손절·급락은 지금 시세 기준이라 15:21 에 달라질 수 있다. 익절 체결 기록(_reconcile_tp_fills)은 하지 않는다."""
+    pos = _own(get_positions(api))
+    due = codes_due_for_exit()
+    cb = _circuit_breaker_codes(pos)
+    smap = get_signal_strategy_map()
+    for _c, _v in load_kiwoom_positions().items():
+        if _v.get("strategy"):
+            smap[_c] = _v["strategy"]
+    sl = {c: v for c, v in _strategy_stop_codes(pos, smap).items() if c not in cb}
+    skip = today_ordered_codes("sell") | today_ordered_codes("buy")
+    rows = []
+    for code in sorted((due | set(cb) | set(sl)) & set(pos.keys())):
+        if code in skip:
+            continue
+        p = pos[code]
+        cur, avg = float(p.get("price", 0) or 0), float(p.get("avg_price", 0) or 0)
+        pnl = round((cur / avg - 1) * 100, 2) if cur > 0 and avg > 0 else None
+        why = ("만기" if code in due else "") or (f"전략 손절({sl[code]:+.1f}%)" if code in sl else f"급락 청산({cb[code]:+.1f}%)")
+        rows.append({"code": code, "name": str(p.get("name", "")), "strategy": smap.get(code, ""), "qty": _to_int(p.get("qty", 0)),
+                     "price": cur, "pnl_pct": pnl, "why": why})
+    return rows
+
+
+def _run_plan(kind):
+    """[§110] 매매 예고 실행 → {ORDERS_DIR}/plan_{next|close}.json. 주문·원장·알림 없음(알림은 trade_plan.py 가 묶어서)."""
+    global PLAN
+    PLAN = "next" if kind == "plan-next" else "close"
+    _PLAN.clear()
+    _PLAN.update(buys=[], sells=[], notes=[], short=[], failed=[], info={})
+    try:                                   # 예고 중엔 어떤 경보도 보내지 않는다(같은 경보가 실제 매매 때 다시 나간다)
+        import notifier as _nt
+        for fn in ("safe_send", "safe_send_once", "queue_fill", "flush_fills"):
+            if hasattr(_nt, fn):
+                setattr(_nt, fn, lambda *a, **k: None)
+    except Exception:
+        pass
+    out = {"account": ACCOUNT_KEY, "label": LABEL, "real": bool(REAL), "kind": PLAN,
+           "made": datetime.now().strftime("%Y-%m-%d %H:%M"), "mode": MODE if REAL else "mock", "ok": True}
+    try:
+        if REAL and MODE == "off":
+            _plan_note("본계좌 모드 '꺼짐' — 매매 안 함")
+        else:
+            with kiwoom_lock(timeout=60):
+                if PLAN == "close":
+                    _PLAN["sells"] = _plan_sells(get_api())
+                    if REAL and not DRY and _went_live_today_after_open():
+                        _plan_note("오늘 장중에 실주문을 켬 — 오후 보조 매수 없음(첫 매수는 다음 거래일 09:00)")
+                    else:
+                        cmd_buy()
+                else:
+                    cmd_buy()
+    except SystemExit as e:                # guard_mock_only 등 — 예고 실패로 기록
+        out.update(ok=False, error=f"중단(exit {e.code})")
+    except Exception as e:
+        out.update(ok=False, error=f"{type(e).__name__}: {str(e)[:200]}")
+    out.update({k: _PLAN.get(k, []) for k in ("buys", "sells", "notes", "short", "failed")}, info=_PLAN["info"])
+    path = f"{ORDERS_DIR}/plan_{PLAN}.json"
+    try:
+        os.makedirs(ORDERS_DIR, exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, default=str)
+        os.replace(path + ".tmp", path)
+        print(f"[plan] {LABEL} {PLAN}: 매수 {len(out['buys'])} · 매도 {len(out['sells'])} → {path}")
+    except Exception as e:
+        print(f"[plan] 저장 실패: {e}")
+        return 1
+    return 0 if out["ok"] else 1
+
+
 def _went_live_today_after_open(now=None):
     """[§96] 실주문 모드로 바뀐 때가 오늘 09:00 이후인가(모드 기록 changed_at 'YYYY-MM-DD HH:MM:SS')."""
     try:
@@ -2422,6 +2530,10 @@ if __name__ == "__main__":
             pass
         sys.__excepthook__(_tp, _val, _tb)
     sys.excepthook = _crash_hook
+
+    if cmd in ("plan-next", "plan-close"):   # [§110] 매매 예고(주문 없음) — 본계좌 모드 '꺼짐'도 결과 파일에 남김
+        sys.excepthook = sys.__excepthook__     # 예고 실패는 '매매 크래시' 경보가 아니다(trade_plan 이 알림)
+        sys.exit(_run_plan(cmd))
 
     if REAL:   # [§96] 본계좌 실행 머리말 — 로그만 봐도 어떤 모드로 돌았는지 보이게
         print(f"[본계좌] 모드 {MODE} — "

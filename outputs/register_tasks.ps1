@@ -304,6 +304,27 @@ try {
         -Action $a17c -Trigger $t17c -Settings $s17 -Principal $principal -Force | Out-Null
     Write-Host "[OK] StockAI\KiwoomRealAM(09:00) / KiwoomRealPM(15:21) / KiwoomRealStatus(15:40) - dryrun until you switch to live" -ForegroundColor Green
 
+    # 18. Trade preview to Telegram (2026-12-09, system doc 110) - computes only, never orders.
+    #     TradePlanPreclose weekdays 15:10: today's 15:21 sells/aux buys (all 3 accounts) + tomorrow provisional candidates.
+    #     TradePlanEvening  weekdays 19:00: tomorrow 09:00 buys (+KIS 09:01 stop sells), after the 18:30 signals.
+    #     trade_plan.py skips holidays / wrong times itself (a late StartWhenAvailable run after 15:17 is skipped).
+    Write-Host "[18/18] Registering trade preview (15:10 / 19:00)..."
+    $s18 = New-ScheduledTaskSettingsSet @pw `
+               -MultipleInstances IgnoreNew `
+               -StartWhenAvailable `
+               -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+    $a18a = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_trade_plan.bat" -Argument "preclose"
+    $t18a = New-ScheduledTaskTrigger -Weekly `
+                -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "15:10"
+    Register-ScheduledTask -TaskName "StockAI\TradePlanPreclose" `
+        -Action $a18a -Trigger $t18a -Settings $s18 -Principal $principal -Force | Out-Null
+    $a18b = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_trade_plan.bat" -Argument "evening"
+    $t18b = New-ScheduledTaskTrigger -Weekly `
+                -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "19:00"
+    Register-ScheduledTask -TaskName "StockAI\TradePlanEvening" `
+        -Action $a18b -Trigger $t18b -Settings $s18 -Principal $principal -Force | Out-Null
+    Write-Host "[OK] StockAI\TradePlanPreclose(15:10) / TradePlanEvening(19:00) - Telegram trade preview" -ForegroundColor Green
+
     Write-Host ""
     Write-Host "=== Registered Tasks ===" -ForegroundColor Cyan
     Get-ScheduledTask -TaskPath "\StockAI\" | Format-Table TaskName, State -AutoSize
