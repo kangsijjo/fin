@@ -531,10 +531,12 @@ def test_dashboard_real_switch_guards(tmp_path, monkeypatch):
     assert RA.get_mode() == "live"
     assert c.get("/api/real").get_json()["ok"]
     src = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert '_RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"}}' in src and 'if k != "KIWOOM_PROFILE"' in src, \
-        "본계좌 프로필은 잔고 조회 작업에만 — 다른 수동 작업으로 새면 안 된다"
+    assert set(srv._RUN_ENV) == srv._REAL_TASKS == {"real_status", "real_buy", "real_sell"} and 'if k != "KIWOOM_PROFILE"' in src, \
+        "본계좌 프로필은 본계좌 작업(잔고·§109 수동 매수/매도)에만 — 다른 수동 작업으로 새면 안 된다"
     assert "real_status" in srv._BROKER_TASKS and "market_grid" in srv._BROKER_TASKS
-    assert "real_buy" not in srv._RUN_TASKS and "real_sell" not in srv._RUN_TASKS, "본계좌 수동 매수·매도 버튼은 만들지 않는다"
+    # [§109 2026-12-09] 사용자 요청으로 본계좌 수동 매수·매도 버튼 추가(§96 의 '만들지 않음'을 바꿈) — 정규장만·자동매매 시간 차단·
+    #   본계좌 작업끼리 동시 실행 금지·확인창(모드 표시)·모드 꺼짐이면 안 보냄. 자세한 건 tests/test_real_buttons.py
+    assert {"real_buy", "real_sell"} <= srv._REAL_ORDER_TASKS and {"real_buy", "real_sell"} <= srv._BROKER_TASKS
 
 
 def test_ops_files_wired():

@@ -2460,6 +2460,9 @@ _RUN_TASKS = {
     "kiwoom_sell":   [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "sell"],
     "kiwoom_status": [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "status"],
     "real_status":   [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "status"],   # [§96] 본계좌 잔고 조회(연결 확인, 주문 없음)
+    # [§109] 본계좌 수동 매수·매도 — 09:00·15:21 자동 실행이 실패했을 때 되살리기용(모의 '키움 매수/매도'와 같은 명령, 본계좌 프로필)
+    "real_buy":      [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "buy"],
+    "real_sell":     [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "sell"],
     "kis_signal":    [_VENV_PYTHON, str(BASE / "kis_live_signal.py")],
     "kis_daily":     [_VENV_PYTHON, str(BASE / "kis_trader.py"), "daily"],
     "kis_status":    [_VENV_PYTHON, str(BASE / "kis_trader.py"), "status"],
@@ -2512,8 +2515,14 @@ _RUN_TASKS = {
 # [2026-12-07] ai_pipeline 추가 — 2단계 수집(run_backfill)이 KIS 모의 키로 수급을 부른다. 12-07 14:26 에 눌려
 #   15:05 손절·15:21 만기 매도와 겹칠 뻔했다(개별 '수급' 버튼은 막히는데 파이프라인 버튼은 열려 있던 구멍).
 _BROKER_TASKS = {"backfill", "supply_demand", "credit", "program", "after_market", "recheck", "market_grid", "real_status",
-                 "ai_pipeline"}
-_RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"}}   # [§96] 작업별 환경변수(본계좌 프로필)
+                 "ai_pipeline", "real_buy", "real_sell"}
+_RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"},   # [§96] 작업별 환경변수(본계좌 프로필)
+            "real_buy": {"KIWOOM_PROFILE": "real"}, "real_sell": {"KIWOOM_PROFILE": "real"}}
+# [§109] 본계좌 작업은 서로 동시에 안 돈다(같은 원장·같은 키) · 주문 버튼은 정규장(거래일 09:00~15:30)에만 —
+#   자동매매 시간(08:40~09:25·15:00~15:45, _TRADE_WINDOWS)도 막히므로 실제로 누를 수 있는 건 09:25~15:00.
+_REAL_TASKS = {"real_status", "real_buy", "real_sell"}
+_REAL_ORDER_TASKS = {"real_buy", "real_sell"}
+_REAL_ORDER_HOURS = ("0900", "1530")
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
@@ -2536,6 +2545,24 @@ def _trade_window_block(task, now=None):
         if td and a <= hm < b:
             return (f"지금({now:%H:%M})은 자동매매가 증권사 API 를 쓰는 시간({a[:2]}:{a[2:]}~{b[:2]}:{b[2:]})이라 "
                     f"막았습니다 — 같은 키로 동시에 부르면 매매와 수집이 서로 실패합니다. 이 시간이 지난 뒤 다시 누르세요.")
+    return ""
+
+
+def _real_order_block(task, now=None):
+    """[§109] 본계좌 주문 버튼 — 거래일 정규장(09:00~15:30) 밖이면 막는 이유 문구, 아니면 ''.
+    장 밖 주문은 거부되거나 다음 장 시작에 엉뚱한 가격으로 나갈 수 있다."""
+    if task not in _REAL_ORDER_TASKS:
+        return ""
+    now = now or datetime.now()
+    try:
+        from market_calendar import is_trading_day
+        td = is_trading_day(now)
+    except Exception:
+        td = now.weekday() < 5
+    a, b = _REAL_ORDER_HOURS
+    if not td or not (a <= now.strftime("%H%M") < b):
+        return (f"본계좌 주문 버튼은 거래일 정규장({a[:2]}:{a[2:]}~{b[:2]}:{b[2:]})에만 됩니다 — 지금({now:%m-%d %H:%M})은 "
+                f"장이 아니라 막았습니다. 놓친 매도는 다음 거래일 자동 실행이 만기·손절 대상으로 다시 잡습니다.")
     return ""
 
 
@@ -2626,7 +2653,7 @@ def api_run(task):
 
     if task not in _RUN_TASKS:
         return jsonify({"ok": False, "msg": f"알 수 없는 작업: {task}"}), 400
-    _blk = _trade_window_block(task) or _heavy_window_block(task)
+    _blk = _real_order_block(task) or _trade_window_block(task) or _heavy_window_block(task)
     if _blk:
         return jsonify({"ok": False, "msg": _blk}), 423
 
@@ -2643,6 +2670,11 @@ def api_run(task):
             p = _RUN_PROCS.get(other)
             if p is not None and p.poll() is None:
                 return jsonify({"ok": False, "msg": f"{other} 실행 중(PID {p.pid}) — 끝난 뒤 실행하세요"})
+    if task in _REAL_TASKS:                        # [§109] 본계좌 작업끼리 동시 실행 금지
+        for other in _REAL_TASKS - {task}:
+            p = _RUN_PROCS.get(other)
+            if p is not None and p.poll() is None:
+                return jsonify({"ok": False, "msg": f"본계좌 {other} 실행 중(PID {p.pid}) — 끝난 뒤 다시"})
     if task in _AI_GROUP:
         for other in _AI_GROUP - {task}:
             p = _RUN_PROCS.get(other)
@@ -4733,7 +4765,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('recheck','데이터 재검증')">재검증</button>
         <button class="runbtn" title="백테스트용 보조 데이터(가격·외국인·기관 → 개인 순매수 → 공매도 → 신용) 빈 날만, 끝나면 텔레그램 보고 — 백테스트 탭의 '부족분 한 번에 수집'과 같음" onclick="pbtCollect('all')">보조데이터 부족분</button>
       </div>
-      <div style="color:#64748b;font-size:11px;margin:-2px 0 2px 78px">증권사 키를 쓰는 수집(전체·수급·신용/대차·프로그램매매·시간외·재검증·AI 파이프라인)은 거래일 08:40~09:25·15:00~15:45 엔 막힙니다(자동매매와 키 충돌)</div>
+      <div style="color:#64748b;font-size:11px;margin:-2px 0 2px 78px">증권사 키를 쓰는 수집(전체·수급·신용/대차·프로그램매매·시간외·재검증·AI 파이프라인)과 본계좌 버튼은 거래일 08:40~09:25·15:00~15:45 엔 막힙니다(자동매매와 키 충돌) · 본계좌 매수·매도는 정규장 안(실제로 09:25~15:00)에만</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
         <span style="color:#8b949e;font-size:12px;min-width:72px">신호·매매</span>
         <button class="runbtn" data-sig="1" onclick="runTask('live_signal','키움 신호감지')">키움 신호</button>
@@ -4744,6 +4776,10 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('kis_stopcheck','KIS 손절체크')">KIS 손절체크</button>
         <button class="runbtn" onclick="runTask('kiwoom_status','키움 잔고 새로고침',5000)">키움 잔고</button>
         <button class="runbtn" onclick="runTask('kis_status','KIS 잔고 새로고침',5000)">KIS 잔고</button>
+        <span style="color:#fca5a5;font-size:12px;margin-left:8px">본계좌</span>
+        <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 현재가 +2% 지정가. 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
+        <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매도 — 15:21 자동 매도가 실패했을 때. 만기·손절·급락 대상만 시장가(오늘 판 종목은 다시 안 팜, 프로그램이 산 종목만). 거래일 09:25~15:00 에만. 모드가 실주문이면 실제 돈" onclick="realRunTask('real_sell','본계좌 매도')">본계좌 매도</button>
+        <button class="runbtn" style="border-color:#7f1d1d" title="본계좌 잔고 조회(주문 없음) — 본계좌 탭 [본계좌 잔고 조회]와 같음" onclick="realRunTask('real_status','본계좌 잔고',5000)">본계좌 잔고</button>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
         <span style="color:#8b949e;font-size:12px;min-width:72px">AI·분석·장중</span>
@@ -6313,6 +6349,29 @@ function runTask(task, label, reloadMs){
     if(d.ok){ setTimeout(()=>{ refreshLogFiles('run_'+task+'.log').then(()=>loadLogFile()); }, 2000); }
     if(reloadMs && d.ok){ if(el) el.innerHTML+=` <span style="color:#94a3b8">— ${(reloadMs/1000)}초 후 갱신</span>`; setTimeout(()=>load(), reloadMs); }
   }).catch(e=>{ if(el) el.innerHTML=`<span style="color:#ef4444">[${label}] 오류: ${e.message}</span>`; });
+}
+
+// [§109] 본계좌 수동 실행 — 지금 모드(실주문/드라이런/꺼짐)를 읽어 확인창에 보여 주고, 확인해야 보낸다(두 번 클릭 대신 확인창).
+async function realRunTask(task, label, reloadMs){
+  const el=document.getElementById('run-status');
+  let m=null;
+  try{ const R=await fetch('/api/real').then(r=>r.json()); m=(R&&R.mode)||null; }catch(e){}
+  const mode=(m&&m.mode)||'?';
+  if(task!=='real_status'){
+    if(mode==='off'){ if(el) el.innerHTML=`<span style="color:#ef4444">[${label}] 본계좌 모드가 '꺼짐'이라 실행해도 아무것도 안 합니다 — 본계좌 탭에서 모드를 먼저 켜세요</span>`; return; }
+    const what=task==='real_buy'
+      ?'· 오늘 신호 중 아직 안 산 종목만 삽니다(오늘 이미 산 종목은 다시 안 삼)\\n· 금액 = 주문가능 현금 ÷ 남은 빈 칸, 현재가 +2% 지정가\\n· 지금 가격으로 사므로 09:00 매수 가격과 다를 수 있음\\n· 매수 전 일일 손실 한도 점검'
+      :'· 만기·손절·급락 대상만 시장가로 팝니다(프로그램이 산 종목만, 오늘 판 종목은 다시 안 팜)';
+    const head=mode==='live'?'⚠ 본계좌 [실주문 중] — 실제 돈으로 주문합니다.':(mode==='dryrun'?'본계좌 [드라이런] — 주문은 안 내고 냈을 주문만 기록합니다.':'본계좌 모드를 읽지 못했습니다(주문은 모드대로).');
+    if(!window.confirm(head+'\\n\\n['+label+']\\n'+what+'\\n\\n계속할까요?')) { if(el) el.innerHTML=`<span style="color:#94a3b8">[${label}] 취소함</span>`; return; }
+  }
+  if(el) el.innerHTML=`<span style="color:#38bdf8">${label} 시작 요청 중...</span>`;
+  try{
+    const d=await fetch('/api/run/'+task,{method:'POST',headers:{'X-Dashboard-Action':'1'}}).then(r=>r.json());
+    if(el) el.innerHTML=`<span style="${d.ok?'color:#10b981':'color:#ef4444'}">[${label}${task==='real_status'?'':' · '+((m&&m.label)||mode)}] ${d.msg||(d.ok?'시작됨':'실패')}</span> <span style="color:#64748b;font-size:11px">(${new Date().toLocaleTimeString()})</span>`;
+    if(d.ok){ setTimeout(()=>{ refreshLogFiles('run_'+task+'.log').then(()=>loadLogFile()); }, 2000); }
+    if(reloadMs && d.ok) setTimeout(()=>load(), reloadMs);
+  }catch(e){ if(el) el.innerHTML=`<span style="color:#ef4444">[${label}] 오류: ${e.message}</span>`; }
 }
 
 function fillLogs(logs, files){

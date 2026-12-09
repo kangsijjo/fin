@@ -2436,6 +2436,8 @@ if __name__ == "__main__":
         if cmd == "status":
             cmd_status()
         elif cmd == "buy":
+            if REAL:                # [§109] 대시보드 [본계좌 매수] — 09:00 실행이 실패해 손실 판정을 못 했을 수 있으니 매수 전에 한 번
+                _real_loss_check()
             cmd_buy()
         elif cmd == "sell":
             cmd_sell()
