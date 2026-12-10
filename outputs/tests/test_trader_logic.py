@@ -1998,7 +1998,7 @@ def test_account_blocked_catches_unknown_rejection_phrase(tmp_path, monkeypatch)
     """실사고 재현: 처음 보는 거부 문구여도 '시도 전부 실패'면 잡아야 한다."""
     # 해결 선언(kill_switch 해제) 필터가 실제 런타임 상태를 타지 않도록 고정한다
     import kill_switch as _ks
-    monkeypatch.setattr(_ks, "status", lambda: (False, {}, None))
+    monkeypatch.setattr(_ks, "status", lambda *a, **k: (False, {}, None))
     rej = ("09:00:05,buy,214370,케어젠,rsi_reversal,23,41250,3,False,,"
            "매수 거부: return_code=20 [2000](RC5006:모의투자 개인공매도이수전용 계좌입니다.)\n")
     w = _wd_env(tmp_path, monkeypatch, ["20260914", "20260915", "20260916"],
@@ -2039,7 +2039,7 @@ def test_account_blocked_quiet_days_are_ok(tmp_path, monkeypatch):
 def test_account_blocked_detects_kis_ledger_too(tmp_path, monkeypatch):
     """KIS 원장(kis_orders_*.csv)도 같은 규칙으로 본다."""
     import kill_switch as _ks
-    monkeypatch.setattr(_ks, "status", lambda: (False, {}, None))
+    monkeypatch.setattr(_ks, "status", lambda *a, **k: (False, {}, None))
     rej = ("09:01:02,buy,030530,원익홀딩스,for_high20_mkt,10,24950,시장가,False,,"
            "매수 불가 — 계좌 상태 이상 [40910000] 모의투자 주문이 불가한 계좌입니다\n")
     w = _wd_env(tmp_path, monkeypatch, ["20260914", "20260915", "20260916"],
@@ -2232,7 +2232,7 @@ def _released_on(monkeypatch, day):
     """kill_switch 를 '해제 상태 + 해제일 day' 로 흉내낸다."""
     import kill_switch as ks
     monkeypatch.setattr(ks, "status",
-                        lambda: (False, {"released_at": f"{day[:4]}-{day[4:6]}-{day[6:]} 09:00:00"}, None))
+                        lambda *a, **k: (False, {"released_at": f"{day[:4]}-{day[4:6]}-{day[6:]} 09:00:00"}, None))
 
 
 def test_account_blocked_ignores_failures_before_release(tmp_path, monkeypatch):
@@ -2282,7 +2282,7 @@ def test_account_blocked_uses_fresh_probe_record(tmp_path, monkeypatch):
 def test_account_blocked_no_release_record_keeps_old_behavior(tmp_path, monkeypatch):
     """해제 이력이 없으면(또는 정지 중이면) 필터 없이 종전대로 판정한다."""
     import kill_switch as ks
-    monkeypatch.setattr(ks, "status", lambda: (True, {}, None))   # 정지 중
+    monkeypatch.setattr(ks, "status", lambda *a, **k: (True, {}, None))   # 정지 중
     rej = ("09:00:05,buy,214370,케어젠,rsi_reversal,23,41250,3,False,,"
            "매수 거부: RC5006\n")
     w = _acct_env(tmp_path, monkeypatch, ["20260916", "20260917", "20260918"],

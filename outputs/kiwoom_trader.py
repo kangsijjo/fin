@@ -1139,9 +1139,10 @@ def _real_buy_allowed():
         except Exception:
             pass
         return False
-    on, st, err = kill_switch.status()
+    on, st, err = kill_switch.status("real")      # [2026-12-10] 본계좌 스위치(+전체) — 모의계좌 사고로는 안 멈춤
     if on:
-        print(f"[buy] 전체 정지 스위치 작동 중({(st or {}).get('reason_text', '?')}) — 본계좌 매수도 생략(매도는 계속)")
+        print(f"[buy] 정지 스위치 작동 중({(st or {}).get('account_label', '?')}: "
+              f"{(st or {}).get('reason_text', '?')}) — 본계좌 매수 생략(매도는 계속)")
         return False
     return True
 
@@ -1154,8 +1155,8 @@ def cmd_buy():
         if not _real_buy_allowed():
             _plan_note("신규 매수 정지 상태(손실 한도·수동 정지·전체 정지 등) — 매수 없음")
             return
-    elif kill_switch.buy_blocked(LABEL):
-        _plan_note("신규 매수 정지 상태(전체 정지 스위치) — 매수 없음")
+    elif kill_switch.buy_blocked(LABEL, "kiwoom"):   # [2026-12-10] 키움 모의 스위치(+전체)만
+        _plan_note("신규 매수 정지 상태(정지 스위치) — 매수 없음")
         return      # 매수만 건너뜀 — 익절 지정가·잔고 스냅샷·완료 마커는 그대로(2026-11-20)
     sigs = todays_signals()
     if not sigs:

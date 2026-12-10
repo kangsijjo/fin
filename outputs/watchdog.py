@@ -461,14 +461,20 @@ def check_account_blocked(days=3):
     #   해제 → 다음 워치독이 재발동 → 다시 해제가 무한 반복된다(09-20 실측: 09-16
     #   주문 실패와 09-17 탐침 기록이 계좌 교체 후에도 재발동을 일으킬 상태였다).
     #   해제 이후에 생긴 증거만 보면, 진짜로 안 고쳐졌을 땐 그날 새 실패가 즉시 잡힌다.
-    since = ""
-    try:
-        import kill_switch as _ks
-        _on, _st, _ = _ks.status()
-        if not _on:
-            since = str(_st.get("released_at") or "")[:10].replace("-", "")
-    except Exception:
-        pass
+    #   [2026-12-10] 계좌별 스위치 — 해제 시점도 계좌별(그 계좌·전체 해제 중 늦은 쪽).
+    def _since(acct):
+        try:
+            import kill_switch as _ks
+            _on, _st, _ = _ks.status(acct)
+            if not _on:
+                return str((_st or {}).get("released_at") or "")[:10].replace("-", "")
+        except Exception:
+            pass
+        return ""
+
+    global _BLOCKED_ACCTS
+    _BLOCKED_ACCTS = []
+    blocked = {}                             # 계좌 → 근거 문구(계좌마다 따로 판정 — §115)
 
     # [2026-08-21] 1순위 증거는 당일 08:50 탐침 결과다. 로그 스캔만 하면 '가장 최근
     # 주문을 시도한 날'(만기가 없으면 며칠 전)이 근거로 잡혀 경보가 낡아 보인다.
@@ -477,30 +483,32 @@ def check_account_blocked(days=3):
                   encoding="utf-8") as f:
             pr = json.load(f)
         probed = str(pr.get("probed_at", ""))[:10].replace("-", "")
-        stale_probe = bool(since and probed and probed < since)
-        blocked = [] if stale_probe else [k for k in ("kiwoom", "kis")
-                                          if pr.get(k, {}).get("fatal")]
-        if blocked:
-            out.append(("account_blocked", "계좌 주문 가능 여부", False,
-                        f"{', '.join(blocked)} 계좌가 주문을 거부 "
-                        f"({pr.get('probed_at','?')} 장전 탐침 실측) — "
-                        f"모의투자 계좌 기간만료/재발급 확인 필요. "
-                        f"매수·매도·만기청산 전부 불가"))
-            return out
+        for k in ("kiwoom", "kis"):
+            sk = _since(k)
+            if pr.get(k, {}).get("fatal") and not (sk and probed and probed < sk):
+                blocked[k] = (f"{k} 계좌가 주문을 거부 ({pr.get('probed_at','?')} 장전 탐침 실측) — "
+                              f"모의투자 계좌 기간만료/재발급 확인 필요. 매수·매도·만기청산 전부 불가")
     except Exception:
-        pass   # 탐침 기록이 없거나 깨졌으면 아래 스캔으로 폴백
+        pass   # 탐침 기록이 없거나 깨졌으면 아래 원장으로 판정
 
     # ── ② 결과 기반: 최근 days 거래일 주문 원장에서 '전부 실패' 판정 ──────────
     # 계좌 사고가 아닌 '일시적·시간대' 거부는 판정에서 뺀다(그날 계좌는 멀쩡하다):
     #   429/EGW00201/EGW00215·초당 = 초당 주문한도, 장시작전·장종료·장마감 = 거래시간 밖.
     #   [2026-11-20] 11-19 수능일(10:00 지연개장)에 09:00 손절 1건이 '모의투자 장시작전'으로
     #   거부됐는데, 그 1건이 '최근 3거래일 전부 실패'로 집계돼 신규매수 정지가 발동한 실사례.
-    for label, pat in (("키움", "orders_{d}.csv"), ("KIS", "kis_orders_{d}.csv")):
-        ok_n, bad = 0, []
+    #   [2026-12-10] 본계좌 원장(db/kiwoom_real/orders_*.csv, 실주문만)도 본다 — 본계좌는 이제
+    #   본계좌 자신의 주문 실패로만 멈춘다.
+    for label, acct, folder, pat in (("키움", "kiwoom", _KIWOOM_DIR, "orders_{d}.csv"),
+                                     ("KIS", "kis", _KIWOOM_DIR, "kis_orders_{d}.csv"),
+                                     ("본계좌", "real", os.path.join(_HERE, "db", "kiwoom_real"), "orders_{d}.csv")):
+        if acct in blocked:
+            continue
+        since = _since(acct)
+        ok_n, bad, unreadable = 0, [], False
         for d in _recent_trading_dates(days):
             if since and d < since:
                 continue                     # 해결 선언 이전의 실패는 이미 처리된 사고
-            p = os.path.join(_KIWOOM_DIR, pat.format(d=d))
+            p = os.path.join(folder, pat.format(d=d))
             if not os.path.exists(p):
                 continue                     # 그날 주문 0건 — 판정 재료 없음
             try:
@@ -513,35 +521,42 @@ def check_account_blocked(days=3):
                         elif not any(t in msg for t in _TRANSIENT_ORDER_MSGS):
                             bad.append(f"{d} {r.get('side','')} {r.get('name','')} — {msg[:90]}")
             except Exception:
-                return out                   # 읽기 실패 시 오탐 방지(판정 보류)
-        if bad and ok_n == 0:
-            out.append(("account_blocked", "계좌 주문 가능 여부", False,
-                        f"{label} 최근 {days}거래일 주문 {len(bad)}건이 **전부 실패**"
-                        f"(성공 0건) — 계좌 단위 사고 의심. "
-                        + " / ".join(bad[:3]) +
-                        " → 모의투자 계좌 기간만료·재발급·계좌성격 변경 확인 필요"))
-            return out
+                unreadable = True            # 읽기 실패 시 오탐 방지(그 계좌 판정 보류)
+                break
+        if not unreadable and bad and ok_n == 0:
+            blocked[acct] = (f"{label} 최근 {days}거래일 주문 {len(bad)}건이 **전부 실패**"
+                             f"(성공 0건) — 계좌 단위 사고 의심. " + " / ".join(bad[:3]) +
+                             (" → 본계좌 주문 상태(증권사 앱) 확인 필요" if acct == "real" else
+                              " → 모의투자 계좌 기간만료·재발급·계좌성격 변경 확인 필요"))
 
     # ── ③ 보조: 기존 거부 문구 스캔(알려진 문구면 원장보다 빨리 잡힌다) ───────
-    recent = sorted(glob.glob(os.path.join(_LOGS, "kis_trader_*.log"))
-                    + glob.glob(os.path.join(_LOGS, "kis_stop_*.log"))
-                    + glob.glob(os.path.join(_HERE, "logs", "kiwoom_*.log")),
-                    key=os.path.getmtime)[-(days * 4):]
-    hits = []
-    for p in recent:
-        try:
-            txt = open(p, encoding="utf-8", errors="replace").read()
-        except Exception:
-            continue
-        if any(w in txt for w in words):
-            hits.append(os.path.basename(p))
-    if hits:
-        out.append(("account_blocked", "계좌 주문 가능 여부", False,
-                    f"주문 거부(계좌 단위) 로그 {len(hits)}건: {', '.join(hits[:3])} — "
-                    f"모의투자 계좌 기간만료/재발급 확인 필요. 매수·매도·만기청산 전부 불가"))
+    if not blocked:
+        recent = sorted(glob.glob(os.path.join(_LOGS, "kis_trader_*.log"))
+                        + glob.glob(os.path.join(_LOGS, "kis_stop_*.log"))
+                        + glob.glob(os.path.join(_HERE, "logs", "kiwoom_*.log")),
+                        key=os.path.getmtime)[-(days * 4):]
+        hits = {}
+        for p in recent:
+            try:
+                txt = open(p, encoding="utf-8", errors="replace").read()
+            except Exception:
+                continue
+            if any(w in txt for w in words):
+                b = os.path.basename(p)
+                hits.setdefault("kis" if b.startswith("kis_") else "kiwoom", []).append(b)
+        for acct, fs in hits.items():
+            blocked[acct] = (f"주문 거부(계좌 단위) 로그 {len(fs)}건: {', '.join(fs[:3])} — "
+                             f"모의투자 계좌 기간만료/재발급 확인 필요. 매수·매도·만기청산 전부 불가")
+
+    if blocked:
+        _BLOCKED_ACCTS = list(blocked)
+        out.append(("account_blocked", "계좌 주문 가능 여부", False, " / ".join(blocked.values())))
     else:
         out.append(("account_blocked", "계좌 주문 가능 여부", True, ""))
     return out
+
+
+_BLOCKED_ACCTS = []          # 마지막 check_account_blocked 가 '주문 불가'로 본 계좌들 → check_kill_switch
 
 
 def check_ai_pipeline(max_days=9):
@@ -856,30 +871,43 @@ def check_kill_switch(results):
 
     by = {k: (ok, det) for k, _lbl, ok, det in results}
 
-    trip = None
-    # ① 계좌가 주문을 거부 — check_account_blocked 결과 재사용
+    # [2026-12-10] 계좌별로 판정·발동한다 — 사고 난 계좌만 멈춘다(종전: 스위치 하나라
+    #   키움 모의의 주문 거부 판정으로 본계좌 매수까지 멈춤, 12-10 실사례).
+    trips = []                                     # [(계좌, 사유, 상세)]
+    # ① 계좌가 주문을 거부 — check_account_blocked 결과 재사용(어느 계좌인지 = _BLOCKED_ACCTS)
     if by.get("account_blocked", (True, ""))[0] is False:
-        trip = ("order_blocked", by["account_blocked"][1][:200])
+        for acct in (_BLOCKED_ACCTS or ["all"]):
+            trips.append((acct, "order_blocked", by["account_blocked"][1][:200]))
     # ② 트레이더 무실행 — 오늘 매매 시각이 지났는데 실행 흔적이 없음
-    elif by.get("trade_kis", (True, ""))[0] is False and _no_run_days("kis_trader_*.log") >= 2:
-        trip = ("no_run", f"KIS 트레이더 {_no_run_days('kis_trader_*.log')}거래일 연속 무실행")
-    elif by.get("trade_kiwoom", (True, ""))[0] is False and _no_run_days("kiwoom_*.log") >= 2:
-        trip = ("no_run", f"키움 트레이더 {_no_run_days('kiwoom_*.log')}거래일 연속 무실행")
-    # ③ 청산 실패 반복 — 최근 로그에서 청산 실패 문구가 2일 이상
-    else:
-        n = _exit_fail_days()
+    if by.get("trade_kis", (True, ""))[0] is False and _no_run_days("kis_trader_*.log") >= 2:
+        trips.append(("kis", "no_run", f"KIS 트레이더 {_no_run_days('kis_trader_*.log')}거래일 연속 무실행"))
+    if by.get("trade_kiwoom", (True, ""))[0] is False and _no_run_days("kiwoom_*.log") >= 2:
+        trips.append(("kiwoom", "no_run", f"키움 트레이더 {_no_run_days('kiwoom_*.log')}거래일 연속 무실행"))
+    # ③ 청산 실패 반복 — 최근 로그에서 청산 실패 문구가 2일 이상(계좌별)
+    ef = _exit_fail_days(by_account=True)
+    if isinstance(ef, int):                        # 하위호환(테스트가 정수로 바꿔 끼우는 경우)
+        ef = {"all": ef}
+    for acct, n in ef.items():
         if n >= 2:
-            trip = ("exit_failed", f"만기/손절 청산 실패가 {n}거래일에서 관측됨")
+            trips.append((acct, "exit_failed", f"만기/손절 청산 실패가 {n}거래일에서 관측됨"))
+
+    msgs, seen = [], set()
+    for acct, reason, detail in trips:
+        if acct in seen:
+            continue                               # 한 계좌에 사유 여럿이면 첫 사유만(종전 우선순위)
+        seen.add(acct)
+        if ks.engage(reason, detail, account=acct):
+            msgs.append(f"신규매수 정지 발동({ks.ACCOUNTS.get(acct, acct)}) — {detail}")
 
     on, st, err = ks.status()
-    if trip and not on:
-        ks.engage(trip[0], trip[1])
-        out.append(("kill_switch", "정지 스위치", False,
-                    f"신규매수 정지 발동 — {trip[1]}"))
+    if msgs:
+        out.append(("kill_switch", "정지 스위치", False, " / ".join(msgs)))
     elif on:
+        lst = ks.engaged_list()
         out.append(("kill_switch", "정지 스위치", False,
-                    f"정지 중({st.get('reason_text','?')}, {st.get('engaged_at','?')}) — "
-                    f"원인 확인 후 kill_switch.py release"))
+                    "정지 중 — " + " · ".join(f"{e.get('account_label', k)}: {e.get('reason_text','?')}"
+                                               f"({e.get('engaged_at','?')})" for k, e in lst) +
+                    " — 원인 확인 후 kill_switch.py release [계좌]"))
     elif err:
         out.append(("kill_switch", "정지 스위치", False, f"상태 읽기 실패: {err}"))
     else:
@@ -910,7 +938,7 @@ def _no_run_days(pattern, look=6):
     return n
 
 
-def _exit_fail_days(look=4):
+def _exit_fail_days(look=4, by_account=False):
     """최근 로그에서 '매도(청산) 주문 실패'가 관측된 거래일 수.
 
     [2026-11-21] 줄 단위로 본다. 종전엔 파일 **어디든** '청산 실패'류와 '매도 오류'가
@@ -924,12 +952,14 @@ def _exit_fail_days(look=4):
     """
     import re as _re
     days = set()
+    by = {}                                  # [2026-12-10] 계좌별 — real_kiwoom_ = 본계좌, kiwoom_ = 키움 모의
     for root in (_LOGS, _OUT_LOGS):
         for p in sorted(glob.glob(os.path.join(root, "*.log")),
                         key=os.path.getmtime)[-40:]:
             base = os.path.basename(p)
             if not ("kis_trader" in base or "kiwoom_" in base):
                 continue
+            acct = "kis" if "kis_trader" in base else ("real" if base.startswith("real_kiwoom") else "kiwoom")
             m = _re.search(r"(\d{8})", base)
             if not m:
                 continue
@@ -942,7 +972,10 @@ def _exit_fail_days(look=4):
                 if (s.startswith("[실패]") and "매도" in s
                         and not any(t in s for t in _TRANSIENT_ORDER_MSGS)):
                     days.add(m.group(1))
+                    by.setdefault(acct, set()).add(m.group(1))
                     break
+    if by_account:
+        return {k: len(v) for k, v in by.items()}
     return len(days)
 
 

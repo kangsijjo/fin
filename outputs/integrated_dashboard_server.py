@@ -2524,6 +2524,8 @@ _RUN_TASKS = {
                           "--recent-months", "12"],
     # [2026-12-08] '전략별 곡선' 탭 — 모든 전략 × (강도 v2 / 개선 AI) 최대 N종목 자본 곡선(기간·종목 수는 화면에서)
     "strategy_curves": [_VENV_PYTHON, str(BASE / "strategy_curves.py")],
+    # [§112] 본계좌 전략마다 보유일 × 손절 × 익절 함께 탐색(지금 기준 점수·칸 수 그대로, 해마다 검증) — 결과만, 설정은 안 바꿈
+    "real_exit_sweep": [_VENV_PYTHON, str(BASE / "real_exit_sweep.py")],
 }
 
 # [2026-10-26 §77] 증권사 API 키를 쓰는 수집 — 매매가 도는 시간(장전 예열·09:00 매수·15:05 손절·15:21 만기)에 누르면
@@ -2544,7 +2546,7 @@ _REAL_ORDER_HOURS = ("0900", "1530")
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
-_HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "strategy_curves"}
+_HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "strategy_curves", "real_exit_sweep"}
 _HEAVY_WINDOW = ("0830", "1845")
 
 
@@ -2623,7 +2625,7 @@ _RUN_PROCS: dict = {}   # task -> 마지막 Popen. 중복실행 가드용(2026-0
 # ai_data/ 산출물(historical_features·trades_history·meta_model)을 공유하는 작업군 —
 # 동시 실행 시 학습이 재작성 중인 파일을 읽는 오염 발생(12:44 실사례) → 상호배제.
 _AI_GROUP = {"ai_dataset", "ai_train", "ai_pipeline", "setting_sweep", "strength_v2", "ai_experiment",
-             "ai_experiment_alt", "strategy_curves"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
+             "ai_experiment_alt", "strategy_curves", "real_exit_sweep"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
 
 
 @app.after_request
@@ -3289,9 +3291,9 @@ def get_kiwoom_real():
     out["mode_history"] = RA.mode_history(8)
     on, st = RA.halt_status()
     out["halt"] = dict(st or {}, on=on)
-    kon, kst, kerr = KS.status()
+    kon, kst, kerr = KS.status("real")          # [2026-12-10] 본계좌 스위치(+전체)만 — 모의계좌 정지는 무관
     out["kill_switch"] = {"on": kon, "reason": (kst or {}).get("reason_text"), "at": (kst or {}).get("engaged_at"),
-                          "error": kerr}
+                          "account": (kst or {}).get("account"), "error": kerr}
     lc, _ = RA.read_json("loss_check.json")
     out["loss_check"] = lc or {}
     A = LC.account("kiwoom_real")
@@ -4810,6 +4812,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" title="[§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운이었는지 확인(1~2시간, 장 마감 18:45 뒤). 지금 AI(같은 날 순위)와 예전(같은 달 순위)·최근 가중·실제 규칙 정답을 비교" onclick="runTask('ai_experiment_alt','AI 학습 실험(다른 씨앗·기간)')">실험 재확인</button>
         <button class="runbtn" title="강도 v2 재학습 — 모의계좌 두 계좌 + 강도매매 탭 전략(전략당 1~3분). 학습할 매매가 모자라면 기존 학습표·모델을 그대로 둠 · 평소엔 일요일 AI 파이프라인 [7]이 자동. 끝난 뒤 [AI 학습]을 누르면 개선 AI 도 새 학습표로 학습" onclick="runTask('strength_v2','강도 v2 학습')">강도 v2 학습</button>
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
+        <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(수십 분, 장 마감 18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>
         <button class="runbtn" onclick="runTask('paper_tracker','페이퍼 추적')">페이퍼 추적</button>
         <button class="runbtn" onclick="runTask('preview','장중 예비후보')">장중예비</button>
@@ -6870,7 +6873,7 @@ function realRender(){
   const halt=H.on?`<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,.08);border:1px solid #7f1d1d;color:#fca5a5;font-size:13px">🛑 신규 매수 정지 중 — ${_lcEsc(H.reason_text||'')} ${_lcEsc(H.detail||'')} <span style="color:#94a3b8">(${_lcEsc(H.engaged_at||'')}${H.until?' · '+_lcEsc(H.until)+' 하루만':' · 직접 풀 때까지'})</span>
       <button class="runbtn" style="margin-left:8px" onclick="realHalt('release')">▶ 신규 매수 재개</button></div>`
     :`<div style="margin-top:8px;font-size:12px;color:#94a3b8">신규 매수: 정상 <button class="runbtn" style="margin-left:6px" onclick="realHalt('engage')">⏸ 신규 매수 정지(매도는 계속)</button></div>`;
-  const ks=K.on?`<div style="margin-top:6px;color:#fca5a5;font-size:12px">⚠ 전체 정지 스위치 작동 중(${_lcEsc(K.reason||'')}) — 본계좌도 신규 매수 안 함(매도는 계속). 해제: python kill_switch.py release "확인 내용"</div>`:'';
+  const ks=K.on?`<div style="margin-top:6px;color:#fca5a5;font-size:12px">⚠ 정지 스위치 작동 중(${K.account==='all'?'전체 계좌':'본계좌'}: ${_lcEsc(K.reason||'')}) — 본계좌 신규 매수 안 함(매도는 계속). 해제: python kill_switch.py release ${K.account==='all'?'':'real '}"확인 내용"</div>`:'';
   const lim=C.daily_loss_limit?`-${fmt(C.daily_loss_limit)}원 (${_lcEsc(C.loss_action_label||'')})`:'없음';
   const capTxt=Object.keys(C.cap||{}).length?Object.entries(C.cap).map(([k,v])=>_lcEsc(k)+' '+fmt(v)+'원').join(', ')+' (나머지 균등)':'없음(전부 균등)';
   const lc=L.time?`마지막 판정 ${_lcEsc(L.time)} · 프로그램 몫 오늘 손익 <b class="${clr(L.pnl)}">${fmt(L.pnl)}원</b> (종목 ${L.n||0}개)${L.hit?' → <b style="color:#ef4444">한도 도달</b>':''}`:'아직 판정 기록 없음(매매 실행 때 판정)';

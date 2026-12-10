@@ -16,7 +16,7 @@ from test_trader_logic import _wd_env  # noqa: E402
 
 def test_price_band_reject_is_not_account_blocked(tmp_path, monkeypatch):
     import kill_switch as _ks
-    monkeypatch.setattr(_ks, "status", lambda: (False, {}, None))
+    monkeypatch.setattr(_ks, "status", lambda *a, **k: (False, {}, None))
     rej = ("09:00:08,tp_sell,277810,레인보우로보틱스,,1,743000,00,False,,"
            "익절지정가 거부: return_code=20 [2000](RC4027:모의투자 상/하한가 오류입니다.)\n")
     w = _wd_env(tmp_path, monkeypatch, ["20261207", "20261208", "20261209"], {("kiwoom", "20261207"): [rej]})
@@ -27,7 +27,7 @@ def test_price_band_reject_is_not_account_blocked(tmp_path, monkeypatch):
 def test_real_account_rejection_still_caught(tmp_path, monkeypatch):
     """가격 거부를 빼도 진짜 계좌 거부(처음 보는 문구)는 그대로 잡는다."""
     import kill_switch as _ks
-    monkeypatch.setattr(_ks, "status", lambda: (False, {}, None))
+    monkeypatch.setattr(_ks, "status", lambda *a, **k: (False, {}, None))
     rows = ["09:00:08,tp_sell,277810,레인보우로보틱스,,1,743000,00,False,,"
             "거부 (RC4027:모의투자 상/하한가 오류입니다.)\n",
             "09:00:05,buy,214370,케어젠,rsi_reversal,23,41250,3,False,,"

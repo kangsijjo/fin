@@ -86,7 +86,7 @@ def real_kt(tmp_path, monkeypatch):
     import real_account as RA
     monkeypatch.setattr(RA, "REAL_DIR", str(tmp_path / "db" / "kiwoom_real"))
     import kill_switch as KS
-    monkeypatch.setattr(KS, "status", lambda: (False, None, None))   # 사용자 PC 의 전체 정지 상태와 무관하게
+    monkeypatch.setattr(KS, "status", lambda *a, **k: (False, None, None))   # 사용자 PC 의 전체 정지 상태와 무관하게
     import kiwoom_trader as kt
     kt = importlib.reload(kt)
     monkeypatch.setattr(kt.time, "sleep", lambda *_a, **_k: None)
