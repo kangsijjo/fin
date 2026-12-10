@@ -2351,6 +2351,49 @@ def api_logfiles():
     return jsonify({"files": out})
 
 
+ANALYSIS_DIR = BASE / "analysis"     # [§116] 분석 기록(날짜별 .md) — results/ 는 git 제외라 따로 둠
+
+
+def _analysis_meta(p):
+    """분석 기록 파일 → {name, title, summary, mtime, kb}. 제목 = 첫 '# ' 줄, 요약 = 첫 '> ' 줄."""
+    title, summary = p.stem, ""
+    try:
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines()[:40]:
+            t = line.strip()
+            if t.startswith("# ") and title == p.stem:
+                title = t[2:].strip()
+            elif t.startswith("> ") and not summary:
+                summary = t[2:].strip()
+            if title != p.stem and summary:
+                break
+    except Exception:
+        pass
+    st = p.stat()
+    return {"name": p.name, "title": title, "summary": summary[:300], "kb": round(st.st_size / 1024, 1),
+            "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")}
+
+
+@app.route("/api/analysis_notes")
+def api_analysis_notes():
+    """[§116] 데이터+로그 탭 '분석 기록' — analysis/*.md 목록(파일명 = 날짜_주제, 최신순)."""
+    try:
+        files = sorted(ANALYSIS_DIR.glob("*.md"), key=lambda p: p.name, reverse=True)
+        return jsonify({"notes": [_analysis_meta(p) for p in files]})
+    except Exception as e:
+        return jsonify({"notes": [], "error": str(e)[:80]})
+
+
+@app.route("/api/analysis_note/<name>")
+def api_analysis_note(name):
+    """분석 기록 본문. 파일명만 허용(경로탈출 차단)."""
+    if "/" in name or "\\" in name or ".." in name or not name.endswith(".md"):
+        return jsonify({"name": name, "content": "", "error": "잘못된 파일명"}), 400
+    p = ANALYSIS_DIR / name
+    if not p.exists() or p.parent.resolve() != ANALYSIS_DIR.resolve():
+        return jsonify({"name": name, "content": "", "error": "파일 없음"}), 404
+    return jsonify({"name": name, "content": p.read_text(encoding="utf-8", errors="replace")[:300_000]})
+
+
 @app.route("/api/logfile/<name>")
 def api_logfile(name):
     """선택한 로그 파일의 '전체' 내용(최대 ~500KB). 경로탈출 차단."""
@@ -4830,6 +4873,13 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     <div id="ai-jobs-note" style="font-size:11px;color:#64748b;margin-top:6px"></div>
   </div>
   <div class="section">
+    <h2>📒 분석 기록 <span style="color:#8b949e;font-size:12px;font-weight:400">&mdash; Claude 와 함께 한 점검·분석 결과(analysis/날짜_주제.md) · 줄을 누르면 본문 (§116)</span>
+      <button class="runbtn" style="padding:4px 10px;margin-left:6px;font-size:12px" onclick="loadAnalysisNotes()">새로고침</button></h2>
+    <table><thead><tr><th style="width:130px">날짜</th><th>제목</th><th>요약</th></tr></thead>
+    <tbody id="an-rows"><tr><td colspan="3" style="color:#8b949e;text-align:center">로딩중...</td></tr></tbody></table>
+    <pre class="logbox" id="an-body" style="margin-top:10px;display:none;white-space:pre-wrap"></pre>
+  </div>
+  <div class="section">
     <details class="logdrop">
       <summary>수집 로그 (collect_*.log)</summary>
       <pre class="logbox" id="log-sch" style="margin-top:10px">로딩중...</pre>
@@ -6330,6 +6380,24 @@ function fillAI(ai){
   }).join(''));
 }
 
+// [§116] 분석 기록 — 데이터+로그 탭
+function loadAnalysisNotes(){
+  return fetch('/api/analysis_notes').then(r=>r.json()).then(d=>{
+    const ns=d.notes||[];
+    setHtml('an-rows', ns.length?ns.map(n=>`<tr style="cursor:pointer" onclick="openAnalysisNote('${encodeURIComponent(n.name)}')" title="${_lcEsc(n.name)} · ${n.kb}KB">
+      <td style="font-size:12px;color:#cbd5e1;white-space:nowrap">${_lcEsc(n.mtime)}</td>
+      <td style="font-weight:600">${_lcEsc(n.title)}</td>
+      <td style="font-size:12px;color:#94a3b8">${_lcEsc(n.summary||'')}</td></tr>`).join('')
+      :'<tr><td colspan="3" style="color:#9ca3af;text-align:center">아직 기록 없음 (analysis/*.md)</td></tr>');
+  }).catch(()=>setHtml('an-rows','<tr><td colspan="3" style="color:#ef4444;text-align:center">목록을 읽지 못함</td></tr>'));
+}
+function openAnalysisNote(enc){
+  const el=document.getElementById('an-body'); if(!el) return;
+  if(el.dataset.open===enc && el.style.display!=='none'){ el.style.display='none'; return; }
+  el.dataset.open=enc; el.style.display=''; el.textContent='불러오는 중...';
+  fetch('/api/analysis_note/'+enc).then(r=>r.json()).then(d=>{ el.textContent=d.content||('(빈 파일)'+(d.error?' '+d.error:'')); el.scrollTop=0; })
+    .catch(e=>{ el.textContent='로드 실패: '+e.message; });
+}
 function refreshLogFiles(keepSel){
   return fetch('/api/logfiles').then(r=>r.json()).then(d=>{
     const sel=document.getElementById('logfile-select'); if(!sel) return d;
@@ -7315,6 +7383,7 @@ window.addEventListener('load',()=>{
   load();
   initTableSort();
   refreshLogFiles();
+  try{ loadAnalysisNotes(); }catch(e){}
   setInterval(()=>{ if(document.visibilityState==='visible') load(); }, 300_000);
 });
 </script>
