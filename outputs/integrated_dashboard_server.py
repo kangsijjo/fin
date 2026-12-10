@@ -2573,6 +2573,8 @@ _RUN_TASKS = {
     "real_exit_sweep": [_VENV_PYTHON, str(BASE / "real_exit_sweep.py")],
     # [§118] 모든 전략 보유일 × 손절 × 익절 추천 → db/exit_reco.json(본계좌 설정에서 전략 고르면 요약) — 몇 시간, 토요일 13:00 자동
     "exit_reco": [_VENV_PYTHON, str(BASE / "real_exit_sweep.py"), "--all"],
+    # [§119] 갭 필터 검증 — 아침 시가가 전날 종가보다 크게 다르면 안 사는 규칙이 도움이 되나(본계좌 전략, 수 분)
+    "gap_check": [_VENV_PYTHON, str(BASE / "gap_check.py")],
 }
 
 # [2026-10-26 §77] 증권사 API 키를 쓰는 수집 — 매매가 도는 시간(장전 예열·09:00 매수·15:05 손절·15:21 만기)에 누르면
@@ -2594,7 +2596,7 @@ _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
 _HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "ai_experiment_day", "strategy_curves",
-                "real_exit_sweep", "exit_reco"}
+                "real_exit_sweep", "exit_reco", "gap_check"}
 _HEAVY_WINDOW = ("0830", "1845")
 
 
@@ -2674,7 +2676,7 @@ _RUN_PROCS: dict = {}   # task -> 마지막 Popen. 중복실행 가드용(2026-0
 # 동시 실행 시 학습이 재작성 중인 파일을 읽는 오염 발생(12:44 실사례) → 상호배제.
 _AI_GROUP = {"ai_dataset", "ai_train", "ai_pipeline", "setting_sweep", "strength_v2", "ai_experiment",
              "ai_experiment_alt", "ai_experiment_day", "strategy_curves", "real_exit_sweep",
-             "exit_reco"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
+             "exit_reco", "gap_check"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
 
 
 @app.after_request
@@ -4875,6 +4877,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(수십 분, 장 마감 18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="[§118] 모든 전략의 보유일 × 손절 × 익절 추천을 다시 계산 — 본계좌에 있는 전략은 지금 설정, 없는 전략은 본계좌 기본값(3칸·기준 점수). 몇 시간 걸림(장 마감 18:45 뒤), 토요일 13:00 자동. 결과는 본계좌 설정에서 전략을 고르면 요약으로 보임(db/exit_reco.json) — 설정은 안 바꿈" onclick="runTask('exit_reco','전 전략 보유·손익 추천')">전 전략 보유·손익 추천</button>
+        <button class="runbtn" title="[§119] 갭 필터 검증 — 신호는 전날 15:30 종가로 정해지고 다음날 09:00 시가에 산다. 그 사이(애프터마켓·밤사이) 크게 빠지거나 오른 종목을 거르면 나아지나? 본계좌 전략으로 하락·상승갭 규칙들을 해마다 칸 시뮬로 비교(수 분, 18:45 뒤) → results/gap_check_날짜.json. 설정은 안 바꿈" onclick="runTask('gap_check','갭 필터 검증')">갭 필터 검증</button>
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>
         <button class="runbtn" onclick="runTask('paper_tracker','페이퍼 추적')">페이퍼 추적</button>
         <button class="runbtn" onclick="runTask('preview','장중 예비후보')">장중예비</button>
