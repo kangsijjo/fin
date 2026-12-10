@@ -44,6 +44,7 @@ preopen_probe.py — '장 시작 동시호가(08:30~09:00) 주문 수용 여부'
 import os
 import sys
 import json
+import time
 from datetime import datetime
 
 try:
@@ -333,10 +334,23 @@ def _cancel_kis(msg, code):
                 "KRX_FWDG_ORD_ORGNO": orgno, "ORGN_ODNO": odno,
                 "ORD_DVSN": "00", "RVSE_CNCL_DVSN_CD": "02",       # 02 = 취소
                 "ORD_QTY": "0", "ORD_UNPR": "0", "QTY_ALL_ORD_YN": "Y"}
-        hk = cl._hashkey(body)
-        r = requests.post(
-            f"{kx.MOCK_URL}/uapi/domestic-stock/v1/trading/order-rvsecncl",
-            headers=cl._hdrs("VTTC0803U", hk), json=body, timeout=15)
+        # [2026-12-10] KIS 모의 서버가 취소에 500 을 한 번 돌려줘 탐침 주문이 살아남았다(000660) —
+        #   5xx·연결 오류는 잠깐 쉬고 두 번 더 시도한다(거부 응답 rt_cd≠0 은 재시도 안 함).
+        for i, wait in enumerate((0, 2, 5)):
+            time.sleep(wait)
+            try:
+                hk = cl._hashkey(body)
+                r = requests.post(
+                    f"{kx.MOCK_URL}/uapi/domestic-stock/v1/trading/order-rvsecncl",
+                    headers=cl._hdrs("VTTC0803U", hk), json=body, timeout=15)
+                if r.status_code >= 500 and i < 2:
+                    print(f"[probe][kis] 취소 {r.status_code} — {i + 1}/3, 다시 시도")
+                    continue
+                break
+            except requests.exceptions.RequestException as e:
+                if i == 2:
+                    raise
+                print(f"[probe][kis] 취소 연결 오류({str(e)[:50]}) — {i + 1}/3, 다시 시도")
         r.raise_for_status()
         data = r.json()
         if data.get("rt_cd") != "0":
