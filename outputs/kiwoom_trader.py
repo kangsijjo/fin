@@ -815,6 +815,57 @@ def cmd_reconcile():
     return True
 
 
+CASHFLOW_START = "20260101"     # [§121] 본계좌 입출금 조회 시작일(계좌 개설 전이면 충분)
+_CF_SKIP = ("이용료", "이자", "배당", "세금", "수수료", "환급")   # 투자금이 아닌 입금(수익·비용)
+
+
+def _classify_cashflow(r):
+    """[§121] kt00015(입출금) 한 줄 → +금액(입금) / −금액(출금) / None(투자금 아님·모름)."""
+    name = " ".join(str(r.get(k, "") or "") for k in ("io_tp_nm", "rmrk_nm", "trde_kind_nm"))
+    if any(x in name for x in _CF_SKIP):
+        return None
+    amt = abs(_to_int(r.get("trde_amt") or 0)) or abs(_to_int(r.get("exct_amt") or 0))
+    if not amt:
+        return None
+    if "출금" in name:
+        return -amt
+    if "입금" in name:
+        return amt
+    return None
+
+
+def _real_cashflow(api, today=None):
+    """[§121] 본계좌 입출금 내역(키움 kt00015, 구분 1=입출금) → db/kiwoom_real/cashflow.json.
+    대시보드 본계좌 탭 '투자 원금·누적 수익률'의 원금 = 입금 − 출금(이자·배당 등은 제외).
+    응답 필드 이름은 키움 명세(라이브러리 주석) 기준 — 처음 받은 원문 20줄을 cashflow_probe.json 에 남겨 확인."""
+    import json
+    today = today or datetime.today().strftime("%Y%m%d")
+    r = _read_with_retry(lambda: api.acct.comprehensive_transaction_history_request_kt00015(
+        start_date=CASHFLOW_START, end_date=today, transaction_type="1"), "입출금 내역 조회")
+    rows = (r or {}).get("trst_ovrl_trde_prps_array") or []
+    items, unk = [], []
+    for x in rows:
+        v = _classify_cashflow(x)
+        nm = " ".join(str(x.get(k, "") or "") for k in ("io_tp_nm", "rmrk_nm", "trde_kind_nm")).strip()
+        if v is None:
+            unk.append(nm)
+            continue
+        items.append({"date": str(x.get("trde_dt", ""))[:8], "amount": v, "name": nm})
+    items.sort(key=lambda z: z["date"])
+    out = {"fetched": datetime.now().strftime("%Y-%m-%d %H:%M"), "start": CASHFLOW_START, "items": items,
+           "skipped": unk[:20], "n_rows": len(rows), "cont": str((r or {}).get("cont_yn", "") or "")}
+    os.makedirs(ORDERS_DIR, exist_ok=True)
+    with open(f"{ORDERS_DIR}/cashflow.json", "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
+    probe = f"{ORDERS_DIR}/cashflow_probe.json"
+    if rows and not os.path.exists(probe):
+        with open(probe, "w", encoding="utf-8") as f:
+            json.dump(rows[:20], f, ensure_ascii=False, indent=1)
+    net = sum(z["amount"] for z in items)
+    print(f"[입출금] {len(items)}건 · 순투자(입금−출금) {net:,}원" + (f" · 투자금 아님 {len(unk)}건" if unk else ""))
+    return out
+
+
 def cmd_status():
     api = get_api()
     dep = get_deposit(api)
@@ -862,6 +913,11 @@ def cmd_status():
             f.write(f"{snap['date']},{snap['time']},{dep},{len(pos)}\n")
     except Exception as e:
         print(f"[warn] 스냅샷 저장 실패: {e}")
+    if REAL:                    # [§121] 투자 원금(입금−출금) — 실패해도 잔고 조회는 그대로
+        try:
+            _real_cashflow(api)
+        except Exception as e:
+            print(f"[warn] 입출금 내역 조회 실패(대시보드 누적 수익률은 지난 값): {str(e)[:120]}")
     try:
         unfilled = api.acct.unfilled_orders_request_ka10075(
             all_stk_tp="0", trde_tp="0", stex_tp="0")

@@ -3342,6 +3342,37 @@ def _real_dryrun_rows(days=5):
     return rows[:200]
 
 
+def _real_perf(snap, cf, today=None):
+    """[§121] 본계좌 투자 원금·현재 평가(자동매매 기준)·누적 수익률.
+    원금 = 입금 − 출금(키움 입출금 내역, cashflow.json). 현재 평가 = 총평가 − 직접 보유 종목의 평가손익
+    (= 예수금 + 자동매매 보유 평가 + 직접 보유는 산 값 그대로) → 직접 산 종목의 오르내림은 빼고 자동매매 성과만.
+    투자 시작일 = 10만 원 이상 첫 입금일(소액 시험 입금은 날짜에서 뺌)."""
+    if not snap or not cf or not cf.get("items"):
+        return None
+    items = cf["items"]
+    invested = sum(int(z["amount"]) for z in items)
+    if invested <= 0:
+        return None
+    big = [z for z in items if int(z["amount"]) >= 100_000]
+    start = (big or items)[0]["date"]
+    manual = 0.0
+    for p in snap.get("positions") or []:
+        q = float(p.get("qty") or 0)
+        mq = q - float(p.get("bot_qty") if p.get("bot_qty") is not None else q)
+        if q > 0 and mq > 0:
+            manual += float(p.get("pnl") or 0) * mq / q
+    value = float(snap.get("total_eval") or 0) - manual
+    profit = value - invested
+    try:
+        days = (datetime.strptime(today or datetime.now().strftime("%Y%m%d"), "%Y%m%d") - datetime.strptime(start, "%Y%m%d")).days
+    except Exception:
+        days = None
+    return {"invested": int(invested), "first": items[0]["date"], "start": start, "days": days,
+            "value": int(round(value)), "profit": int(round(profit)), "pct": round(profit / invested * 100, 2),
+            "manual_pnl": int(round(manual)), "n_flows": len(items), "fetched": cf.get("fetched"),
+            "flows": [{"date": z["date"], "amount": int(z["amount"])} for z in items[-12:]]}
+
+
 def get_kiwoom_real():
     import real_account as RA
     import live_config as LC
@@ -3358,6 +3389,9 @@ def get_kiwoom_real():
                           "account": (kst or {}).get("account"), "error": kerr}
     lc, _ = RA.read_json("loss_check.json")
     out["loss_check"] = lc or {}
+    cf, _ = RA.read_json("cashflow.json")                              # [§121] 투자 원금·누적 수익률
+    out["perf"] = _real_perf(snap, cf)
+    out["perf_fetched"] = (cf or {}).get("fetched")
     A = LC.account("kiwoom_real")
     out["config"] = {"daily_loss_limit": A.get("daily_loss_limit"), "loss_action": A.get("loss_action"),
                      "loss_action_label": LC.LOSS_ACTIONS.get(A.get("loss_action"), ""),
@@ -7022,6 +7056,16 @@ function realRender(){
     if(S.day_pnl!=null) bal.push(`<div class="stat"><div class="v ${clr(S.day_pnl)}" style="font-size:20px">${fmt(S.day_pnl)}원</div><div class="l">자동매매 오늘 손익</div></div>`);
     if(S.uncl) bal.push(`<div class="stat"><div class="v neg" style="font-size:20px">${fmt(S.uncl)}원</div><div class="l">현금 미수금(매수 중단)</div></div>`);
     bal.push(`<div class="stat"><div class="v" style="font-size:14px">${_lcEsc((S.date||'')+' '+(S.time||''))}</div><div class="l">스냅샷 기준</div></div>`);
+  }
+  // [§121] 투자 원금 · 현재 평가(자동매매 기준) · 투자일부터 누적 수익
+  const P=R.perf, dd=x=>x?x.slice(0,4)+'-'+x.slice(4,6)+'-'+x.slice(6,8):'';
+  if(P){
+    const flows=(P.flows||[]).map(f=>`${dd(f.date)} ${f.amount>0?'입금':'출금'} ${fmt(Math.abs(f.amount))}원`).join('\\n');
+    bal.push(`<div class="stat" title="투자 원금 = 키움 입출금 내역의 입금 − 출금(이자·배당 제외) · ${P.n_flows}건\\n${_lcEsc(flows)}\\n조회 ${_lcEsc(P.fetched||'')}"><div class="v" style="font-size:20px">${fmt(P.invested)}원</div><div class="l">투자 원금(입금−출금)</div></div>`);
+    bal.push(`<div class="stat" title="총평가 − 직접 산 종목의 평가손익${P.manual_pnl?(' ('+fmt(P.manual_pnl)+'원)'):''} — 자동매매 성과만 보려고 직접 보유분은 산 값으로 침"><div class="v" style="font-size:20px">${fmt(P.value)}원</div><div class="l">현재 평가(자동매매 기준)</div></div>`);
+    bal.push(`<div class="stat"><div class="v ${clr(P.profit)}" style="font-size:20px">${P.profit>0?'+':''}${fmt(P.profit)}원 <span style="font-size:14px">(${P.pct>0?'+':''}${P.pct}%)</span></div><div class="l">투자일 ${dd(P.start)}부터 ${P.days!=null?P.days+'일':''} 누적</div></div>`);
+  } else if(S.deposit!=null){
+    bal.push(`<div class="stat" title="[🔎 본계좌 잔고] 또는 자동 잔고 조회 때 키움 입출금 내역(kt00015)을 함께 가져옵니다"><div class="v" style="font-size:13px;color:#9ca3af">입출금 내역 아직 없음</div><div class="l">투자 원금·누적 수익률</div></div>`);
   }
   setHtml('real-bal', bal.join('')||'<div style="color:#9ca3af;font-size:13px">아직 본계좌 스냅샷 없음 — [🔎 본계좌 잔고 조회] 또는 첫 실행 뒤 표시</div>');
   setHtml('real-bal-note', S.deposit_basis?'— 매수 예산 기준: '+_lcEsc(S.deposit_basis):'');
