@@ -2562,6 +2562,8 @@ _RUN_TASKS = {
     "universe_replay": [_VENV_PYTHON, str(BASE / "universe_replay.py")],               # 6/30~ 계좌 규칙 재현
     # [2026-12-08] 개선 AI 학습 방법 비교(같은 날 순위·최근 가중·실제 규칙 정답) — 모델은 안 바꾸고 결과만(1~2시간)
     "ai_experiment": [_VENV_PYTHON, str(BASE / "ai_experiment.py")],
+    # [§117] 날 단위 변형만(날 단위 피처·목표) — 지금 AI·강도 v2 와 같은 날 효과 + ③ 칸 시뮬(3칸·점수≥5)로 비교
+    "ai_experiment_day": [_VENV_PYTHON, str(BASE / "ai_experiment.py"), "--variants", "dayfeat,daytgt"],
     # [§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운인지 확인
     "ai_experiment_alt": [_VENV_PYTHON, str(BASE / "ai_experiment.py"), "--seed-base", "100", "--from", "2019",
                           "--recent-months", "12"],
@@ -2569,6 +2571,8 @@ _RUN_TASKS = {
     "strategy_curves": [_VENV_PYTHON, str(BASE / "strategy_curves.py")],
     # [§112] 본계좌 전략마다 보유일 × 손절 × 익절 함께 탐색(지금 기준 점수·칸 수 그대로, 해마다 검증) — 결과만, 설정은 안 바꿈
     "real_exit_sweep": [_VENV_PYTHON, str(BASE / "real_exit_sweep.py")],
+    # [§118] 모든 전략 보유일 × 손절 × 익절 추천 → db/exit_reco.json(본계좌 설정에서 전략 고르면 요약) — 몇 시간, 토요일 13:00 자동
+    "exit_reco": [_VENV_PYTHON, str(BASE / "real_exit_sweep.py"), "--all"],
 }
 
 # [2026-10-26 §77] 증권사 API 키를 쓰는 수집 — 매매가 도는 시간(장전 예열·09:00 매수·15:05 손절·15:21 만기)에 누르면
@@ -2589,7 +2593,8 @@ _REAL_ORDER_HOURS = ("0900", "1530")
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
-_HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "strategy_curves", "real_exit_sweep"}
+_HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "ai_experiment_day", "strategy_curves",
+                "real_exit_sweep", "exit_reco"}
 _HEAVY_WINDOW = ("0830", "1845")
 
 
@@ -2668,7 +2673,8 @@ _RUN_PROCS: dict = {}   # task -> 마지막 Popen. 중복실행 가드용(2026-0
 # ai_data/ 산출물(historical_features·trades_history·meta_model)을 공유하는 작업군 —
 # 동시 실행 시 학습이 재작성 중인 파일을 읽는 오염 발생(12:44 실사례) → 상호배제.
 _AI_GROUP = {"ai_dataset", "ai_train", "ai_pipeline", "setting_sweep", "strength_v2", "ai_experiment",
-             "ai_experiment_alt", "strategy_curves", "real_exit_sweep"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
+             "ai_experiment_alt", "ai_experiment_day", "strategy_curves", "real_exit_sweep",
+             "exit_reco"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
 
 
 @app.after_request
@@ -3155,7 +3161,18 @@ def api_live_config():
                     "regen_running": bool(p is not None and p.poll() is None),
                     "slots_total": LC.SLOTS_TOTAL, "max_strategies": LC.MAX_STRATEGIES, "history": hist,
                     "loss_actions": LC.LOSS_ACTIONS, "loss_limit_range": list(LC.LOSS_LIMIT_RANGE),   # [§96]
-                    **_ai_model_engines()})                                                            # [§96.7]
+                    **_ai_model_engines(),                                                             # [§96.7]
+                    **_exit_reco()})                                                                   # [§118]
+
+
+def _exit_reco():
+    """[§118] 전 전략 보유일·손절·익절 추천(db/exit_reco.json — real_exit_sweep --all, 토요일 13:00) → {live: 요약}."""
+    try:
+        with open(BASE / "db" / "exit_reco.json", encoding="utf-8") as f:
+            d = json.load(f)
+        return {"exit_reco": d.get("strategies") or {}, "exit_reco_updated": d.get("updated")}
+    except Exception:
+        return {"exit_reco": {}, "exit_reco_updated": None}
 
 
 def _ai_model_engines():
@@ -4851,11 +4868,13 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('ai_pipeline','AI 파이프라인(수집→학습)')">AI 파이프라인</button>
         <button class="runbtn" onclick="runTask('ai_dataset','AI 학습 데이터셋')">AI 데이터셋</button>
         <button class="runbtn" title="개선 AI 재학습 + 해마다 검증(수 분) — 평소엔 일요일 AI 파이프라인이 자동" onclick="runTask('ai_train','개선 AI 학습')">AI 학습</button>
-        <button class="runbtn" title="개선 AI 를 더 잘 가르칠 방법 비교 — 같은 날 순위 목표 · 최근 해 가중 · 실제 계좌 규칙(보유일·손절·익절) 정답 · 셋 함께를 지금 AI·강도 v2·평균과 해마다 워크포워드로 나란히(1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment','AI 학습 실험')">AI 학습 실험</button>
+        <button class="runbtn" title="개선 AI 를 더 잘 가르칠 방법 비교 — 같은 날 순위 목표 · 최근 해 가중 · 실제 계좌 규칙(보유일·손절·익절) 정답 · 셋 함께 · [§117] 날 단위 피처·목표를 지금 AI·강도 v2·평균과 해마다 워크포워드로 나란히(1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment','AI 학습 실험')">AI 학습 실험</button>
         <button class="runbtn" title="[§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운이었는지 확인(1~2시간, 장 마감 18:45 뒤). 지금 AI(같은 날 순위)와 예전(같은 달 순위)·최근 가중·실제 규칙 정답을 비교" onclick="runTask('ai_experiment_alt','AI 학습 실험(다른 씨앗·기간)')">실험 재확인</button>
+        <button class="runbtn" title="[§117] 날 단위 실험 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 12-10). 지금 AI 에 날 단위 피처(그날 신호 수)를 더한 것 · 목표를 같은 해 순위로 바꾼 것을 지금 AI·강도 v2 와 비교. 같은 날 효과 + 칸 시뮬(3칸·점수≥5, 전략마다 해별 수익)으로 판정(약 1시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment_day','AI 날 단위 실험')">날 단위 실험</button>
         <button class="runbtn" title="강도 v2 재학습 — 모의계좌 두 계좌 + 강도매매 탭 전략(전략당 1~3분). 학습할 매매가 모자라면 기존 학습표·모델을 그대로 둠 · 평소엔 일요일 AI 파이프라인 [7]이 자동. 끝난 뒤 [AI 학습]을 누르면 개선 AI 도 새 학습표로 학습" onclick="runTask('strength_v2','강도 v2 학습')">강도 v2 학습</button>
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(수십 분, 장 마감 18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
+        <button class="runbtn" style="border-color:#7f1d1d" title="[§118] 모든 전략의 보유일 × 손절 × 익절 추천을 다시 계산 — 본계좌에 있는 전략은 지금 설정, 없는 전략은 본계좌 기본값(3칸·기준 점수). 몇 시간 걸림(장 마감 18:45 뒤), 토요일 13:00 자동. 결과는 본계좌 설정에서 전략을 고르면 요약으로 보임(db/exit_reco.json) — 설정은 안 바꿈" onclick="runTask('exit_reco','전 전략 보유·손익 추천')">전 전략 보유·손익 추천</button>
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>
         <button class="runbtn" onclick="runTask('paper_tracker','페이퍼 추적')">페이퍼 추적</button>
         <button class="runbtn" onclick="runTask('preview','장중 예비후보')">장중예비</button>
@@ -6795,6 +6814,7 @@ function lcRender(){
           ${e.note?`<div style="color:#fbbf24;font-size:11px;max-width:340px">⚠ ${_lcEsc(e.note)}</div>`:''}
           ${sv==='v2'?((L.v2_models||{})[s.engine]?`<div style="color:#64748b;font-size:11px">v2 모델: ${_lcEsc(L.v2_models[s.engine].trained)} · 학습 ${L.v2_models[s.engine].n}건 · 지표 ${L.v2_models[s.engine].n_ic}개</div>`
             :'<div style="color:#fbbf24;font-size:11px">v2 모델 없음 — 저장하면 학습(1~3분), 그 전엔 v1 점수로 대체</div>'):''}
+          ${_R?_lcRecoHtml(a,i,s,e):''}
           ${sv==='ai'?((L.ai_engines||[]).includes(s.engine)?`<div style="color:#64748b;font-size:11px">개선 AI 모델 포함(학습 ${_lcEsc(L.ai_trained||'')})</div>`
             :'<div style="color:#fbbf24;font-size:11px">개선 AI 모델에 없음 — 저장하면 AI 재학습(수 분), 그 전엔 점수 없음(면제가 아니면 안 삼)</div>'):''}</td>
         <td>${A.slot_mode==='pool'?'<span style="color:#64748b;font-size:11px" title="칸 없음 모드 — 전략별 칸 수는 쓰지 않음">공유</span>':`<input type="number" min="1" max="10" step="1" value="${s.slots}" style="${inp};width:52px" onchange="lcSet('${a}',${i},'slots',this.value)">`}</td>
@@ -6874,6 +6894,29 @@ function lcRender(){
   ovRefresh(); recoRefresh();
 }
 function _lcMsg(h){ _LC_BOX.concat(['lc-real']).forEach(id=>setHtml('lc-msg-'+id,h)); }
+// [§118] 본계좌 — 고른 전략의 보유일·손절·익절 추천 요약(db/exit_reco.json, 토요일 13:00 전 전략 탐색)
+function _lcRecoHtml(a,i,s,e){
+  const R=((_lc&&_lc.exit_reco)||{})[e.live||s.engine];
+  const pc=v=>v==null?'없음':((v>0?'+':'')+v+'%'), n1=v=>v==null?'-':((v>0?'+':'')+Number(v).toFixed(1)+'%'),
+        n2=v=>v==null?'-':((v>0?'+':'')+Number(v).toFixed(2)+'%');
+  const sty='font-size:11px;margin-top:3px;max-width:430px;line-height:1.5;padding:4px 6px;border-radius:6px;background:rgba(56,189,248,.06);border:1px solid #1e3a5f';
+  if(!R) return `<div style="${sty};color:#64748b">🧭 보유일·손절·익절 추천 아직 없음 — 토요일 13:00 자동 계산(데이터+로그 [전 전략 보유·손익 추천])</div>`;
+  const C=R.current||{}, B=R.best||{}, ok=R.status==='권장';
+  const cond=`${R.slots}칸·${R.kind==='ai'?'AI':(R.kind||'v2')}${R.th!=null?'≥'+R.th:''}·${(R.years||[])[0]||''}~`;
+  const tip=`계산 조건: ${cond} (본계좌 ${R.in_account?'지금 설정':'기본값'}) · 해마다 칸 시뮬 · 이웃 평균 최고 조합이 '그 해 이전만 보고 골랐을 때' 해마다 60% 이상 지금 설정을 이겨야 권장 · 날 단위 평균 = 그날 후보 평균의 평균(2~3칸 계좌 성적은 이것을 따름, 분석 기록 12-10) · 계산 ${R.made||''}`;
+  const head=ok?`<b style="color:#34d399">권장</b> 보유 ${B.hold}일 · 손절 ${pc(B.stop)} · 익절 ${pc(B.take)} <span style="color:#94a3b8">(연복리 ${n1(B.cagr)} · MDD ${n1(B.mdd)} · 해마다 ${_lcEsc(R.wins||'-')})</span>
+      <button class="runbtn" style="padding:0 6px;font-size:11px;margin-left:4px" title="이 추천으로 보유일·손절·익절 칸을 채움(저장은 따로)" onclick="lcApplyReco('${a}',${i})">적용</button>`
+    :`<b style="color:#fbbf24">${_lcEsc(R.status||'')}</b> — ${R.why?_lcEsc(R.why):'바꿀 근거 없음'}${R.kind==='점수 없음'?' · 점수 모델 없음(기준 없이 계산)':''}${B.hold!=null?` <span style="color:#94a3b8">(탐색 최고 ${B.hold}일·${pc(B.stop)}·${pc(B.take)}, 해마다 ${_lcEsc(R.wins||'-')})</span>`:''}`;
+  const warn=(C.cagr!=null&&C.cagr<0)||(C.day_avg!=null&&C.day_avg<=0);
+  return `<div style="${sty};color:#cbd5e1" title="${_lcEsc(tip)}">🧭 ${head}<br>
+    <span style="color:${warn?'#fca5a5':'#94a3b8'}">기준 ${C.hold}일·${pc(C.stop)}·${pc(C.take)}: 연복리 ${n1(C.cagr)} · MDD ${n1(C.mdd)} · 날 단위 ${n2(C.day_avg)}${warn?' ⚠ 과거 기대값 0 이하':''}</span>
+    <span style="color:#64748b"> · ${_lcEsc(cond)}</span></div>`;
+}
+function lcApplyReco(a,i){
+  const s=_lcDraft[a].strategies[i], e=_lcEng(s.engine), R=((_lc&&_lc.exit_reco)||{})[e.live||s.engine];
+  if(!R||!R.best||R.best.hold==null) return;
+  s.holding=R.best.hold; s.stop=R.best.stop; s.take=R.best.take; lcRender();
+}
 function lcSet(a,i,k,v){
   const s=_lcDraft[a].strategies[i];
   if(k==='slots') s.slots=parseInt(v||'0',10)||0;

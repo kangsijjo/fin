@@ -325,6 +325,20 @@ try {
         -Action $a18b -Trigger $t18b -Settings $s18 -Principal $principal -Force | Out-Null
     Write-Host "[OK] StockAI\TradePlanPreclose(15:10) / TradePlanEvening(19:00) - Telegram trade preview" -ForegroundColor Green
 
+    # 19. Weekly holding x stop x take recommendation for every strategy (2026-12-10, system doc 118) - result only.
+    #     Saturday 13:00 (after the 02:00 setting search and the 07:00 weekend backfill), a few hours.
+    #     -> db\exit_reco.json, shown when a strategy is picked on the real-account settings screen.
+    Write-Host "[19/19] Registering weekly all-strategy exit recommendation (Saturday 13:00)..."
+    $a19 = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_exit_reco.bat" -Argument "auto"
+    $t19 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday -At "13:00"
+    $s19 = New-ScheduledTaskSettingsSet @pw `
+               -MultipleInstances IgnoreNew `
+               -StartWhenAvailable `
+               -ExecutionTimeLimit (New-TimeSpan -Hours 10)
+    Register-ScheduledTask -TaskName "StockAI\ExitReco" `
+        -Action $a19 -Trigger $t19 -Settings $s19 -Principal $principal -Force | Out-Null
+    Write-Host "[OK] StockAI\ExitReco (Saturday 13:00, holding/stop/take recommendation for every strategy)" -ForegroundColor Green
+
     Write-Host ""
     Write-Host "=== Registered Tasks ===" -ForegroundColor Cyan
     Get-ScheduledTask -TaskPath "\StockAI\" | Format-Table TaskName, State -AutoSize

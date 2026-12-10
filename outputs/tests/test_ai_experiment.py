@@ -208,8 +208,9 @@ def test_specs_follow_target(monkeypatch):
     import ai_model as AIM
     monkeypatch.setattr(AIM, "TARGET", "day")
     sp = X.specs()
-    assert sp["recent"] == ("y_day", "net_pct", True) and sp["live"][0] == "y_live_day" and sp["month"][0] == "y_rank"
-    assert X.default_variants() == ["month", "recent", "live", "combo"], "지금 목표(day)는 base 와 같아서 뺀다"
+    assert sp["recent"] == ("y_day", "net_pct", True, ()) and sp["live"][0] == "y_live_day" and sp["month"][0] == "y_rank"
+    assert X.default_variants() == ["month", "recent", "live", "combo", "dayfeat", "daytgt"], "지금 목표(day)는 base 와 같아서 뺀다"
+    assert sp["dayfeat"] == ("y_day", "net_pct", False, X.DAY_FEATS) and sp["daytgt"][0] == "y_yr"   # [§117]
     monkeypatch.setattr(AIM, "TARGET", "month")
     assert X.specs()["recent"][0] == "y_rank" and "day" in X.default_variants()
 
@@ -279,3 +280,56 @@ def test_dashboard_task_button():
     assert alt[1].endswith("ai_experiment.py") and alt[2:] == ["--seed-base", "100", "--from", "2019", "--recent-months", "12"]
     assert "ai_experiment_alt" in D._HEAVY_TASKS and "ai_experiment_alt" in D._AI_GROUP
     assert "runTask('ai_experiment_alt'" in src
+
+
+# ── [§117 2026-12-10] 날 단위 변형 · ③ 칸 시뮬 ─────────────────────────────────────
+
+def test_add_day_feats():
+    import ai_experiment as X
+    T = pd.DataFrame({"engine": ["a", "a", "a", "b"], "date": ["d1", "d1", "d2", "d1"], "year": ["2021"] * 4,
+                      "net_pct": [1.0, 3.0, 2.0, -1.0]})
+    X.add_day_feats(T)
+    assert np.allclose(T["n_sig_eng_l"], np.log1p([2, 2, 1, 1]))
+    assert np.allclose(T["n_sig_all_l"], np.log1p([3, 3, 1, 3])), "그날 전 전략 신호 수"
+    assert T.loc[1, "y_yr"] > T.loc[2, "y_yr"] > T.loc[0, "y_yr"], "같은 해 안 순위(날이 달라도 비교)"
+
+
+def test_wf_passes_day_feats_to_fit(monkeypatch):
+    import ai_experiment as X
+    import ai_model as AIM
+    _stub_models(monkeypatch)
+    seen = {}
+    real = AIM.fit
+
+    def fit(T, feats=None, y_col=None, win_col="net_pct", weight_fn=None):
+        seen.setdefault(y_col, feats)
+        return real(T, feats=feats, y_col=y_col, win_col=win_col, weight_fn=weight_fn)
+    monkeypatch.setattr(AIM, "fit", fit)
+    monkeypatch.setattr(AIM, "feature_list", lambda: ["f1"])
+    T = X.add_day_feats(X.add_day_rank(_T()))
+    X.add_live(T, {})
+    X.wf_scores(T, [2021], ["daytgt"], log=lambda *a: None)
+    assert seen["y_yr"] == ["f1", "n_sig_eng_l", "n_sig_all_l"]
+
+
+def test_slot_eval_rewards_good_scores():
+    """점수가 수익을 맞히는 열이 칸 시뮬에서 이겨야 하고, 판정도 그쪽을 고른다."""
+    import ai_experiment as X
+    rng = np.random.default_rng(0)
+    rows = []
+    for e in ("a", "b"):
+        for Y in (2021, 2022, 2023):
+            for k in range(120):
+                d = 20000000 + Y * 10000 + 100 + k * 2
+                for j in range(4):
+                    net = rng.normal(0, 5)
+                    rows.append({"engine": e, "Y": Y, "date": str(d), "entry_date": str(d), "exit_date": str(d + 5),
+                                 "code": f"{e}{j}{k % 7}", "net_pct": net, "is_live": e == "a",
+                                 "base": rng.uniform(0, 10), "good": 5 + net / 2})
+    P = pd.DataFrame(rows)
+    SL = X.slot_eval(P, ["base", "good"])
+    assert set(SL) == {"all", "base", "good"}
+    assert SL["good"]["cagr"] > SL["base"]["cagr"] and SL["good"]["cagr_live"] is not None
+    assert set(SL["good"]["years"]) == {2021, 2022, 2023}
+    rows_, best = X.verdict_slots(SL, ["base", "good"])
+    assert best == "good" and rows_[0]["years_won"] == "3/3"

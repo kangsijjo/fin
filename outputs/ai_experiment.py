@@ -11,10 +11,17 @@ ai_experiment.py — 개선 AI 를 더 잘 가르칠 방법을 **한 번 실행�
   live   정답(수익률)을 **실제 계좌 규칙**(전략별 보유일 + 손절·익절, 종가 판정 → 다음날 시가)으로 다시 매김 —
          모의·본계좌에서 쓰는 전략만(그 밖의 전략은 원래 정답). 학습표 정답은 '기본 보유일·손절 없음'이라 실제와 다르다.
   combo  day + recent + live 를 함께
-평가(두 가지)
+  [§117 2026-12-10] 날 단위 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 2026-12-10):
+  dayfeat  지금 목표 + 날 단위 피처(그날 그 전략 신호 수·그날 전 전략 신호 수, log1p)
+  daytgt   목표를 '같은 전략·같은 **해** 안 순위'로(날마다 다른 수익 수준을 배우게) + 날 단위 피처
+평가(세 가지)
   ① 같은 날 상위 2개 효과(%p) — 모든 전략, 원래 정답(엔진 기본 청산). 전체 · 해마다 · 최근 6개월
   ② 같은 날 상위 2개 효과 — **실제 계좌 전략만, 실제 규칙 정답**(라이브에서 실제로 벌 돈에 가장 가까움)
+  ③ [§117] **칸 시뮬** — 전략마다 따로, 점수 5 이상(그 전략 학습기간 중간 이상)만 점수순 3칸으로 해마다 굴린 수익
+     (전략 평균 연복리 · 해평균 MDD · 해마다 이김). '전부'(점수 무시, 모든 신호)도 기준선으로 같이 보인다.
+     실제 계좌에 가장 가까운 잣대 — 같은 날 순위(①②)가 좋아도 ③이 나쁘면 계좌는 못 번다.
 판정: base 보다 ①전체 · ①최근 · ②전체가 모두 낫고 해마다 4/6 이상 이기면 '추천'. 아니면 '지금 유지'.
+      ③은 따로 판정(연복리가 base 보다 높고 해마다 4/6 이상) — 둘 다 보고 사용자가 정한다.
   → 추천이 나와도 자동으로 바꾸지 않는다(사용자 확인 뒤 ai_model 에 반영).
 
 실행(평일 18:45 뒤·주말 · 약 1~2시간, 대부분 XGBoost 학습):  python ai_experiment.py
@@ -43,7 +50,10 @@ try:
 except Exception:
     pass
 
-VARIANTS = ("month", "day", "recent", "live", "combo")   # 기본 실행은 이 중 '지금 목표(ai_model.TARGET)와 같은 것'을 뺀다
+VARIANTS = ("month", "day", "recent", "live", "combo", "dayfeat", "daytgt")   # 기본 실행은 이 중 '지금 목표(ai_model.TARGET)와 같은 것'을 뺀다
+DAY_FEATS = ("n_sig_eng_l", "n_sig_all_l")   # [§117] 날 단위 피처(라이브에서도 그날 신호 목록으로 바로 셀 수 있는 것만)
+SLOT_N = 3                      # [§117] ③ 칸 시뮬 칸 수(점검 기본 3종목과 같게)
+SLOT_CUT = 5.0                  # [§117] ③ 칸 시뮬 매수 기준 — 점수 5 = 그 전략 학습기간 점수의 중간(점수 척도가 같아 공정)
 SEED_BASE = 42
 HALF_LIFE = 2.0                 # 년 — 최근 가중의 반감기
 LIVE_EXIT_MODE = "close"        # 손절·익절: 종가 판정 → 다음날 시가(KIS 모의매매 손절과 같은 보수적 규칙)
@@ -61,6 +71,18 @@ def add_day_rank(T):
     r = T.groupby(["engine", "date"])["net_pct"].rank(pct=True) - 0.5
     n = T.groupby(["engine", "date"])["net_pct"].transform("size")
     T["y_day"] = np.where(n >= 2, r, 0.0)
+    return T
+
+
+def add_day_feats(T):
+    """[§117] 날 단위 피처·목표. n_sig_eng = 그날 그 전략 신호 수, n_sig_all = 그날 학습표 전체(모든 전략) 신호 수
+    — 시장이 크게 빠진 날 신호가 몰리고 그 뒤 반등이 커서 '신호 평균'을 끌어올리는 효과(분석 기록 2026-12-10)를 배우게.
+    y_yr = 같은 전략·같은 해 안 순위(백분위 − 0.5) — 같은 날 순위(y_day)와 달리 '날마다 다른 수익 수준'을 남긴다."""
+    ne = T.groupby(["engine", "date"])["net_pct"].transform("size")
+    na = T.groupby("date")["net_pct"].transform("size")
+    T["n_sig_eng_l"] = np.log1p(ne.to_numpy(float))
+    T["n_sig_all_l"] = np.log1p(na.to_numpy(float))
+    T["y_yr"] = T.groupby(["engine", "year"])["net_pct"].rank(pct=True) - 0.5
     return T
 
 
@@ -140,15 +162,18 @@ def add_live(T, lab):
 
 
 def specs(target=None):
-    """변형 → (회귀 목표 열, 분류 '이익' 열, 최근 가중). [§107] recent·live 는 '지금 목표' 위에 얹어 시험한다
-    (목표를 같은 날 순위로 바꾼 뒤엔 recent = 같은 날 순위 + 최근 가중). month·day 는 목표 자체 비교."""
+    """변형 → (회귀 목표 열, 분류 '이익' 열, 최근 가중, 더할 피처). [§107] recent·live 는 '지금 목표' 위에 얹어 시험한다
+    (목표를 같은 날 순위로 바꾼 뒤엔 recent = 같은 날 순위 + 최근 가중). month·day 는 목표 자체 비교.
+    [§117] dayfeat·daytgt 는 날 단위 피처(DAY_FEATS)를 더한다."""
     import ai_model as AIM
     t = target or AIM.TARGET
-    return {"month": ("y_rank", "net_pct", False),
-            "day": ("y_day", "net_pct", False),
-            "recent": (AIM.Y_COLS[t], "net_pct", True),
-            "live": ("y_live_day" if t == "day" else "y_live", "net_live", False),
-            "combo": ("y_live_day", "net_live", True)}
+    return {"month": ("y_rank", "net_pct", False, ()),
+            "day": ("y_day", "net_pct", False, ()),
+            "recent": (AIM.Y_COLS[t], "net_pct", True, ()),
+            "live": ("y_live_day" if t == "day" else "y_live", "net_live", False, ()),
+            "combo": ("y_live_day", "net_live", True, ()),
+            "dayfeat": (AIM.Y_COLS[t], "net_pct", False, DAY_FEATS),
+            "daytgt": ("y_yr", "net_pct", False, DAY_FEATS)}
 
 
 def default_variants():
@@ -172,7 +197,7 @@ def wf_scores(T, years, variants, log=_log, retrain_base=False):
         if te.empty:
             continue
         tr = T[T["exit_date"] < f"{Y}0101"]
-        out = te[["engine", "date", "net_pct", "net_live", "is_live"]].copy()
+        out = te[["engine", "date", "net_pct", "net_live", "is_live", "code", "entry_date", "exit_date"]].copy()
         out["Y"] = Y
         t0 = time.time()
         if retrain_base:
@@ -192,8 +217,9 @@ def wf_scores(T, years, variants, log=_log, retrain_base=False):
         out["ens"] = out[["base", "v2"]].mean(axis=1, skipna=True)
         SP = specs()
         for v in variants:
-            yc, wc, rec = SP[v]
-            mv, metav = AIM.fit(tr, y_col=yc, win_col=wc, weight_fn=recency_weight_fn() if rec else None)
+            yc, wc, rec, extra = SP[v]
+            mv, metav = AIM.fit(tr, feats=(AIM.feature_list() + list(extra)) if extra else None,
+                                y_col=yc, win_col=wc, weight_fn=recency_weight_fn() if rec else None)
             out[v] = AIM.score_frame(te, mv, metav) if mv is not None else np.nan
         parts.append(out)
         log(f"  {Y}: 학습 {len(tr):,} / 채점 {len(te):,} ({time.time() - t0:.0f}s)")
@@ -236,6 +262,68 @@ def summarize(P, cols, months=6):    # months: '최근' 구간 길이(데이터 
                      "engines": sorted(P.loc[P["is_live"], "engine"].unique().tolist())}}
 
 
+def _cagr(rs):
+    v = float(np.prod([1 + r / 100 for r in rs])) if rs else 1.0
+    return ((v ** (1 / len(rs))) - 1) * 100 if rs else 0.0
+
+
+def slot_eval(P, cols, slots=SLOT_N, cut=SLOT_CUT):
+    """[§117] ③ 칸 시뮬 — 전략·해마다 '점수 ≥ cut' 후보를 점수순 slots 칸으로(setting_sweep.year_sim 규칙: 남은 현금/남은 칸,
+    보유 종목 재매수 금지, 엔진 기본 청산). '전부' = 점수 무시 모든 신호(기준선). 반환: 열마다 전략 평균 연복리·MDD·해별 평균."""
+    import setting_sweep as SW
+    if P.empty:
+        return {}
+    base = pd.DataFrame({"entry_date": pd.to_numeric(P["entry_date"], errors="coerce").fillna(0).astype(np.int64),
+                         "exit_date": pd.to_numeric(P["exit_date"], errors="coerce").fillna(0).astype(np.int64),
+                         "code": P["code"].astype(str), "net": P["net_pct"].astype(float),
+                         "engine": P["engine"].to_numpy(), "Y": P["Y"].to_numpy(), "is_live": P["is_live"].to_numpy()})
+    years = sorted(base["Y"].unique().tolist())
+    out = {}
+    for c in ["all"] + list(cols):
+        sc = np.full(len(P), 5.0) if c == "all" else P[c].to_numpy(float)
+        D = base.assign(score=sc)
+        D = D[~np.isnan(sc) & (sc >= cut)] if c != "all" else D
+        per_eng, yr_rows, mdds, live_c = {}, {y: [] for y in years}, [], []
+        for e in base["engine"].unique():
+            De = D[D["engine"] == e]
+            rs = []
+            for y in years:
+                g = De[De["Y"] == y]
+                r, m, _n = SW.year_sim(g, slots=slots) if len(g) else (0.0, 0.0, 0)
+                rs.append(r)
+                yr_rows[y].append(r)
+                mdds.append(m)
+            per_eng[e] = _cagr(rs)
+            if bool(base.loc[base["engine"] == e, "is_live"].any()):
+                live_c.append(per_eng[e])
+        out[c] = {"cagr": round(float(np.mean(list(per_eng.values()))), 2),
+                  "cagr_live": round(float(np.mean(live_c)), 2) if live_c else None,
+                  "mdd": round(float(np.mean(mdds)), 1),
+                  "years": {int(y): round(float(np.mean(v)), 2) for y, v in yr_rows.items()},
+                  "pos_share": round(float(np.mean([v > 0 for v in per_eng.values()])) * 100, 0)}
+    return out
+
+
+def verdict_slots(SL, cols, base="base"):
+    """③ 판정 — base 보다 전략 평균 연복리가 높고 해마다 4/6 이상 이기면 추천."""
+    rows, best = [], None
+    if not SL or base not in SL:
+        return rows, None
+    b = SL[base]
+    for c in cols:
+        if c == base or c not in SL:
+            continue
+        yrs = SL[c]["years"]
+        win = sum(1 for y, v in yrs.items() if v > b["years"].get(y, 0))
+        tot = len(yrs)
+        d = SL[c]["cagr"] - b["cagr"]
+        ok = d > 0 and tot and win / tot >= 4 / 6
+        rows.append({"variant": c, "d_cagr": round(d, 2), "years_won": f"{win}/{tot}", "recommend": bool(ok)})
+        if ok and (best is None or d > best["d_cagr"]):
+            best = rows[-1]
+    return rows, (best["variant"] if best else None)
+
+
 def verdict(S, cols, base="base"):
     """변형마다 base 대비 — ①전체·①최근·②전체 모두 낫고 해마다 4/6 이상 이기면 추천."""
     A, L = S["all"], S["live"]
@@ -259,7 +347,8 @@ def verdict(S, cols, base="base"):
 
 
 NAME = {"base": "지금 AI", "v2": "강도 v2", "ens": "v2+AI 평균", "day": "같은 날 순위", "recent": "최근 가중",
-        "live": "실제 규칙 정답", "combo": "날+최근+실제", "month": "같은 달 순위(예전)"}
+        "live": "실제 규칙 정답", "combo": "날+최근+실제", "month": "같은 달 순위(예전)",
+        "dayfeat": "날 단위 피처", "daytgt": "날 단위 목표", "all": "전부(점수 무시)"}
 
 
 def _in_trading_hours(now=None):
@@ -290,6 +379,7 @@ def run(variants=None, seeds=None, log=_log, seed_base=SEED_BASE, year_from=None
             return {"ok": False, "why": "학습표 없음(db/strength_v2/*_train.pkl)"}
         log(f"    학습표 {len(T):,}건 · {T['engine'].nunique()}전략")
         add_day_rank(T)
+        add_day_feats(T)                   # [§117]
         rules = live_rules()               # ② 평가(실제 계좌 전략·실제 규칙)에 늘 필요 — live·combo 를 빼도 만든다
         log(f"[2] 실제 계좌 규칙 정답 — {len(rules)}전략")
         lab = live_labels(daily, rules, log=log)
@@ -309,12 +399,17 @@ def run(variants=None, seeds=None, log=_log, seed_base=SEED_BASE, year_from=None
         return {"ok": False, "why": "비교할 해 없음(학습 표본 부족)"}
     S = summarize(P, cols, months=recent_months)
     rows, best = verdict(S, cols)
+    log(f"[4] 칸 시뮬({SLOT_N}칸 · 점수 ≥ {SLOT_CUT:g}) — 전략 {P['engine'].nunique()}개 × 해 {P['Y'].nunique()}개")
+    SL = slot_eval(P, cols)
+    srows, sbest = verdict_slots(SL, cols)
     res = {"ok": True, "made": datetime.now().strftime("%Y-%m-%d %H:%M"), "min": round((time.time() - t0) / 60, 1),
            "variants": list(variants), "names": dict({c: NAME.get(c, c) for c in cols},
                                                      base=f"지금 AI({AIM.TARGET_LABEL[AIM.TARGET]})"),
            "seeds": list(AIM.SEEDS), "years": [int(P["Y"].min()), int(P["Y"].max())], "recent_months": recent_months,
            "target": AIM.TARGET,
-           "half_life": HALF_LIFE, "live_exit_mode": LIVE_EXIT_MODE, "summary": S, "vs_base": rows, "best": best}
+           "half_life": HALF_LIFE, "live_exit_mode": LIVE_EXIT_MODE, "summary": S, "vs_base": rows, "best": best,
+           "slots": {"n": SLOT_N, "cut": SLOT_CUT, "by": SL, "vs_base": srows, "best": sbest}}
+    res["names"]["all"] = NAME["all"]
     for nm in ("experiment.json", f"experiment_{datetime.now():%Y%m%d_%H%M}.json"):   # 최신 + 기록(덮어쓰지 않게)
         with open(os.path.join(AIM.model_dir(), nm), "w", encoding="utf-8") as f:
             json.dump(res, f, ensure_ascii=False, indent=1)
@@ -326,7 +421,7 @@ def report(res, log=print):
         log(f"실패: {res.get('why')}")
         return
     S, N = res["summary"], res["names"]
-    cols = list(N)
+    cols = [c for c in N if c != "all"]
     log(f"\n{'=' * 92}\n개선 AI 학습 실험 — 같은 날 상위 2개 효과(%p, 클수록 좋음) · {res['min']}분 · {_cond(res)}\n{'=' * 92}")
     log(f"{'방식':<14}{'①전체':>8}{'①최근':>12}{'②실제전략·실제규칙':>18}{'②최근':>8}")
     for c in cols:
@@ -338,6 +433,16 @@ def report(res, log=print):
             f"해마다 {r['years_won']} {'→ 추천' if r['recommend'] else ''}")
     log(f"\n결론: {('「' + N[res['best']] + '」 로 바꾸면 나아질 근거가 있음 — 확인 후 반영') if res['best'] else '지금 AI 유지(확실히 나은 방식 없음)'}")
     log(f"② 대상 전략: {', '.join(S['live']['engines'])}")
+    SL = res.get("slots") or {}
+    if SL.get("by"):
+        log(f"\n③ 칸 시뮬({SL['n']}칸 · 점수 ≥ {SL['cut']:g}, 전략마다 따로) — 실제 계좌에 가장 가까운 잣대")
+        log(f"{'방식':<14}{'연복리(전략평균)':>16}{'실계좌전략':>11}{'해평균MDD':>10}{'플러스 전략':>10}  해마다")
+        for c, v in SL["by"].items():
+            log(f"{N.get(c, c):<14}{v['cagr']:>+15.1f}%{_f(v['cagr_live']):>11}{v['mdd']:>9.1f}%{v['pos_share']:>9.0f}%  "
+                + " ".join(f"{y}:{r:+.1f}" for y, r in v["years"].items()))
+        for r in SL["vs_base"]:
+            log(f"  {N[r['variant']]:<14} 연복리 {r['d_cagr']:+.2f}%p · 해마다 {r['years_won']} {'→ 추천' if r['recommend'] else ''}")
+        log(f"③ 결론: {('「' + N[SL['best']] + '」 가 칸 시뮬에서 나음 — 확인 후 반영') if SL['best'] else '칸 시뮬로는 지금 AI 보다 확실히 나은 방식 없음'}")
 
 
 def _cond(res):
@@ -351,7 +456,7 @@ def _f(v):
 
 def main():
     ap = argparse.ArgumentParser(description="개선 AI 학습 방법 비교(한 번 실행)")
-    ap.add_argument("--variants", default="", help="쉼표(비우면 지금 목표와 같은 것을 뺀 전부: month,day,recent,live,combo)")
+    ap.add_argument("--variants", default="", help="쉼표(비우면 지금 목표와 같은 것을 뺀 전부: month,day,recent,live,combo,dayfeat,daytgt)")
     ap.add_argument("--seeds", type=int, default=None, help="씨앗 수(빠르게 = 1, base 도 같은 조건으로 다시 학습)")
     ap.add_argument("--seed-base", type=int, default=SEED_BASE, help="첫 씨앗(기본 42 — 다르면 base 도 그 씨앗으로 다시 학습)")
     ap.add_argument("--from", dest="year_from", type=int, default=None, help="비교 시작 해(기본 ai_model.VALIDATE_FROM=2021)")
@@ -374,8 +479,12 @@ def main():
             S, N = res["summary"], res["names"]
             safe_send("🧪 [AI 학습 실험] " + f"{res['min']}분 · {_cond(res)} · 같은 날 상위 2개 효과 %p\n" + "\n".join(
                 f"  {N[c]}: 전체 {_f(S['all']['overall'].get(c))} · 최근 {_f(S['all']['recent'].get(c))} · "
-                f"실제 {_f(S['live']['overall'].get(c))}" for c in N)
-                + f"\n결론: {('「' + N[res['best']] + '」 추천 — 확인 후 반영') if res['best'] else '지금 AI 유지'}")
+                f"실제 {_f(S['live']['overall'].get(c))}" for c in N if c != "all")
+                + f"\n결론: {('「' + N[res['best']] + '」 추천 — 확인 후 반영') if res['best'] else '지금 AI 유지'}"
+                + ("\n③ 칸 시뮬(3칸·점수≥5) 연복리: " + " · ".join(
+                    f"{N.get(c, c)} {v['cagr']:+.1f}%" for c, v in (res.get('slots') or {}).get('by', {}).items())
+                   + f"\n③ 결론: {('「' + N[res['slots']['best']] + '」 나음') if (res.get('slots') or {}).get('best') else '지금 AI 유지'}"
+                   if (res.get('slots') or {}).get('by') else ""))
         else:
             safe_send(f"🧪 [AI 학습 실험] 실패: {res.get('why')}")
     except Exception:
