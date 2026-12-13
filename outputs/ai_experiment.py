@@ -14,6 +14,9 @@ ai_experiment.py — 개선 AI 를 더 잘 가르칠 방법을 **한 번 실행�
   [§117 2026-12-10] 날 단위 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 2026-12-10):
   dayfeat  지금 목표 + 날 단위 피처(그날 그 전략 신호 수·그날 전 전략 신호 수, log1p)
   daytgt   목표를 '같은 전략·같은 **해** 안 순위'로(날마다 다른 수익 수준을 배우게) + 날 단위 피처
+  [§123 2026-12-11] 전략 컨디션 — 그 전략이 요즘 먹히는 시기인가(신호일 **이전에 끝난** 매매만으로 계산, 미래 안 봄):
+  stratmom 지금 목표 + 전략 최근 성적 피처(최근 90·180일 청산 매매 평균 수익·승률·날 단위 평균·건수)
+  daymom   지금 목표 + 날 단위 피처 + 전략 최근 성적 피처
 평가(세 가지)
   ① 같은 날 상위 2개 효과(%p) — 모든 전략, 원래 정답(엔진 기본 청산). 전체 · 해마다 · 최근 6개월
   ② 같은 날 상위 2개 효과 — **실제 계좌 전략만, 실제 규칙 정답**(라이브에서 실제로 벌 돈에 가장 가까움)
@@ -50,8 +53,10 @@ try:
 except Exception:
     pass
 
-VARIANTS = ("month", "day", "recent", "live", "combo", "dayfeat", "daytgt")   # 기본 실행은 이 중 '지금 목표(ai_model.TARGET)와 같은 것'을 뺀다
+VARIANTS = ("month", "day", "recent", "live", "combo", "dayfeat", "daytgt", "stratmom", "daymom")   # 기본 실행은 이 중 '지금 목표(ai_model.TARGET)와 같은 것'을 뺀다
 DAY_FEATS = ("n_sig_eng_l", "n_sig_all_l")   # [§117] 날 단위 피처(라이브에서도 그날 신호 목록으로 바로 셀 수 있는 것만)
+SM_FEATS = ("sm_ret90", "sm_win90", "sm_day90", "sm_ret180", "sm_n90_l")   # [§123] 전략 최근 성적(신호일 이전 청산분만)
+SM_MIN_N = 5                    # [§123] 창 안 청산 매매가 이보다 적으면 비움(NaN — 모델이 '모름'으로 다룸)
 SLOT_N = 3                      # [§117] ③ 칸 시뮬 칸 수(점검 기본 3종목과 같게)
 SLOT_CUT = 5.0                  # [§117] ③ 칸 시뮬 매수 기준 — 점수 5 = 그 전략 학습기간 점수의 중간(점수 척도가 같아 공정)
 SEED_BASE = 42
@@ -83,6 +88,47 @@ def add_day_feats(T):
     T["n_sig_eng_l"] = np.log1p(ne.to_numpy(float))
     T["n_sig_all_l"] = np.log1p(na.to_numpy(float))
     T["y_yr"] = T.groupby(["engine", "year"])["net_pct"].rank(pct=True) - 0.5
+    return T
+
+
+def _win_stats(q, ex, val, w, min_n=SM_MIN_N):
+    """신호일 q(정수 일) 마다 [q−w, q) 안에 '끝난' 항목(ex = 끝난 날)의 val 평균·건수. 같은 날 끝난 것은 안 본다(보수적)."""
+    o = np.argsort(ex, kind="stable")
+    ex_s, v_s = ex[o], val[o]
+    cs = np.concatenate([[0.0], np.cumsum(v_s)])
+    hi = np.searchsorted(ex_s, q, side="left")
+    lo = np.searchsorted(ex_s, q - w, side="left")
+    n = hi - lo
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = (cs[hi] - cs[lo]) / n
+    return np.where(n >= min_n, m, np.nan), n
+
+
+def add_strat_feats(T):
+    """[§123] 전략 컨디션 피처 — 각 신호에 '그 전략의, 신호일 이전에 청산이 끝난 매매'만으로:
+    sm_ret90/180 = 최근 90/180일 평균 수익(%), sm_win90 = 승률, sm_day90 = 날 단위 평균(그날 신호 평균의 평균 —
+    그날 신호가 전부 끝난 날 기준), sm_n90_l = log1p(건수). 실매매에서도 그날 바로 계산할 수 있는 값만 쓴다."""
+    def _days(col):
+        return pd.to_datetime(T[col].astype(str).str[:8], format="%Y%m%d", errors="coerce").values.astype("datetime64[D]").astype("int64")
+    q_all, x_all = _days("date"), _days("exit_date")
+    net_all = T["net_pct"].to_numpy(float)
+    out = {k: np.full(len(T), np.nan) for k in SM_FEATS}
+    for _e, idx in T.groupby("engine").indices.items():
+        idx = np.asarray(idx)
+        q, x, v = q_all[idx], x_all[idx], net_all[idx]
+        ok = ~np.isnan(v) & (x > -10**8)
+        xe, ve = x[ok], v[ok]
+        if len(xe) == 0:
+            continue
+        r90, n90 = _win_stats(q, xe, ve, 90)
+        out["sm_ret90"][idx] = r90
+        out["sm_win90"][idx] = _win_stats(q, xe, (ve > 0).astype(float), 90)[0]
+        out["sm_ret180"][idx] = _win_stats(q, xe, ve, 180)[0]
+        out["sm_n90_l"][idx] = np.log1p(n90)
+        g = pd.DataFrame({"d": q[ok], "x": xe, "v": ve}).groupby("d").agg(x=("x", "max"), v=("v", "mean"))
+        out["sm_day90"][idx] = _win_stats(q, g["x"].to_numpy(), g["v"].to_numpy(float), 90, min_n=3)[0]
+    for k, v in out.items():
+        T[k] = v
     return T
 
 
@@ -173,7 +219,9 @@ def specs(target=None):
             "live": ("y_live_day" if t == "day" else "y_live", "net_live", False, ()),
             "combo": ("y_live_day", "net_live", True, ()),
             "dayfeat": (AIM.Y_COLS[t], "net_pct", False, DAY_FEATS),
-            "daytgt": ("y_yr", "net_pct", False, DAY_FEATS)}
+            "daytgt": ("y_yr", "net_pct", False, DAY_FEATS),
+            "stratmom": (AIM.Y_COLS[t], "net_pct", False, SM_FEATS),
+            "daymom": (AIM.Y_COLS[t], "net_pct", False, DAY_FEATS + SM_FEATS)}
 
 
 def default_variants():
@@ -348,7 +396,8 @@ def verdict(S, cols, base="base"):
 
 NAME = {"base": "지금 AI", "v2": "강도 v2", "ens": "v2+AI 평균", "day": "같은 날 순위", "recent": "최근 가중",
         "live": "실제 규칙 정답", "combo": "날+최근+실제", "month": "같은 달 순위(예전)",
-        "dayfeat": "날 단위 피처", "daytgt": "날 단위 목표", "all": "전부(점수 무시)"}
+        "dayfeat": "날 단위 피처", "daytgt": "날 단위 목표", "stratmom": "전략 컨디션", "daymom": "날 단위+컨디션",
+        "all": "전부(점수 무시)"}
 
 
 def _in_trading_hours(now=None):
@@ -380,6 +429,7 @@ def run(variants=None, seeds=None, log=_log, seed_base=SEED_BASE, year_from=None
         log(f"    학습표 {len(T):,}건 · {T['engine'].nunique()}전략")
         add_day_rank(T)
         add_day_feats(T)                   # [§117]
+        add_strat_feats(T)                 # [§123]
         rules = live_rules()               # ② 평가(실제 계좌 전략·실제 규칙)에 늘 필요 — live·combo 를 빼도 만든다
         log(f"[2] 실제 계좌 규칙 정답 — {len(rules)}전략")
         lab = live_labels(daily, rules, log=log)
@@ -456,7 +506,7 @@ def _f(v):
 
 def main():
     ap = argparse.ArgumentParser(description="개선 AI 학습 방법 비교(한 번 실행)")
-    ap.add_argument("--variants", default="", help="쉼표(비우면 지금 목표와 같은 것을 뺀 전부: month,day,recent,live,combo,dayfeat,daytgt)")
+    ap.add_argument("--variants", default="", help="쉼표(비우면 지금 목표와 같은 것을 뺀 전부: month,day,recent,live,combo,dayfeat,daytgt,stratmom,daymom)")
     ap.add_argument("--seeds", type=int, default=None, help="씨앗 수(빠르게 = 1, base 도 같은 조건으로 다시 학습)")
     ap.add_argument("--seed-base", type=int, default=SEED_BASE, help="첫 씨앗(기본 42 — 다르면 base 도 그 씨앗으로 다시 학습)")
     ap.add_argument("--from", dest="year_from", type=int, default=None, help="비교 시작 해(기본 ai_model.VALIDATE_FROM=2021)")

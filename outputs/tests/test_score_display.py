@@ -54,4 +54,4 @@ def test_call_sites_and_header():
     assert "_signal_strength_index(sidx_prefix, acct)" in src
     assert '_signal_strength_index("kis", "kis")' in src
     assert '<th class="r">강도</th>' not in src, "표 머리글은 '판정점수'(실제 판정 점수)"
-    assert src.count(">판정점수</th>") == 5
+    assert src.count(">판정점수</th>") == 6, "매매·보유 5곳 + 칸이 차서 못 산 신호(§122)"

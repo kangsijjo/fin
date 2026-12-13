@@ -1178,6 +1178,60 @@ def _alert_cash_short(shorts, dep, n_placed):
         pass
 
 
+def _slot_full_list(sigs, strength, skip_codes, handled, used=None, caps=None):
+    """[§122] 강도는 통과했는데 칸이 차서 '판단 차례가 오지 않은' 신호 — [{strategy, code, name, score, close, why}].
+    handled = 주문 루프에서 차례가 와서 사거나 다른 이유로 건너뛴 종목(그건 칸 탓이 아님), skip_codes = 보유·주문됨."""
+    out, seen = [], set()
+    for sg in sigs:
+        strat = str(sg.get("strategy", ""))
+        code = str(sg.get("code", "")).zfill(6)
+        if strat not in STRATEGY_MAX_SLOTS or code in skip_codes or code in handled or (code, strat) in seen:
+            continue
+        sc = strength.get((code, strat))
+        if not _strength_gate(strat, sc)[0]:
+            continue                                   # 강도 미달 — 칸이 비어 있어도 안 샀을 종목
+        seen.add((code, strat))
+        why = "빈 칸 없음"
+        if used is not None and caps is not None:
+            why += f" (보유 {used.get(strat, 0)}/{caps.get(strat, 0)})"
+        out.append({"strategy": strat, "code": code, "name": str(sg.get("name", "")),
+                    "score": None if sc is None else round(float(sc), 2),
+                    "close": float(sg.get("entry_price_close", 0) or 0),
+                    "signal_date": str(sg.get("signal_date") or sg.get("date") or ""), "why": why})
+    out.sort(key=lambda x: -(x["score"] if x["score"] is not None else -1))
+    return out
+
+
+def _record_slot_full(items, n_placed):
+    """[§122] 본계좌 — 칸이 차서 못 산 신호를 db/kiwoom_real/missed_YYYYMMDD.csv 에 남기고(대시보드 표) 하루 한 번 알림."""
+    if not items:
+        return
+    import csv as _csv
+    day = datetime.now().strftime("%Y%m%d")
+    sd = items[0].get("signal_date") or latest_macro_date()
+    p = f"{ORDERS_DIR}/missed_{day}.csv"
+    try:
+        os.makedirs(ORDERS_DIR, exist_ok=True)
+        with open(p, "w", newline="", encoding="utf-8-sig") as f:
+            w = _csv.DictWriter(f, fieldnames=["date", "signal_date", "strategy", "code", "name", "score", "close", "why"])
+            w.writeheader()
+            for x in items:
+                w.writerow(dict(x, date=day, signal_date=x.get("signal_date") or sd))
+    except Exception as e:
+        print(f"    [warn] 못 산 신호 기록 실패: {e}")
+    lines = [f"  {x['code']} {x['name']} — {x['strategy']} 점수 {x['score'] if x['score'] is not None else '-'}" for x in items[:6]]
+    if len(items) > 6:
+        lines.append(f"  … 외 {len(items) - 6}건")
+    msg = (f"🈵 [{LABEL}]{' (드라이런)' if DRY else ''} 칸이 차서 못 산 신호 {len(items)}건 (주문 {n_placed}건)\n"
+           + "\n".join(lines) + "\n  대시보드 본계좌 탭 '칸이 차서 못 산 신호'에서 이후 수익률을 볼 수 있습니다.")
+    print(f"[buy] 칸이 차서 못 산 신호 {len(items)}건 → {p}")
+    try:
+        import notifier
+        notifier.safe_send_once(msg, f"real_slot_full:{day}")
+    except Exception:
+        pass
+
+
 def _real_buy_allowed():
     """[§96] 본계좌 신규 매수 관문 — 본계좌 정지(손실 한도·수동·상태파일 이상) / 설정 파일 문제 / 전체 정지 스위치.
     막혀도 프로세스를 끝내지 않는다(익절 지정가·잔고 스냅샷은 그대로 — 모의의 guard_buy 는 exit 0)."""
@@ -1322,6 +1376,12 @@ def cmd_buy():
     if total_avail <= 0:
         print("[buy] 모든 슬롯 가득 — 주문 없음")
         _plan_note("빈 칸 없음 — 매수 없음")
+        if REAL:                                   # [§122] 칸이 차서 못 산 신호
+            _sf = _slot_full_list(sigs, strength, set(pos) | set(already), set(), slot_used, STRATEGY_MAX_SLOTS)
+            if PLAN:
+                _PLAN["slot_full"] = _sf
+            else:
+                _record_slot_full(_sf, 0)
         return
 
     # ── 거래대금 랭킹 맵 ─────────────────────────────────────────────────────
@@ -1385,6 +1445,7 @@ def cmd_buy():
                   total_avail)]
     else:
         _plan = [(k, sigs_by_strat.get(k, []), slot_avail[k]) for k in STRATEGY_PRIORITY]
+    handled = set()                               # [§122]
     for _grp, strat_sigs, avail in _plan:
         if n_placed >= total_avail:   # 전역 동시보유 상한(레거시 반영) 도달 — 과다매수 방지(2026-06-29)
             break
@@ -1402,6 +1463,7 @@ def cmd_buy():
             code = str(sig["code"]).zfill(6)
             name = str(sig.get("name", ""))
             close = float(sig.get("entry_price_close", 0) or 0)
+            handled.add(code)                     # [§122] 차례가 온 종목 — 사든 다른 이유로 건너뛰든 '칸 탓'은 아님
 
             if code in pos or code in already:
                 print(f"    [skip] {code} {name} — 이미 보유/주문됨")
@@ -1535,10 +1597,14 @@ def cmd_buy():
             time.sleep(0.5)   # 주문 간 간격 — 연속 발사 429 예방(2026-07-14)
 
     print(f"\n[buy] 주문 {n_placed}건 완료")
+    _sf = _slot_full_list(sigs, strength, set(pos) | set(already), handled, slot_used, STRATEGY_MAX_SLOTS) if REAL else []
     if PLAN:                               # [§110] 예고 — 알림 대신 결과에 담는다
         _PLAN["short"] = [{"code": c, "name": n, "why": w} for c, n, w in cash_short]
         _PLAN["failed"] = [{"code": c, "name": n, "why": w} for c, n, w in buy_failures]
+        _PLAN["slot_full"] = _sf
         return
+    if REAL and _sf:                       # [§122] 칸이 차서 못 산 신호 — 기록 + 하루 한 번 알림
+        _record_slot_full(_sf, n_placed)
     if buy_failures:
         _alert_buy_failures(buy_failures, n_placed)
     if REAL and cash_short:   # 모의계좌는 대상 아님(사용자 요청 2026-12-02: 본계좌만)

@@ -2563,7 +2563,7 @@ _RUN_TASKS = {
     # [2026-12-08] 개선 AI 학습 방법 비교(같은 날 순위·최근 가중·실제 규칙 정답) — 모델은 안 바꾸고 결과만(1~2시간)
     "ai_experiment": [_VENV_PYTHON, str(BASE / "ai_experiment.py")],
     # [§117] 날 단위 변형만(날 단위 피처·목표) — 지금 AI·강도 v2 와 같은 날 효과 + ③ 칸 시뮬(3칸·점수≥5)로 비교
-    "ai_experiment_day": [_VENV_PYTHON, str(BASE / "ai_experiment.py"), "--variants", "dayfeat,daytgt"],
+    "ai_experiment_day": [_VENV_PYTHON, str(BASE / "ai_experiment.py"), "--variants", "dayfeat,daytgt,stratmom,daymom"],   # [§123] +전략 컨디션
     # [§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운인지 확인
     "ai_experiment_alt": [_VENV_PYTHON, str(BASE / "ai_experiment.py"), "--seed-base", "100", "--from", "2019",
                           "--recent-months", "12"],
@@ -3373,6 +3373,42 @@ def _real_perf(snap, cf, today=None):
             "flows": [{"date": z["date"], "amount": int(z["amount"])} for z in items[-12:]]}
 
 
+def _real_missed(days=30):
+    """[§122] 본계좌 — 강도는 통과했는데 칸이 차서 못 산 신호(db/kiwoom_real/missed_YYYYMMDD.csv, 최근 days 개 파일)
+    + 신호 종가 대비 최근 종가(macro_data/daily 최신) 수익률 — '샀으면 어땠을까'를 보려고."""
+    files = sorted(REAL_DIR.glob("missed_*.csv"))[-days:]
+    if not files:
+        return {"rows": [], "last_date": None}
+    last = None
+    close = {}
+    try:
+        dl = sorted((BASE / "macro_data" / "daily").glob("*.csv"))
+        if dl:
+            last = dl[-1].stem
+            d = pd.read_csv(dl[-1], dtype={"code": str}, encoding="utf-8-sig")
+            d["code"] = d["code"].astype(str).str.zfill(6)
+            col = next((c for c in d.columns if c in ("close", "종가")), None)
+            if col:
+                close = dict(zip(d["code"], pd.to_numeric(d[col], errors="coerce")))
+    except Exception:
+        pass
+    rows = []
+    for f in reversed(files):
+        try:
+            df = pd.read_csv(f, dtype={"code": str, "date": str, "signal_date": str}, encoding="utf-8-sig").fillna("")
+        except Exception:
+            continue
+        for r in df.to_dict("records"):
+            c = str(r.get("code", "")).zfill(6)
+            c0 = float(r.get("close") or 0)
+            cn = close.get(c)
+            r["code"] = c
+            r["last_close"] = None if cn is None or pd.isna(cn) else float(cn)
+            r["ret_pct"] = round((r["last_close"] / c0 - 1) * 100, 2) if (r["last_close"] and c0 > 0) else None
+            rows.append(r)
+    return {"rows": rows[:80], "last_date": last}
+
+
 def get_kiwoom_real():
     import real_account as RA
     import live_config as LC
@@ -3389,6 +3425,7 @@ def get_kiwoom_real():
                           "account": (kst or {}).get("account"), "error": kerr}
     lc, _ = RA.read_json("loss_check.json")
     out["loss_check"] = lc or {}
+    out["missed"] = _real_missed()                                       # [§122] 칸이 차서 못 산 신호
     cf, _ = RA.read_json("cashflow.json")                              # [§121] 투자 원금·누적 수익률
     out["perf"] = _real_perf(snap, cf)
     out["perf_fetched"] = (cf or {}).get("fetched")
@@ -4483,6 +4520,14 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </table>
   </div>
   <div class="section">
+    <h2>🈵 칸이 차서 못 산 신호 <span id="real-missed-note" style="color:#8b949e;font-size:11px;font-weight:400">— 강도는 통과했는데 빈 칸이 없어 차례가 오지 않은 신호(최근 30일) · '이후'는 신호 종가 대비 최근 종가 (§122)</span></h2>
+    <table><thead><tr>
+      <th>매수일</th><th>전략</th><th>종목</th><th class="r" title="트레이더가 판정에 쓴 점수(전략 설정: v2 또는 AI)">판정점수</th><th class="r">신호 종가</th><th class="r">최근 종가</th><th class="r">이후</th><th>사유</th>
+    </tr></thead>
+    <tbody id="real-missed"><tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음</td></tr></tbody>
+    </table>
+  </div>
+  <div class="section">
     <h2>드라이런 기록 <span style="color:#8b949e;font-size:11px;font-weight:400">— 실주문이었다면 냈을 주문(최근 5거래일). 실제로는 아무 주문도 나가지 않았습니다</span></h2>
     <table><thead><tr>
       <th class="r">날짜</th><th class="r">시각</th><th>구분</th><th>종목</th><th>전략</th><th class="r">수량</th><th class="r">가격</th><th>내용</th>
@@ -4906,7 +4951,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" title="개선 AI 재학습 + 해마다 검증(수 분) — 평소엔 일요일 AI 파이프라인이 자동" onclick="runTask('ai_train','개선 AI 학습')">AI 학습</button>
         <button class="runbtn" title="개선 AI 를 더 잘 가르칠 방법 비교 — 같은 날 순위 목표 · 최근 해 가중 · 실제 계좌 규칙(보유일·손절·익절) 정답 · 셋 함께 · [§117] 날 단위 피처·목표를 지금 AI·강도 v2·평균과 해마다 워크포워드로 나란히(1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment','AI 학습 실험')">AI 학습 실험</button>
         <button class="runbtn" title="[§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운이었는지 확인(1~2시간, 장 마감 18:45 뒤). 지금 AI(같은 날 순위)와 예전(같은 달 순위)·최근 가중·실제 규칙 정답을 비교" onclick="runTask('ai_experiment_alt','AI 학습 실험(다른 씨앗·기간)')">실험 재확인</button>
-        <button class="runbtn" title="[§117] 날 단위 실험 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 12-10). 지금 AI 에 날 단위 피처(그날 신호 수)를 더한 것 · 목표를 같은 해 순위로 바꾼 것을 지금 AI·강도 v2 와 비교. 같은 날 효과 + 칸 시뮬(3칸·점수≥5, 전략마다 해별 수익)으로 판정(약 1시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment_day','AI 날 단위 실험')">날 단위 실험</button>
+        <button class="runbtn" title="[§117] 날 단위 실험 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 12-10). 지금 AI 에 날 단위 피처(그날 신호 수)를 더한 것 · 목표를 같은 해 순위로 바꾼 것 · [§123] 전략 컨디션(그 전략의 최근 90·180일 성적, 신호일 전에 끝난 매매만) · 둘을 합친 것을 지금 AI·강도 v2 와 비교. 같은 날 효과 + 칸 시뮬(3칸·점수≥5, 전략마다 해별 수익)으로 판정(약 1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment_day','AI 날 단위·전략 컨디션 실험')">날 단위·컨디션 실험</button>
         <button class="runbtn" title="강도 v2 재학습 — 모의계좌 두 계좌 + 강도매매 탭 전략(전략당 1~3분). 학습할 매매가 모자라면 기존 학습표·모델을 그대로 둠 · 평소엔 일요일 AI 파이프라인 [7]이 자동. 끝난 뒤 [AI 학습]을 누르면 개선 AI 도 새 학습표로 학습" onclick="runTask('strength_v2','강도 v2 학습')">강도 v2 학습</button>
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(수십 분, 장 마감 18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
@@ -7071,6 +7116,16 @@ function realRender(){
   setHtml('real-bal-note', S.deposit_basis?'— 매수 예산 기준: '+_lcEsc(S.deposit_basis):'');
   fillSlots('real-slots', R.slot_status||[]);
   const pos=R.positions||[];
+  // [§122] 칸이 차서 못 산 신호
+  const MS=(R.missed||{}), mr=MS.rows||[], d8=x=>x&&x.length===8?x.slice(4,6)+'/'+x.slice(6,8):(x||'');
+  setHtml('real-missed', mr.length?mr.map(r=>`<tr><td>${d8(String(r.date||''))}</td><td>${_lcEsc(r.strategy||'')}</td>
+    <td>${_lcEsc(r.name||'')} <span style="color:#64748b">${_lcEsc(r.code||'')}</span></td>
+    <td class="r">${r.score===''||r.score==null?'-':Number(r.score).toFixed(2)}</td><td class="r">${r.close?fmt(r.close):'-'}</td>
+    <td class="r">${r.last_close?fmt(r.last_close):'-'}</td>
+    <td class="r ${r.ret_pct==null?'':clr(r.ret_pct)}">${r.ret_pct==null?'-':((r.ret_pct>0?'+':'')+r.ret_pct+'%')}</td>
+    <td style="font-size:12px;color:#94a3b8">${_lcEsc(r.why||'')}</td></tr>`).join('')
+    :'<tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음 — 칸이 모자라 못 산 신호가 생기면 여기에 쌓입니다</td></tr>');
+  if(MS.last_date) setHtml('real-missed-note',`— 강도는 통과했는데 빈 칸이 없어 차례가 오지 않은 신호(최근 30일) · '이후' = 신호 종가 대비 ${d8(MS.last_date)} 종가 (§122)`);
   setHtml('real-pos', pos.length?pos.map(r=>{
     const ev=(r.evlt_amt!=null&&r.evlt_amt!=='')?r.evlt_amt:(Number(r.qty)||0)*(Number(r.cur_price)||0);
     const part=r.bot&&Number(r.bot_qty)!==Number(r.qty)?` <span style="color:#38bdf8">(자동 ${fmt(r.bot_qty)})</span>`:'';

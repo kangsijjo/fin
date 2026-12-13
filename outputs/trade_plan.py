@@ -176,6 +176,11 @@ def account_block(d, kind):
         lines.append(f"  ⚠ 잔액 부족으로 못 삼: {x.get('name')}({x.get('code')}) — {x.get('why')}")
     for x in d.get("failed") or []:
         lines.append(f"  ⚠ 계산 중 확인 실패: {x.get('name')}({x.get('code')}) — {x.get('why')}")
+    sf = d.get("slot_full") or []                  # [§122] 본계좌 — 강도는 통과했지만 칸이 차서 못 살 신호
+    if sf:
+        lines.append(f"  🈵 칸이 차서 못 살 신호 {len(sf)}건: " + ", ".join(
+            f"{x.get('name')}({x.get('strategy')} {x.get('score') if x.get('score') is not None else '-'})" for x in sf[:5])
+            + (f" 외 {len(sf) - 5}건" if len(sf) > 5 else ""))
     for x in d.get("notes") or []:
         lines.append(f"  ℹ {x}")
     if not d.get("ok", True):

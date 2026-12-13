@@ -691,3 +691,40 @@ def test_live_signal_real_rows_use_real_holding(tmp_path, monkeypatch):
     s = pd.read_csv(tmp_path / "db" / "kiwoom_real" / "signals.csv", dtype={"code": str})
     assert list(s["holding_days"]) == [15]
     assert row["holding_days"] == 20, "모의 신호 행은 건드리지 않는다"
+
+
+# ── [§122 2026-12-10] 칸이 차서 못 산 신호 ─────────────────────────────────────────
+def test_slot_full_signals_recorded_and_notified(real_kt, monkeypatch, captured_notifications):
+    kt, RA, tmp = real_kt
+    s0 = kt.STRATEGY_PRIORITY[0]
+    monkeypatch.setitem(kt.STRATEGY_MAX_SLOTS, s0, 1)
+    _signals(tmp, [("111111", s0, 10_000), ("222222", s0, 20_000), ("333333", s0, 30_000)])
+    api = FakeApi(quotes={c: (p, int(p * 1.3)) for c, p in (("111111", 10_000), ("222222", 20_000), ("333333", 30_000))})
+    kt._API_BUNDLE = api
+    kt.cmd_buy()                                                    # 드라이런 — 1칸이라 하나만 '삼'
+    d = tmp / "db" / "kiwoom_real"
+    dr = pd.read_csv(d / f"dryrun_{TODAY}.csv", dtype={"code": str})
+    bought = set(dr["code"])
+    assert len(bought) == 1
+    ms = pd.read_csv(d / f"missed_{TODAY}.csv", dtype={"code": str})
+    assert set(ms["code"]) == {"111111", "222222", "333333"} - bought, "칸이 차서 차례가 안 온 나머지"
+    assert all(ms["strategy"] == s0) and all(ms["why"].str.startswith("빈 칸 없음"))
+    assert any("칸이 차서 못 산 신호 2건" in m for m in captured_notifications)
+
+
+def test_slot_full_excludes_weak_and_held():
+    import kiwoom_trader as kt
+    st = next(iter(kt.STRATEGY_MAX_SLOTS))
+    sigs = [{"strategy": st, "code": "1", "name": "a", "entry_price_close": 100},
+            {"strategy": st, "code": "2", "name": "b", "entry_price_close": 100},
+            {"strategy": st, "code": "3", "name": "c", "entry_price_close": 100},
+            {"strategy": "남의전략", "code": "4", "name": "d"}]
+    strength = {("000001", st): 9.0, ("000002", st): 9.0, ("000003", st): 0.1}
+    exempt = st in kt.STRENGTH_EXEMPT
+    out = kt._slot_full_list(sigs, strength, skip_codes={"000002"}, handled=set())
+    codes = [x["code"] for x in out]
+    assert "000002" not in codes, "보유·주문된 것은 제외"
+    assert "000004" not in codes, "운용 안 하는 전략 제외"
+    assert ("000003" in codes) == exempt, "강도 미달은 칸이 비어도 안 샀을 종목(면제 전략만 예외)"
+    assert "000001" in codes
+    assert kt._slot_full_list(sigs, strength, set(), handled={"000001", "000003"})[0]["code"] == "000002"

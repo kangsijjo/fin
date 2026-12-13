@@ -209,7 +209,8 @@ def test_specs_follow_target(monkeypatch):
     monkeypatch.setattr(AIM, "TARGET", "day")
     sp = X.specs()
     assert sp["recent"] == ("y_day", "net_pct", True, ()) and sp["live"][0] == "y_live_day" and sp["month"][0] == "y_rank"
-    assert X.default_variants() == ["month", "recent", "live", "combo", "dayfeat", "daytgt"], "지금 목표(day)는 base 와 같아서 뺀다"
+    assert X.default_variants() == ["month", "recent", "live", "combo", "dayfeat", "daytgt", "stratmom", "daymom"], \
+        "지금 목표(day)는 base 와 같아서 뺀다"
     assert sp["dayfeat"] == ("y_day", "net_pct", False, X.DAY_FEATS) and sp["daytgt"][0] == "y_yr"   # [§117]
     monkeypatch.setattr(AIM, "TARGET", "month")
     assert X.specs()["recent"][0] == "y_rank" and "day" in X.default_variants()
@@ -333,3 +334,39 @@ def test_slot_eval_rewards_good_scores():
     assert set(SL["good"]["years"]) == {2021, 2022, 2023}
     rows_, best = X.verdict_slots(SL, ["base", "good"])
     assert best == "good" and rows_[0]["years_won"] == "3/3"
+
+
+# ── [§123 2026-12-11] 전략 컨디션 피처 ─────────────────────────────────────────────
+
+def test_strat_feats_no_lookahead_and_window():
+    """신호일 이전에 '끝난' 매매만 — 같은 날 끝난 것·미래 것은 안 본다. 90일 창 밖은 뺀다."""
+    import ai_experiment as X
+    rows = []
+    # 엔진 a: 2021-01-04~ 매일 신호, 5일 뒤 청산, 수익 = +1(1월) / −1(2월 이후)
+    for i, d in enumerate(pd.bdate_range("2021-01-04", periods=120)):
+        x = d + pd.Timedelta(days=5)
+        rows.append({"engine": "a", "date": d.strftime("%Y%m%d"), "exit_date": x.strftime("%Y%m%d"),
+                     "net_pct": 1.0 if d.month == 1 else -1.0})
+    rows.append({"engine": "b", "date": "20210301", "exit_date": "20210305", "net_pct": 50.0})   # 다른 전략은 안 섞임
+    T = X.add_strat_feats(pd.DataFrame(rows))
+    a = T[T.engine == "a"].reset_index(drop=True)
+    assert np.isnan(a.loc[0, "sm_ret90"]), "처음엔 끝난 매매가 없어 비움"
+    j = a.index[a.date == "20210201"][0]
+    assert a.loc[j, "sm_ret90"] == 1.0 and a.loc[j, "sm_win90"] == 1.0, "2/1 엔 1월 청산분(+1)만"
+    k = a.index[a.date == "20210601"][0]
+    assert a.loc[k, "sm_ret90"] == -1.0, "6/1 의 90일 창엔 2월 이후(−1)만 — 1월은 창 밖"
+    assert -1.0 < a.loc[k, "sm_ret180"] < 0, "180일 창엔 1월(+1)도 일부"
+    assert not np.isnan(a.loc[k, "sm_day90"]) and a.loc[k, "sm_n90_l"] > 0
+    # 같은 날 청산은 안 봄: 2021-01-11 신호 시점에 끝난 건 1/4~1/5 신호(1/9·1/10 청산)뿐 → 5건 미만이라 비움
+    m = a.index[a.date == "20210111"][0]
+    assert np.isnan(a.loc[m, "sm_ret90"])
+    assert np.isnan(T[T.engine == "b"]["sm_ret90"]).all()
+
+
+def test_specs_strat_variants():
+    import ai_experiment as X
+    sp = X.specs("day")
+    assert sp["stratmom"][3] == X.SM_FEATS and sp["daymom"][3] == X.DAY_FEATS + X.SM_FEATS
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "integrated_dashboard_server.py"),
+               encoding="utf-8").read()
+    assert '"--variants", "dayfeat,daytgt,stratmom,daymom"' in src
