@@ -724,6 +724,33 @@ def _task_missing_targets(exec_line):
     return miss
 
 
+def _task_recovered(path, last):
+    """[§126] 주간 작업이 실패한 뒤 같은 일을 수동으로 다시 돌려 완주했나 → 완주한 실행의 시작 시각('MM-DD HH:MM') 또는 None.
+    작업 스케줄러의 '마지막 결과'는 다음 정기 실행(일주일 뒤)까지 실패로 남는다. 그러면 이미 해결된 일로 매일 경보가 떠서
+    경보를 무시하는 습관이 생긴다(12-13 03:00 AIPipeline 실패 → 09:36 대시보드 재실행 완주 뒤에도 12-14 경보).
+    지금은 AI 파이프라인만 — 완주 표시('AI pipeline DONE')가 있는 로그로 확인할 수 있는 작업."""
+    if str(path).split(chr(92))[-1].lower() != "aipipeline" or not last:
+        return None
+    try:
+        t0 = datetime.strptime(str(last), "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+    for f in sorted(glob.glob(os.path.join(_LOGS, "ai_pipeline_*.log")), reverse=True):
+        try:
+            st = datetime.strptime(os.path.basename(f)[12:25], "%Y%m%d_%H%M")
+        except ValueError:
+            continue
+        if st <= t0:                       # 실패한 그 실행(또는 더 이전) — 여기서부터는 볼 필요 없음
+            break
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                if "AI pipeline DONE" in fh.read():
+                    return st.strftime("%m-%d %H:%M")
+        except Exception:
+            continue
+    return None
+
+
 def check_scheduled_tasks():
     """작업 스케줄러가 '실제로 무엇을 반환했는가'를 직접 읽는다.
 
@@ -747,7 +774,7 @@ def check_scheduled_tasks():
         return [("sched_tasks", "작업 스케줄러", False,
                  "등록된 StockAI/KIS 작업이 하나도 없습니다 — 작업이 통째로 사라졌을 수 있습니다")]
 
-    disabled, missing, failed = [], [], []
+    disabled, missing, failed, recovered = [], [], [], []
     for t in tasks:
         path = str(t.get("path", "?"))
         state = str(t.get("state", "")).lower()
@@ -761,6 +788,10 @@ def check_scheduled_tasks():
         if isinstance(rc, int) and rc not in _TASK_OK_RESULTS:
             hint = _TASK_ERR_HINT.get(rc, "")
             when = t.get("last") or "실행 이력 없음"
+            fixed = _task_recovered(path, t.get("last"))
+            if fixed:                     # [§126] 실패 뒤 수동 재실행으로 완주 — 경보 아님(정상 줄에 적어 둔다)
+                recovered.append(f"{path.split(chr(92))[-1]} {when} 실패 → {fixed} 재실행 완주")
+                continue
             failed.append(f"{path} rc={rc}"
                           + (f"({hint})" if hint else "")
                           + f" — 마지막 {when}")
@@ -780,7 +811,8 @@ def check_scheduled_tasks():
                     "마지막 실행 실패: " + " / ".join(failed[:4])))
     if not (disabled or missing or failed):
         out.append(("sched_tasks", "작업 스케줄러", True,
-                    f"정상(작업 {n}개 — 켜짐 상태·실행 대상·마지막 결과 모두 이상 없음)"))
+                    f"정상(작업 {n}개 — 켜짐 상태·실행 대상·마지막 결과 모두 이상 없음)"
+                    + (" · " + " / ".join(recovered) if recovered else "")))
     return out
 
 

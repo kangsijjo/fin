@@ -1608,6 +1608,32 @@ def test_task_check_never_fails_silently(monkeypatch):
     assert len(bad) == 1 and "하나도 없" in bad[0][3], bad
 
 
+def test_task_check_weekly_pipeline_failure_cleared_by_later_manual_run(monkeypatch, tmp_path):
+    """[§126] 03:00 정기 실행이 실패해도, 그 뒤 수동 재실행이 완주했으면 경보가 아니다.
+    작업 스케줄러의 마지막 결과는 다음 일요일까지 rc=1 로 남는다 — 이걸로 매일 경보하면 이미 해결된 일이다(12-14 오경보)."""
+    import watchdog as w
+    monkeypatch.setattr(w, "_on_windows", lambda: True)
+    monkeypatch.setattr(w, "_LOGS", str(tmp_path))
+    real = os.path.join(OUTPUTS, "watchdog.py")
+    pipe = _task(_BS + "StockAI" + _BS + "AIPipeline", result=1, exec_line=real, last="2026-12-13 03:00")
+    monkeypatch.setattr(w, "_query_scheduled_tasks", lambda: ([pipe], None))
+    (tmp_path / "ai_pipeline_20261213_0300.log").write_text("... FAILED at step preflight", encoding="utf-8")
+    bad = [r for r in w.check_scheduled_tasks() if not r[2]]
+    assert bad and "AIPipeline" in bad[0][3], "재실행 전에는 경보"
+    (tmp_path / "ai_pipeline_20261213_0936.log").write_text("[11] done\nAI pipeline DONE", encoding="utf-8")
+    rs = w.check_scheduled_tasks()
+    assert all(r[2] for r in rs) and "12-13 09:36 재실행 완주" in rs[0][3], rs
+    # 재실행이 끝 표시 없이 멈췄으면 여전히 경보
+    (tmp_path / "ai_pipeline_20261213_0936.log").write_text("[5] ...", encoding="utf-8")
+    assert [r for r in w.check_scheduled_tasks() if not r[2]]
+    # 같은 rc=1 이라도 다른 작업은 그대로 경보(파이프라인 완주 로그로 덮지 않는다)
+    (tmp_path / "ai_pipeline_20261213_0936.log").write_text("AI pipeline DONE", encoding="utf-8")
+    other = _task(_BS + "StockAI" + _BS + "KiwoomTraderAM", result=1, exec_line=real, last="2026-12-13 03:00")
+    monkeypatch.setattr(w, "_query_scheduled_tasks", lambda: ([other], None))
+    bad = [r for r in w.check_scheduled_tasks() if not r[2]]
+    assert bad and "KiwoomTraderAM" in bad[0][3]
+
+
 def test_task_query_is_locale_independent():
     """schtasks CSV 헤더는 로캘에 따라 번역된다 — 헤더 이름에 의존하면 안 된다.
 
