@@ -143,6 +143,16 @@ def _load_tables(engines=None, extra=None):
     T["ym"] = T["entry_date"].str[:6]
     T["year"] = T["entry_date"].str[:4]
     T = T.replace([np.inf, -np.inf], np.nan).reset_index(drop=True)
+    return add_targets(T)
+
+
+def add_targets(T):
+    """학습 목표 열 — y_rank(같은 전략·같은 달 순위), y_day(같은 전략·같은 날 순위, 후보 1개뿐인 날은 0). [§107]
+    [§124 2026-12-13] load_tables 밖에서 만든 학습표(테스트·다른 도구)도 fit 이 알아서 채우게 따로 뺐다
+    — 목표를 '같은 날 순위'로 바꾼 뒤 y_day 가 없는 표로 fit 하던 회귀 테스트 6개가 KeyError 로 깨져
+      12-13 일요일 AI 파이프라인이 사전 점검에서 멈췄다."""
+    if "ym" not in T.columns:
+        T["ym"] = T["entry_date"].astype(str).str[:6]
     T["y_rank"] = T.groupby(["engine", "ym"])["net_pct"].rank(pct=True) - 0.5
     g = T.groupby(["engine", "date"])["net_pct"]      # [§107] 같은 날 순위(후보 1개뿐인 날은 정보 없음 → 0)
     T["y_day"] = np.where(g.transform("size") >= 2, g.rank(pct=True) - 0.5, 0.0)
@@ -220,6 +230,8 @@ def fit(T, feats=None, y_col=None, win_col="net_pct", weight_fn=None):
     feats = feats or feature_list()
     if T is None or len(T) == 0:
         return None, "학습표 없음"
+    if y_col in Y_COLS.values() and y_col not in T.columns:     # [§124] 목표 열이 없는 표 — 여기서 만든다(원본은 그대로)
+        T = add_targets(T.copy())
     cnt = T["engine"].value_counts()
     engines = sorted(e for e, n in cnt.items() if n >= MIN_ENGINE_N)
     T = T[T["engine"].isin(engines)]
