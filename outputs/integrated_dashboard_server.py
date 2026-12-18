@@ -3105,7 +3105,7 @@ def api_pbt_run():
 
 # ── 9d. 모의매매 전략 설정 (2026-10-21) ─────────────────────────────────────────
 # 계좌별 전략(최대 4)·슬롯(합 10)·강도 기준·전략별 강도 면제·손절·익절을 대시보드에서 바꾼다.
-# 저장 = live_config.save(검증·백업·이력). 거래일 08:30~15:40 은 잠금. 화면은 두 번 확인하고, 서버는 confirm=2 를 요구.
+# 저장 = live_config.save(검증·백업·이력). 거래일 08:30~09:30·15:00~15:40 은 잠금(§131 — 장중 09:30~15:00 은 저장 가능). 화면은 두 번 확인하고, 서버는 confirm=2 를 요구.
 # 정기 신호(18:30)가 지났거나 휴장일이면 저장 직후 regen_signals.py 로 오늘 신호를 다시 만든다 → 다음 거래일 09:00 부터 새 방식.
 _LC_REGEN = {"proc": None}
 _LAG_NOTE = {
@@ -3290,6 +3290,13 @@ def api_live_config_save():
         return jsonify({"ok": False, "msg": str(e)[:400]}), 400
     regen = LC.needs_regen()
     msg = "저장됨 — 오늘 18:30 신호부터 새 설정, 다음 거래일 09:00 매수부터 적용"
+    try:                                           # [§131] 장중 저장 — 이미 가진 종목에 오늘 바로 걸리는 값 안내
+        from market_calendar import is_trading_day
+        if is_trading_day(datetime.now()) and datetime.now().strftime("%H%M") < "1500":
+            msg += (" · 보유 종목의 손절 기준·일일 손실 한도는 오늘 15:21 매도(모의 손절 점검은 다음 15분 점검)부터 새 값 — "
+                    "보유일은 산 날 기준 그대로, 오늘 걸어 둔 익절 지정가는 내일부터 새 값")
+    except Exception:
+        pass
     # 강도 v2 를 쓰는 계좌의 전략 중 모델이 없는 것은 학습(전략당 1~3분). 재생성이 필요하면 regen_signals 가 먼저 학습한다.
     try:
         import strength_model as SM
@@ -6877,7 +6884,7 @@ async function lcLoad(){
   _lcDraft=JSON.parse(JSON.stringify(_lc.config.accounts));
   lcRender();
 }
-// [§108] 잠금(거래일 08:30~15:40) 표시가 낮에 연 화면에 그대로 남아 저녁에도 저장 버튼이 꺼져 있던 문제 —
+// [§108] 잠금(거래일 08:30~09:30·15:00~15:40, §131) 표시가 낮에 연 화면에 그대로 남아 저녁에도 저장 버튼이 꺼져 있던 문제 —
 //   1분마다(화면이 보일 때) 잠금 상태만 다시 읽는다. 고치던 값(_lcDraft)은 그대로 둔다.
 async function lcLockRefresh(){
   if(!_lc) return;
@@ -6975,7 +6982,7 @@ function lcRender(){
       <span id="lc-msg" style="font-size:12px;color:#94a3b8"></span></div>
     <details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;color:#94a3b8">최근 변경 기록</summary>
       <div style="font-size:12px;color:#cbd5e1;margin-top:4px;line-height:1.7">${hist||'<span style="color:#64748b">아직 없음</span>'}</div></details>
-    <div style="font-size:11px;color:#64748b;margin-top:6px">빠진 전략으로 이미 산 종목은 원래 보유일·손절·익절대로 만기까지 갑니다 · 거래일 08:30~15:40 은 잠금 · 바꿀 때 두 번 확인합니다 · 백테스트 탭 '기간 백테스트'로 먼저 확인해 보세요</div>`;
+    <div style="font-size:11px;color:#64748b;margin-top:6px">빠진 전략으로 이미 산 종목은 원래 보유일·손절·익절대로 만기까지 갑니다 · 거래일 08:30~09:30(매수)·15:00~15:40(매도)만 잠금 — 장중 09:30~15:00 저장 가능 · 바꿀 때 두 번 확인합니다 · 백테스트 탭 '기간 백테스트'로 먼저 확인해 보세요</div>`;
   _LC_BOX.forEach(id=>setHtml(id,html.replace('id="lc-msg"',`id="lc-msg-${id}"`)));
   if(D.kiwoom_real){   // [§96] 본계좌 탭의 전용 설정 칸 — 저장은 같은 흐름(한 번에 같이 저장)
     setHtml('lc-real', `${L.locked?`<div style="padding:6px 10px;border-radius:6px;background:rgba(239,68,68,.08);border:1px solid #7f1d1d;color:#fca5a5;font-size:12px;margin-bottom:8px">🔒 ${_lcEsc(L.lock_msg)}</div>`:''}
@@ -6984,7 +6991,7 @@ function lcRender(){
         <button class="runbtn" style="background:#2563eb;color:#fff;${L.locked?'opacity:.5':''}" ${L.locked?'disabled':''} onclick="lcSave()">💾 변경 확인 후 저장</button>
         <button class="runbtn" onclick="lcLoad()">↺ 현재 설정 다시 불러오기</button>
         <span id="lc-msg-lc-real" style="font-size:12px;color:#94a3b8"></span></div>
-      <div style="font-size:11px;color:#64748b;margin-top:6px">모의계좌 설정과 같은 저장(한 번에 같이 저장) · 본계좌 칸을 고치지 않으면 계속 키움 안C 설정을 따릅니다 · 이미 산 종목은 원래 보유일·손절·익절대로 · 거래일 08:30~15:40 잠금</div>`);
+      <div style="font-size:11px;color:#64748b;margin-top:6px">모의계좌 설정과 같은 저장(한 번에 같이 저장) · 본계좌 칸을 고치지 않으면 계속 키움 안C 설정을 따릅니다 · 이미 산 종목은 원래 보유일·손절·익절대로 · 거래일 08:30~09:30·15:00~15:40 잠금(장중 09:30~15:00 저장 가능)</div>`);
   }
   ovRefresh(); recoRefresh();
 }

@@ -45,7 +45,11 @@ ALIAS = {"star_high_52w_20_filt": "high_52w_filt", "star_high_500d_20": "high_50
 SLOT_MODES = {"slots": "전략별 칸", "pool": "칸 없음(전체 10종목, 전략 안 순위 높은 순)"}
 STRENGTH_VERSIONS = {"v1": "공통(라이브 6전략 풀 학습, 예전 방식)", "v2": "전략별(그 전략 자신의 과거 매매로 학습, §62)"}
 # [2026-10-30 §82] 기본값 v2 — 설정에 강도 방식이 없으면 v2(모델 없는 전략은 트레이더가 v1 점수로 대체)
-LOCK_WINDOW = ("0830", "1540")      # 거래일 이 시간엔 변경 금지(장전 예열·매수·손절·만기매도가 도는 구간)
+# [§131 2026-12-18] 장중 전체(08:30~15:40) 잠금 → 트레이더가 실제로 도는 두 구간만 잠금(사용자 요청 "장중에 전략 수정 가능하게").
+#   08:30~09:30 = 08:50 예열 · 09:00 매수(재시도 포함) · 익절 지정가 발주 · 09:20 감시
+#   15:00~15:40 = 15:10 매도 예고 · 15:21 만기·손절 매도 · 15:40 잔고 기록
+#   그 사이에 저장해도 설정 파일은 임시 파일→교체(save)라 도중에 반쯤 쓴 파일을 읽는 일은 없다. 트레이더는 실행할 때마다 새로 읽는다.
+LOCK_WINDOWS = (("0830", "0930"), ("1500", "1540"))      # 거래일 이 시간엔 변경 금지
 SIGNAL_TIME = "1825"                # 이 시각 이후(또는 휴장일)에 바꾸면 오늘 신호를 새 설정으로 다시 만든다
 
 DEFAULT = {
@@ -298,7 +302,7 @@ def all_exempt(cfg=None):
 
 
 def is_locked(now=None):
-    """(잠김?, 사유) — 거래일 08:30~15:40 은 매매가 도는 시간이라 변경 금지."""
+    """(잠김?, 사유) — 거래일 08:30~09:30(매수)·15:00~15:40(매도)은 매매가 도는 시간이라 변경 금지(§131)."""
     now = now or datetime.now()
     try:
         from market_calendar import is_trading_day
@@ -306,8 +310,11 @@ def is_locked(now=None):
     except Exception:
         td = now.weekday() < 5
     hm = now.strftime("%H%M")
-    if td and LOCK_WINDOW[0] <= hm < LOCK_WINDOW[1]:
-        return True, f"장중(거래일 {LOCK_WINDOW[0][:2]}:{LOCK_WINDOW[0][2:]}~{LOCK_WINDOW[1][:2]}:{LOCK_WINDOW[1][2:]})엔 바꿀 수 없습니다 — 매매가 도는 중"
+    for a, b in LOCK_WINDOWS:
+        if td and a <= hm < b:
+            what = "매수" if a < "1200" else "매도"
+            return True, (f"지금(거래일 {a[:2]}:{a[2:]}~{b[:2]}:{b[2:]})은 {what}가 도는 시간이라 바꿀 수 없습니다 — "
+                          f"{b[:2]}:{b[2:]} 뒤에 저장하세요(장중 09:30~15:00 은 저장 가능)")
     return False, ""
 
 

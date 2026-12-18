@@ -101,6 +101,11 @@ def test_lock_and_regen_windows(monkeypatch):
     import market_calendar as MC
     monkeypatch.setattr(MC, "is_trading_day", lambda d=None, holidays=None: True)
     assert LC.is_locked(datetime(2026, 10, 21, 9, 0))[0]
+    assert LC.is_locked(datetime(2026, 10, 21, 9, 29))[0]
+    assert not LC.is_locked(datetime(2026, 10, 21, 9, 30))[0], "[§131] 장중 09:30~15:00 은 저장 가능"
+    assert not LC.is_locked(datetime(2026, 10, 21, 13, 20))[0]
+    assert not LC.is_locked(datetime(2026, 10, 21, 14, 59))[0]
+    assert LC.is_locked(datetime(2026, 10, 21, 15, 0))[0] and "매도" in LC.is_locked(datetime(2026, 10, 21, 15, 21))[1]
     assert LC.is_locked(datetime(2026, 10, 21, 15, 39))[0]
     assert not LC.is_locked(datetime(2026, 10, 21, 15, 40))[0]
     assert not LC.is_locked(datetime(2026, 10, 21, 8, 29))[0]
