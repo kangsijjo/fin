@@ -105,6 +105,8 @@ def test_block_hours():
     from datetime import datetime
     assert SCV._blocked(datetime(2026, 12, 8, 18, 0)) and not SCV._blocked(datetime(2026, 12, 8, 19, 0))
     assert not SCV._blocked(datetime(2026, 12, 6, 12, 0))
+    assert not SCV._blocked(datetime(2026, 12, 8, 12, 0)), "[§134] 거래일 낮 빈 시간(09:30~15:00)엔 스크립트도 돈다(대시보드와 같게)"
+    assert SCV._blocked(datetime(2026, 12, 8, 9, 10)) and SCV._blocked(datetime(2026, 12, 8, 15, 21))
 
 
 def test_dashboard_tab_api_and_run_args(monkeypatch, tmp_path):

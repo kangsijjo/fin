@@ -2602,14 +2602,14 @@ _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
 _HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "ai_experiment_day", "strategy_curves",
                 "real_exit_sweep", "exit_reco", "gap_check"}
-_HEAVY_WINDOW = ("0830", "1845")
+from market_calendar import HEAVY_WINDOW as _HEAVY_WINDOW   # [§134] 스크립트와 같은 값
 # [§129·§130 2026-12-18] 무거운 작업은 모두 PC 안 파일만 읽는다(증권사·KRX 접속 없음 — 결과는 매매와 무관한 파일에만 씀).
 #   그래서 막을 것은 '시작'이 매매·수집의 바쁜 순간과 겹치는 것뿐이다. 시작 직후 1~2분이 일봉 전체(500만 행)를 읽는 가장 무거운 때다.
 #   거래일 시작 허용: 09:30~15:00(09:00 매수·첫 점검 뒤 ~ 15:10 매도 예고 전) · 16:30~18:00(15:50 일봉 수집 뒤 ~ 18:10 애프터마켓 전)
 #   막음: 08:30~09:30 · 15:00~16:30(매도·일봉 파일 쓰는 중 — 반쯤 쓴 파일을 읽을 수 있음) · 18:00~18:45(신호 생성)
 #   이미 돌던 작업은 매도·신호 시간에도 계속 돈다 — 낮은 우선순위 + 램 32GB(12-18 증설)라 매매가 밀리지 않는다.
 #   실제 걸린 시간(24GB PC): 갭 검증 1분 · 보유·손익 탐색 5분 · 계좌 재현 4분 · AI 실험 54~59분 · 전 전략 추천 114분.
-_DAY_OK_WINDOWS = (("0930", "1500"), ("1630", "1800"))
+from market_calendar import HEAVY_DAY_OK as _DAY_OK_WINDOWS   # [§134] 스크립트와 같은 값(한 곳에서 정의)
 # [§129] 무거운 작업은 '낮은 우선순위'로 — 같은 PC의 매수·매도·수집이 CPU를 먼저 쓴다(저녁에도 해 없음)
 _LOW_PRI = getattr(_sp, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 

@@ -62,7 +62,7 @@ SLOT_CUT = 5.0                  # [§117] ③ 칸 시뮬 매수 기준 — 점�
 SEED_BASE = 42
 HALF_LIFE = 2.0                 # 년 — 최근 가중의 반감기
 LIVE_EXIT_MODE = "close"        # 손절·익절: 종가 판정 → 다음날 시가(KIS 모의매매 손절과 같은 보수적 규칙)
-TRADING_HOURS = ("0830", "1845")   # 장중 + 16:05 일봉 수집·18:30 신호 생성(대시보드 무거운 작업 차단과 같게)
+# [§134] 시작 허용 시간은 market_calendar.heavy_start_blocked(대시보드와 같은 규칙 — 거래일 09:30~15:00·16:30~18:00·18:45 뒤)
 
 
 def _log(*a):
@@ -401,8 +401,8 @@ NAME = {"base": "지금 AI", "v2": "강도 v2", "ens": "v2+AI 평균", "day": "�
 
 
 def _in_trading_hours(now=None):
-    now = now or datetime.now()
-    return now.weekday() < 5 and TRADING_HOURS[0] <= now.strftime("%H%M") < TRADING_HOURS[1]
+    import market_calendar as MC
+    return MC.heavy_start_blocked(now)
 
 
 def run(variants=None, seeds=None, log=_log, seed_base=SEED_BASE, year_from=None, recent_months=6):
@@ -515,7 +515,8 @@ def main():
     a = ap.parse_args()
     os.chdir(HERE)
     if _in_trading_hours() and not a.force:
-        print("평일 08:30~18:45 엔 돌리지 않습니다(장중·일봉 수집·신호 생성과 겹침) — 18:45 뒤에 실행하세요(--force 로 강행)")
+        import market_calendar as MC
+        print(f"지금은 매수·매도·일봉 수집·신호 생성 시간이라 돌리지 않습니다 — {MC.heavy_hours_text()}(--force 로 강행)")
         return 1
     vs = [v for v in a.variants.split(",") if v in SPECS]
     try:

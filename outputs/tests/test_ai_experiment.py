@@ -167,7 +167,8 @@ def test_run_writes_json_and_lock(monkeypatch, tmp_path):
 def test_trading_hours_guard():
     import ai_experiment as X
     from datetime import datetime
-    assert X._in_trading_hours(datetime(2026, 12, 8, 10, 0))          # 화요일 장중
+    assert X._in_trading_hours(datetime(2026, 12, 8, 9, 10))          # 화요일 09:00 매수 무렵
+    assert not X._in_trading_hours(datetime(2026, 12, 8, 10, 0)), "[§134] 낮 빈 시간엔 시작 가능(대시보드와 같게)"
     assert X._in_trading_hours(datetime(2026, 12, 8, 18, 0)), "18:30 신호 생성 전까지 막음"
     assert not X._in_trading_hours(datetime(2026, 12, 8, 19, 0))
     assert not X._in_trading_hours(datetime(2026, 12, 6, 10, 0))      # 토요일

@@ -35,7 +35,7 @@ except Exception:
 OUT_DIR = os.path.join(HERE, "db", "strategy_curves")
 KINDS = ("v2", "ai")
 KIND_NAME = {"v2": "강도 v2", "ai": "개선 AI"}
-BLOCK_HOURS = ("0830", "1845")    # 대시보드 무거운 작업 차단과 같게(장중·16:05 일봉 수집·18:30 신호 생성)
+# [§134] 시작 허용 시간은 market_calendar.heavy_start_blocked(대시보드와 같은 규칙 — 거래일 09:30~15:00·16:30~18:00·18:45 뒤)
 
 
 def _log(*a):
@@ -207,8 +207,8 @@ def run(start, end, slots=3, names=None, log=_log):
 
 
 def _blocked(now=None):
-    now = now or datetime.now()
-    return now.weekday() < 5 and BLOCK_HOURS[0] <= now.strftime("%H%M") < BLOCK_HOURS[1]
+    import market_calendar as MC
+    return MC.heavy_start_blocked(now)
 
 
 def main():
@@ -217,11 +217,12 @@ def main():
     ap.add_argument("--end", required=True)
     ap.add_argument("--slots", type=int, default=3)
     ap.add_argument("--names", default="", help="쉼표 구분(비우면 모든 전략)")
-    ap.add_argument("--force", action="store_true", help="평일 08:30~18:45 에도 실행(권장 안 함)")
+    ap.add_argument("--force", action="store_true", help="매매·수집 시간에도 실행(권장 안 함)")
     a = ap.parse_args()
     os.chdir(HERE)
     if _blocked() and not a.force:
-        print("평일 08:30~18:45 엔 돌리지 않습니다(장중·일봉 수집·신호 생성과 겹침) — 18:45 뒤에 실행하세요(--force 로 강행)")
+        import market_calendar as MC
+        print(f"지금은 매수·매도·일봉 수집·신호 생성 시간이라 돌리지 않습니다 — {MC.heavy_hours_text()}(--force 로 강행)")
         return 1
     names = [n.strip() for n in a.names.split(",") if n.strip()] or None
     try:

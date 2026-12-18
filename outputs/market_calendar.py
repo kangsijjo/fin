@@ -92,6 +92,31 @@ def is_trading_day(d=None, holidays: set | None = None) -> bool:
     return d.weekday() < 5 and d.strftime("%Y%m%d") not in hol
 
 
+# [§134 2026-12-18] 무거운 검증 작업(일봉 전체를 읽는 전략별 곡선·AI 실험·탐색 등)의 '시작' 허용 시간 — 대시보드와 각 스크립트 공통.
+#   거래일 08:30~18:45 중엔 09:30~15:00 · 16:30~18:00 에만 시작(매수·매도·일봉 수집·신호 생성 순간을 피함, §129·§130).
+#   종전엔 스크립트(strategy_curves·ai_experiment)가 08:30~18:45 를 따로 통째로 막아, 대시보드가 허용해도 스크립트가 바로 끝났다.
+HEAVY_WINDOW = ("0830", "1845")
+HEAVY_DAY_OK = (("0930", "1500"), ("1630", "1800"))
+
+
+def heavy_start_blocked(now=None) -> bool:
+    """지금 무거운 검증 작업을 시작하면 안 되는가(거래일 매매·수집 시간)."""
+    now = now or datetime.now()
+    try:
+        td = is_trading_day(now)
+    except Exception:
+        td = now.weekday() < 5
+    hm = now.strftime("%H%M")
+    if not (td and HEAVY_WINDOW[0] <= hm < HEAVY_WINDOW[1]):
+        return False
+    return not any(a <= hm < b for a, b in HEAVY_DAY_OK)
+
+
+def heavy_hours_text() -> str:
+    return "거래일엔 " + " · ".join(f"{a[:2]}:{a[2:]}~{b[:2]}:{b[2:]}" for a, b in HEAVY_DAY_OK) + \
+        f" · {HEAVY_WINDOW[1][:2]}:{HEAVY_WINDOW[1][2:]} 뒤, 휴일은 언제든"
+
+
 def prev_trading_day(d=None, holidays: set | None = None) -> date:
     """d 직전(당일 제외) 거래일."""
     d = _as_date(d or date.today())
