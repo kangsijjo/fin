@@ -2598,12 +2598,13 @@ _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 _HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "ai_experiment_day", "strategy_curves",
                 "real_exit_sweep", "exit_reco", "gap_check"}
 _HEAVY_WINDOW = ("0830", "1845")
-# [§129 2026-12-18] 1시간 안에 끝나고 PC 안 파일만 읽는 작업(증권사·KRX 접속 없음)은 거래일 낮의 '빈 시간'에도 시작 허용.
-#   09:30~13:30 = 09:00 매수·첫 점검 뒤 ~ 15:10 매도 예고 전(60분짜리도 14:30 전에 끝남)
-#   16:30~17:30 = 15:21 매도·15:50 일봉 수집 뒤 ~ 18:10 애프터마켓·18:30 신호 전
-#   그 밖(08:30~09:30 · 13:30~16:30 · 17:30~18:45)은 그대로 막고, 몇 시간 걸리는 작업(전 전략 추천·AI 실험·계좌 재현)은 저녁·휴일만.
-_DAY_OK_TASKS = {"strategy_curves", "gap_check", "real_exit_sweep"}
-_DAY_OK_WINDOWS = (("0930", "1330"), ("1630", "1730"))
+# [§129·§130 2026-12-18] 무거운 작업은 모두 PC 안 파일만 읽는다(증권사·KRX 접속 없음 — 결과는 매매와 무관한 파일에만 씀).
+#   그래서 막을 것은 '시작'이 매매·수집의 바쁜 순간과 겹치는 것뿐이다. 시작 직후 1~2분이 일봉 전체(500만 행)를 읽는 가장 무거운 때다.
+#   거래일 시작 허용: 09:30~15:00(09:00 매수·첫 점검 뒤 ~ 15:10 매도 예고 전) · 16:30~18:00(15:50 일봉 수집 뒤 ~ 18:10 애프터마켓 전)
+#   막음: 08:30~09:30 · 15:00~16:30(매도·일봉 파일 쓰는 중 — 반쯤 쓴 파일을 읽을 수 있음) · 18:00~18:45(신호 생성)
+#   이미 돌던 작업은 매도·신호 시간에도 계속 돈다 — 낮은 우선순위 + 램 32GB(12-18 증설)라 매매가 밀리지 않는다.
+#   실제 걸린 시간(24GB PC): 갭 검증 1분 · 보유·손익 탐색 5분 · 계좌 재현 4분 · AI 실험 54~59분 · 전 전략 추천 114분.
+_DAY_OK_WINDOWS = (("0930", "1500"), ("1630", "1800"))
 # [§129] 무거운 작업은 '낮은 우선순위'로 — 같은 PC의 매수·매도·수집이 CPU를 먼저 쓴다(저녁에도 해 없음)
 _LOW_PRI = getattr(_sp, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 
@@ -2645,7 +2646,7 @@ def _real_order_block(task, now=None):
 
 
 def _heavy_window_block(task, now=None):
-    """[2026-12-07] 국내 전체 확장 검증 작업이 거래일 낮(08:30~18:45)이면 막는 이유 문구, 아니면 ''."""
+    """[2026-12-07] 무거운 검증 작업 — 거래일 08:30~18:45 중 허용 시간(_DAY_OK_WINDOWS, §130) 밖이면 막는 이유 문구, 아니면 ''."""
     if task not in _HEAVY_TASKS:
         return ""
     now = now or datetime.now()
@@ -2657,14 +2658,11 @@ def _heavy_window_block(task, now=None):
     a, b = _HEAVY_WINDOW
     hm = now.strftime("%H%M")
     if td and a <= hm < b:
-        if task in _DAY_OK_TASKS:
-            if any(x <= hm < y for x, y in _DAY_OK_WINDOWS):
-                return ""
-            ws = " · ".join(f"{x[:2]}:{x[2:]}~{y[:2]}:{y[2:]}" for x, y in _DAY_OK_WINDOWS)
-            return (f"지금({now:%H:%M})은 거래일 매매·수집 시간이라 막았습니다. 낮에는 {ws}에 시작할 수 있고, "
-                    f"{b[:2]}:{b[2:]} 이후나 휴일엔 언제든 됩니다.")
-        return (f"지금({now:%H:%M})은 거래일 {a[:2]}:{a[2:]}~{b[:2]}:{b[2:]} — 수집·매매·18:30 신호 생성과 겹쳐 "
-                f"막았습니다(오래 걸리고 KRX·메모리를 많이 씀). {b[:2]}:{b[2:]} 이후나 휴일에 눌러 주세요.")
+        if any(x <= hm < y for x, y in _DAY_OK_WINDOWS):
+            return ""
+        ws = " · ".join(f"{x[:2]}:{x[2:]}~{y[:2]}:{y[2:]}" for x, y in _DAY_OK_WINDOWS)
+        return (f"지금({now:%H:%M})은 거래일 매수·매도·일봉 수집·신호 생성 시간이라 막았습니다. 거래일 낮에는 {ws}에 "
+                f"시작할 수 있고, {b[:2]}:{b[2:]} 이후나 휴일엔 언제든 됩니다.")
     return ""
 
 
@@ -4718,7 +4716,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <b style="color:#fbbf24">선정 방식</b>: 한 번에 여러 방식으로 돌립니다 — <b>계좌 설정</b>(각 계좌의 강도 v2·개선 AI 판단·기준 그대로 = 라이브와 같은 판단) ·
       <b>강도 v2 순</b> · <b>개선 AI 순</b> · <b>강도 v2+AI 평균 순</b>(두 점수 평균) · <b>거래대금 순</b>(점수 없이, 비교용). 계좌 설정과 같은 결과가 나오는 방식은 자동으로 뺍니다 ·
       점수는 워크포워드(해마다 그 이전 매매로 학습) · 손절은 종가 기준 · 왕복 0.33% — 실제 계좌 성적과 다를 수 있습니다.
-      버튼은 거래일 08:30~18:45 엔 막힙니다(수집·매매·신호 생성과 겹침).
+      거래일엔 09:30~15:00 · 16:30~18:00 · 18:45 뒤에 시작할 수 있습니다(매수·매도·일봉 수집·신호 생성 시간은 막음).
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
       <button class="runbtn" style="background:#2563eb;color:#fff" onclick="uniRun('universe_replay','6/30~ 계좌 재현',this)">6/30~ 계좌 재현(10~20분)</button>
@@ -4807,7 +4805,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <label style="font-size:13px;color:#cbd5e1">끝 <input type="date" id="sc-end" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
       <label style="font-size:13px;color:#cbd5e1">최대 종목 <input type="number" id="sc-slots" value="3" min="1" max="20" style="width:52px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
       <button class="runbtn" onclick="scLoad()">보기</button>
-      <button class="runbtn" id="sc-runbtn" style="background:#2563eb;color:#fff" onclick="scRun(this)" title="이 기간·종목 수로 모든 전략을 강도 v2 / 개선 AI 순으로 계산(20~60분 · 거래일엔 09:30~13:30·16:30~17:30·18:45 뒤, 휴일 언제든)">이 기간 계산</button>
+      <button class="runbtn" id="sc-runbtn" style="background:#2563eb;color:#fff" onclick="scRun(this)" title="이 기간·종목 수로 모든 전략을 강도 v2 / 개선 AI 순으로 계산(20~60분 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤, 휴일 언제든)">이 기간 계산</button>
       <span id="sc-daily" style="font-size:12px;color:#64748b"></span>
     </div>
     <div id="sc-status" style="font-size:12px;margin-bottom:6px"></div>
@@ -4964,14 +4962,14 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('ai_pipeline','AI 파이프라인(수집→학습)')">AI 파이프라인</button>
         <button class="runbtn" onclick="runTask('ai_dataset','AI 학습 데이터셋')">AI 데이터셋</button>
         <button class="runbtn" title="개선 AI 재학습 + 해마다 검증(수 분) — 평소엔 일요일 AI 파이프라인이 자동" onclick="runTask('ai_train','개선 AI 학습')">AI 학습</button>
-        <button class="runbtn" title="개선 AI 를 더 잘 가르칠 방법 비교 — 같은 날 순위 목표 · 최근 해 가중 · 실제 계좌 규칙(보유일·손절·익절) 정답 · 셋 함께 · [§117] 날 단위 피처·목표를 지금 AI·강도 v2·평균과 해마다 워크포워드로 나란히(1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment','AI 학습 실험')">AI 학습 실험</button>
-        <button class="runbtn" title="[§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운이었는지 확인(1~2시간, 장 마감 18:45 뒤). 지금 AI(같은 날 순위)와 예전(같은 달 순위)·최근 가중·실제 규칙 정답을 비교" onclick="runTask('ai_experiment_alt','AI 학습 실험(다른 씨앗·기간)')">실험 재확인</button>
-        <button class="runbtn" title="[§117] 날 단위 실험 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 12-10). 지금 AI 에 날 단위 피처(그날 신호 수)를 더한 것 · 목표를 같은 해 순위로 바꾼 것 · [§123] 전략 컨디션(그 전략의 최근 90·180일 성적, 신호일 전에 끝난 매매만) · 둘을 합친 것을 지금 AI·강도 v2 와 비교. 같은 날 효과 + 칸 시뮬(3칸·점수≥5, 전략마다 해별 수익)으로 판정(약 1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment_day','AI 날 단위·전략 컨디션 실험')">날 단위·컨디션 실험</button>
+        <button class="runbtn" title="개선 AI 를 더 잘 가르칠 방법 비교 — 같은 날 순위 목표 · 최근 해 가중 · 실제 계좌 규칙(보유일·손절·익절) 정답 · 셋 함께 · [§117] 날 단위 피처·목표를 지금 AI·강도 v2·평균과 해마다 워크포워드로 나란히(약 1시간 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment','AI 학습 실험')">AI 학습 실험</button>
+        <button class="runbtn" title="[§107] 같은 실험을 다른 씨앗(100~102)·더 긴 기간(2019~)·최근 12개월로 — 첫 결과가 운이었는지 확인(약 1시간 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤). 지금 AI(같은 날 순위)와 예전(같은 달 순위)·최근 가중·실제 규칙 정답을 비교" onclick="runTask('ai_experiment_alt','AI 학습 실험(다른 씨앗·기간)')">실험 재확인</button>
+        <button class="runbtn" title="[§117] 날 단위 실험 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 12-10). 지금 AI 에 날 단위 피처(그날 신호 수)를 더한 것 · 목표를 같은 해 순위로 바꾼 것 · [§123] 전략 컨디션(그 전략의 최근 90·180일 성적, 신호일 전에 끝난 매매만) · 둘을 합친 것을 지금 AI·강도 v2 와 비교. 같은 날 효과 + 칸 시뮬(3칸·점수≥5, 전략마다 해별 수익)으로 판정(약 1시간 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment_day','AI 날 단위·전략 컨디션 실험')">날 단위·컨디션 실험</button>
         <button class="runbtn" title="강도 v2 재학습 — 모의계좌 두 계좌 + 강도매매 탭 전략(전략당 1~3분). 학습할 매매가 모자라면 기존 학습표·모델을 그대로 둠 · 평소엔 일요일 AI 파이프라인 [7]이 자동. 끝난 뒤 [AI 학습]을 누르면 개선 AI 도 새 학습표로 학습" onclick="runTask('strength_v2','강도 v2 학습')">강도 v2 학습</button>
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
-        <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(수십 분 · 거래일엔 09:30~13:30·16:30~17:30·18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
-        <button class="runbtn" style="border-color:#7f1d1d" title="[§118] 모든 전략의 보유일 × 손절 × 익절 추천을 다시 계산 — 본계좌에 있는 전략은 지금 설정, 없는 전략은 본계좌 기본값(3칸·기준 점수). 몇 시간 걸림(장 마감 18:45 뒤), 토요일 13:00 자동. 결과는 본계좌 설정에서 전략을 고르면 요약으로 보임(db/exit_reco.json) — 설정은 안 바꿈" onclick="runTask('exit_reco','전 전략 보유·손익 추천')">전 전략 보유·손익 추천</button>
-        <button class="runbtn" title="[§119] 갭 필터 검증 — 신호는 전날 15:30 종가로 정해지고 다음날 09:00 시가에 산다. 그 사이(애프터마켓·밤사이) 크게 빠지거나 오른 종목을 거르면 나아지나? 본계좌 전략으로 하락·상승갭 규칙들을 해마다 칸 시뮬로 비교(수 분 · 거래일엔 09:30~13:30·16:30~17:30·18:45 뒤) → results/gap_check_날짜.json. 설정은 안 바꿈" onclick="runTask('gap_check','갭 필터 검증')">갭 필터 검증</button>
+        <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(약 5분 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
+        <button class="runbtn" style="border-color:#7f1d1d" title="[§118] 모든 전략의 보유일 × 손절 × 익절 추천을 다시 계산 — 본계좌에 있는 전략은 지금 설정, 없는 전략은 본계좌 기본값(3칸·기준 점수). 약 2시간 걸림(거래일엔 09:30~15:00·16:30~18:00·18:45 뒤), 토요일 13:00 자동. 결과는 본계좌 설정에서 전략을 고르면 요약으로 보임(db/exit_reco.json) — 설정은 안 바꿈" onclick="runTask('exit_reco','전 전략 보유·손익 추천')">전 전략 보유·손익 추천</button>
+        <button class="runbtn" title="[§119] 갭 필터 검증 — 신호는 전날 15:30 종가로 정해지고 다음날 09:00 시가에 산다. 그 사이(애프터마켓·밤사이) 크게 빠지거나 오른 종목을 거르면 나아지나? 본계좌 전략으로 하락·상승갭 규칙들을 해마다 칸 시뮬로 비교(약 1분 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤) → results/gap_check_날짜.json. 설정은 안 바꿈" onclick="runTask('gap_check','갭 필터 검증')">갭 필터 검증</button>
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>
         <button class="runbtn" onclick="runTask('paper_tracker','페이퍼 추적')">페이퍼 추적</button>
         <button class="runbtn" onclick="runTask('preview','장중 예비후보')">장중예비</button>
@@ -5798,7 +5796,7 @@ async function uniLoad(force){
     const x=T[t]||{}; if(x.running) anyRun=true;
     const st=x.running?`<span style="color:#38bdf8">⏳ 진행 중(PID ${x.pid})</span>`:(x.log_mtime?`<span style="color:#94a3b8">마지막 실행 ${_uniEsc(x.log_mtime)}</span>`:'<span style="color:#64748b">실행 기록 없음</span>');
     const tail=x.log_tail?`<div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:#64748b;white-space:pre-wrap;margin:2px 0 4px 14px">${_uniEsc(x.log_tail)}</div>`:'';
-    return `<div><b>${_UNI_TASK[t]}</b> ${st}${x.blocked&&!x.running?' <span style="color:#f59e0b">· 지금은 막힘(거래일 08:30~18:45)</span>':''}${tail}</div>`;
+    return `<div><b>${_UNI_TASK[t]}</b> ${st}${x.blocked&&!x.running?' <span style="color:#f59e0b">· 지금은 막힘(거래일엔 09:30~15:00·16:30~18:00·18:45 뒤)</span>':''}${tail}</div>`;
   }).join(''));
   uniReplay();
   clearTimeout(_uniTimer);

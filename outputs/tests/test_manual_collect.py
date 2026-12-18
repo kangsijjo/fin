@@ -100,26 +100,25 @@ def test_universe_tasks_registered_and_scripts_exist(dash):
 
 def test_universe_tasks_blocked_in_trading_daytime(dash):
     mon = datetime(2026, 12, 7)                                   # 월요일(거래일)
-    assert dash._heavy_window_block("universe_replay", mon.replace(hour=10))
+    assert dash._heavy_window_block("universe_replay", mon.replace(hour=8, minute=40)), "09:00 매수 준비와 겹침"
     assert dash._heavy_window_block("universe_replay", mon.replace(hour=18, minute=40)), "18:30 신호 생성과 겹침"
     assert dash._heavy_window_block("universe_replay", mon.replace(hour=19)) == ""
     assert dash._heavy_window_block("universe_replay", datetime(2026, 12, 6, 10)) == "", "휴일은 막지 않음"
     assert dash._heavy_window_block("strategy_full", mon.replace(hour=10)) == "", "다른 작업엔 영향 없음"
 
 
-def test_short_local_heavy_tasks_allowed_in_daytime_quiet_windows(dash):
-    """[§129] 전략별 곡선·갭 검증·본계좌 보유·손익 탐색은 거래일 09:30~13:30 · 16:30~17:30 에도 시작할 수 있다.
-    매수(09:00)·매도 예고(15:10)·매도(15:21)·일봉 수집(15:50)·신호(18:30) 근처는 그대로 막는다."""
+def test_heavy_tasks_allowed_in_daytime_quiet_windows(dash):
+    """[§129·§130] 무거운 검증 작업은 모두 거래일 09:30~15:00 · 16:30~18:00 에 시작할 수 있다(램 32GB·낮은 우선순위).
+    매수(09:00)·매도 예고(15:10)·매도(15:21)·일봉 수집(15:50)·신호(18:30) 근처 시작은 그대로 막는다."""
     mon = datetime(2026, 12, 7)
-    for t in ("strategy_curves", "gap_check", "real_exit_sweep"):
-        for h, m in ((9, 30), (12, 17), (13, 29), (16, 30), (17, 29)):
+    for t in sorted(dash._HEAVY_TASKS):
+        for h, m in ((9, 30), (12, 17), (14, 59), (16, 30), (17, 59)):
             assert dash._heavy_window_block(t, mon.replace(hour=h, minute=m)) == "", (t, h, m)
-        for h, m in ((8, 40), (9, 10), (13, 30), (15, 0), (16, 10), (17, 30), (18, 40)):
+        for h, m in ((8, 30), (9, 10), (15, 0), (15, 21), (16, 10), (18, 0), (18, 40)):
             msg = dash._heavy_window_block(t, mon.replace(hour=h, minute=m))
-            assert msg and "09:30~13:30" in msg, (t, h, m)
-        assert dash._heavy_window_block(t, mon.replace(hour=19)) == ""
-    for t in ("universe_replay", "exit_reco", "ai_experiment", "ai_experiment_day"):   # 몇 시간짜리는 그대로 저녁·휴일만
-        assert dash._heavy_window_block(t, mon.replace(hour=10)), t
+            assert msg and "09:30~15:00" in msg, (t, h, m)
+        assert dash._heavy_window_block(t, mon.replace(hour=18, minute=45)) == ""
+        assert dash._heavy_window_block(t, datetime(2026, 12, 6, 15, 21)) == "", "휴일은 막지 않음"
     assert dash._LOW_PRI == getattr(__import__("subprocess"), "BELOW_NORMAL_PRIORITY_CLASS", 0)
 
 
