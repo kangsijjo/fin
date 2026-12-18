@@ -271,16 +271,17 @@ def history_years():
 
 
 # ── 시뮬 ─────────────────────────────────────────────────────────────────────
-def equity_curve(trades, price_map, cal, slots=SLOTS, capital=CAPITAL0):
+def equity_curve(trades, price_map, cal, slots=SLOTS, capital=CAPITAL0, detail=None):
     """capital_simulator.simulate_capital(MTM) 과 같은 규칙으로 **일별** 자본을 돌려준다.
     (같은 날 후보는 score 큰 순, 예산 = 현금/남은 빈 슬롯, 청산은 exit_date 도달 시 net_pct 적용,
-     기간 마지막 날 미청산 포지션은 그날 종가로 평가.) 반환: (equity Series, 실제 진입 net 목록)"""
+     기간 마지막 날 미청산 포지션은 그날 종가로 평가.) 반환: (equity Series, 실제 진입 net 목록)
+    [§135] detail 에 빈 리스트를 주면 '실제로 산 매매'(칸이 차서 못 산 신호 제외)를 한 줄씩 채운다 — trade_rows 참고."""
     eq = pd.Series(float(capital), index=cal, dtype=float)
     if not trades:
         return eq, []
     T = pd.DataFrame([{"e": str(t.entry_date), "x": str(t.exit_date), "c": str(t.code),
                        "p": float(t.entry_price), "n": float(t.net_pct),
-                       "s": float(getattr(t, "score", 0) or 0)} for t in trades]).sort_values("e")
+                       "s": float(getattr(t, "score", 0) or 0), "i": i} for i, t in enumerate(trades)]).sort_values("e")
     by = {d: g.sort_values("s", ascending=False) for d, g in T.groupby("e")}
     cash, pos, taken = float(capital), [], []
     for d in cal:
@@ -306,6 +307,8 @@ def equity_curve(trades, price_map, cal, slots=SLOTS, capital=CAPITAL0):
                     break
                 pos.append({"c": r.c, "x": r.x, "v": v, "p": r.p, "n": r.n})
                 taken.append(r.n)
+                if detail is not None:
+                    detail.append((trades[r.i], v))
                 cash -= v
         keep = []
         for p in pos:                                  # 오늘 종가 청산분
@@ -319,7 +322,64 @@ def equity_curve(trades, price_map, cal, slots=SLOTS, capital=CAPITAL0):
             px = price_map.get((p["c"], d))
             inv += p["v"] * (px / p["p"] if px and p["p"] > 0 else 1.0)
         eq[d] = cash + inv
+    if detail is not None and cal:
+        detail[:] = trade_rows(detail, price_map, cal[-1])
     return eq, taken
+
+
+# ── [§135 2026-12-18] 실제로 산 매매 내역(대시보드: 전략을 누르면 표) ─────────────────────────────
+EXIT_WHY = {"hold_exit": "만기", "default": "만기", "stop_loss": "손절", "take_profit": "익절", "trailing_stop": "추적 손절",
+            "time_stop": "시간 손절", "eod": "당일 청산", "stop": "손절", "take": "익절"}
+
+
+def trade_rows(picked, price_map, last_day):
+    """[(매매, 투자금)] → 화면용 행. 기간 끝까지 안 판 것은 open=True · 수익률은 마지막 날 종가 평가(비용 전)."""
+    out = []
+    for t, v in picked:
+        ep = float(getattr(t, "entry_price", 0) or 0)
+        xd = str(t.exit_date)
+        open_ = xd > str(last_day)
+        sc = getattr(t, "score", None)
+        try:
+            sc = None if sc is None or sc != sc or float(sc) <= -1 else round(float(sc), 2)   # -1 = 점수 없음(slot_score.UNSCORED)
+        except (TypeError, ValueError):
+            sc = None
+        row = {"code": str(t.code).zfill(6), "entry_date": str(t.entry_date), "exit_date": xd,
+               "entry_price": round(ep), "amount": round(float(v)), "score": sc, "open": open_,
+               "why": EXIT_WHY.get(str(getattr(t, "exit_why", None) or getattr(t, "exit_reason", "default")), "만기")}
+        hd = getattr(t, "holding_days", None)
+        row["hold"] = int(hd) if isinstance(hd, (int, np.integer)) and hd > 0 else None
+        if open_:
+            last = price_map.get((str(t.code), str(last_day)))
+            row["ret"] = round((last / ep - 1) * 100, 2) if last and ep > 0 else None
+            row["exit_price"] = round(last) if last else None
+            row["why"] = "기간 끝 보유 중"
+        else:
+            row["ret"] = round(float(t.net_pct), 2)
+            xp = getattr(t, "exit_price", None)
+            row["exit_price"] = round(float(xp)) if xp else (round(ep * (1 + float(getattr(t, "gross_pct", t.net_pct)) / 100))
+                                                              if ep > 0 else None)
+        row["pnl"] = round(float(v) * (row["ret"] or 0) / 100)
+        out.append(row)
+    return out
+
+
+def name_map(path=None):
+    """code → 종목명(./name_cache.csv). 없거나 못 읽으면 {}."""
+    path = path or os.path.join(HERE, "name_cache.csv")
+    try:
+        d = pd.read_csv(path, dtype={"code": str}, encoding="utf-8-sig")
+        return dict(zip(d["code"].astype(str).str.zfill(6), d["name"].astype(str)))
+    except Exception:
+        return {}
+
+
+def add_names(rows_by_key, names=None):
+    names = names if names is not None else name_map()
+    for rows in rows_by_key.values():
+        for r in rows:
+            r["name"] = names.get(r["code"], "")
+    return rows_by_key
 
 
 def curve_stats(eq):
@@ -389,6 +449,11 @@ def _job_path(job):
     return os.path.join(OUT_DIR, f"{job}.json")
 
 
+def trades_path(job, archive=False):
+    """[§135] 줄마다 실제로 산 매매 — 상태 JSON 은 3초마다 화면이 읽어 가볍게 두고, 내역은 따로(누를 때만 읽음)."""
+    return os.path.join(OUT_DIR, "archive" if archive else "", "trades", f"{job}.json")
+
+
 def write_json_atomic(path, obj, tries=20, wait=0.25):
     """상태 JSON 원자적 기록 — **실패해도 예외를 던지지 않는다**(→ 성공 여부 bool).
 
@@ -429,12 +494,18 @@ def _cleanup():
     if not old:
         return
     arc = os.path.join(OUT_DIR, "archive")
-    os.makedirs(arc, exist_ok=True)
+    os.makedirs(os.path.join(arc, "trades"), exist_ok=True)
     for p in old:
         try:
             os.replace(p, os.path.join(arc, os.path.basename(p)))
         except Exception:
             pass
+        tp = trades_path(os.path.basename(p)[:-5])                    # [§135] 내역도 같이 보관 폴더로
+        if os.path.exists(tp):
+            try:
+                os.replace(tp, trades_path(os.path.basename(p)[:-5], archive=True))
+            except Exception:
+                pass
 
 
 def _notify(text):
@@ -445,15 +516,15 @@ def _notify(text):
         pass
 
 
-def _result_row(n, live_label, warm, tw, eff_end, win, df, market_cagr, slots=SLOTS):
-    """기간 안 진입 매매(tw) → 결과 행 + 일수익(%) 시계열. (score 큰 순으로 슬롯 배정)"""
+def _result_row(n, live_label, warm, tw, eff_end, win, df, market_cagr, slots=SLOTS, detail=None):
+    """기간 안 진입 매매(tw) → 결과 행 + 일수익(%) 시계열. (score 큰 순으로 슬롯 배정) · [§135] detail: 실제로 산 매매"""
     from capital_simulator import build_price_lookup
     done = [t for t in tw if str(t.exit_date) <= eff_end]
     pm = {}
     if tw:
         codes = {str(t.code) for t in tw}
         pm, _ = build_price_lookup(df[df["code"].astype(str).isin(codes) & df["date"].isin(win)])
-    eq, taken = equity_curve(tw, pm, win, slots=slots)
+    eq, taken = equity_curve(tw, pm, win, slots=slots, detail=detail)
     del pm
     nets = [t.net_pct for t in done]
     row = {"strategy": n, "live": live_label, "warmup": warm,
@@ -522,7 +593,7 @@ def apply_exits(trades, panel, stop=None, take=None, mode="close"):
             continue
         cost = float(getattr(t, "gross_pct", t.net_pct) or 0) - float(t.net_pct)
         g = (px / ep - 1) * 100
-        out.append(SimpleNamespace(entry_date=t.entry_date, exit_date=xd, code=t.code, entry_price=ep,
+        out.append(SimpleNamespace(entry_date=t.entry_date, exit_date=xd, code=t.code, entry_price=ep, exit_price=px,
                                    gross_pct=g, net_pct=g - cost, score=getattr(t, "score", 0), exit_why=why))
     return out
 
@@ -650,6 +721,7 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
     meq = (1 + m / 100).cumprod() * CAPITAL0
     state["market"] = {"name": "시장(일봉 유니버스 동일가중)", **curve_stats(meq)}   # [2026-12-07] 통합 뒤 = 국내 전체
     base_tw, base_meta = {}, {}                 # [12-08] 기본 줄: 전략마다 기간 매매를 모아 점수를 한꺼번에 매긴 뒤 계산
+    trades_out = {}                             # [§135] 줄 이름 → 실제로 산 매매
     import strategy_engine as E
     R = {}
     kept = {}                                   # 강도 모드: 전략별 기간 내 매매(강도는 한꺼번에 계산)
@@ -703,8 +775,9 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
         tw = base_tw[n]
         tr = SS.rank_by_score({n: tw}, base_sc)[n] if n in base_sc else tw
         try:
+            trades_out[n] = []
             row, R[n], n_done = _result_row(n, live.get(n, ""), warmup_days(smap[n]), tr, eff_end, win, df,
-                                            state["market"]["cagr"], slots=slots)
+                                            state["market"]["cagr"], slots=slots, detail=trades_out[n])
             if rank_score:
                 row["rank_kind"] = kinds.get(n, "v2") if n in base_sc else "전략 순서"
             if n_done < MIN_TRADES:
@@ -790,8 +863,9 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
                     _write(job, state)
                     sel = [_with_score(t, v) for t, v in zip(tw, sc) if v == v and v >= th]
                     try:
+                        trades_out[lab] = []
                         row, R[lab], n_done = _result_row(lab, "", warmup_days(smap[n]), sel, eff_end, win, df,
-                                                          state["market"]["cagr"], slots=slots)
+                                                          state["market"]["cagr"], slots=slots, detail=trades_out[lab])
                         row.update(base=n, strength_min=th, pass_pct=round(len(sel) / len(tw) * 100, 1) if tw else None)
                         if n_done < MIN_TRADES:
                             state["warnings"].append({"level": "warn", "strategy": lab,
@@ -811,6 +885,13 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
             state["luck"] = luck_test(pd.DataFrame(R), m)
         except Exception as e:
             state["luck"] = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
+    try:                                        # [§135] 매매 내역(실패해도 결과는 그대로)
+        os.makedirs(os.path.dirname(trades_path(job)), exist_ok=True)
+        write_json_atomic(trades_path(job), add_names(trades_out))
+        state["has_trades"] = True
+    except Exception as e:
+        print(f"[pbt] 매매 내역 저장 실패(무시): {e}")
+    trades_out = None
     state.update(status="done", current="", finished=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                  elapsed_sec=round(time.time() - t0))
     state["ai_learn"] = _spawn_learn(names)

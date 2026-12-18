@@ -577,6 +577,19 @@ def test_run_job_strength_rows(monkeypatch, tmp_path):
     assert r["fake ≥5.7"]["avg_net"] == 5.0 and r["fake ≥4"]["pass_pct"] == round(2 / 3 * 100, 1)
     assert st["params"]["strength"] == [4.0, 5.7] and st["strength_info"]["2024"]["n_train"] == 9999
     assert any("강도를 매기지 못한 신호 1건" in w["msg"] for w in st["warnings"])
+    # [§135] 줄마다 실제로 산 매매 — 상태 JSON 과 따로, 대시보드가 줄을 누를 때 읽음
+    assert st["has_trades"]
+    tr = json.load(open(P.trades_path("pbt_20991231_000001"), encoding="utf-8"))
+    assert set(tr) == {"fake", "fake ≥4", "fake ≥5.7"}
+    assert [x["code"] for x in tr["fake ≥5.7"]] == ["00000A"] and sorted(x["code"] for x in tr["fake ≥4"]) == ["00000A", "00000B"]
+    assert tr["fake ≥5.7"][0]["score"] == 6.0 and tr["fake ≥5.7"][0]["entry_date"] == cal[100]
+    import integrated_dashboard_server as D
+    monkeypatch.setattr(D, "_PBT_DIR", __import__("pathlib").Path(tmp_path))
+    c = D.app.test_client()
+    d = c.get("/api/pbt/trades?job=pbt_20991231_000001&row=" + __import__("urllib.parse").parse.quote("fake ≥4")).get_json()
+    assert d["ok"] and len(d["trades"]) == 2
+    assert c.get("/api/pbt/trades?job=../x&row=fake").status_code == 400
+    assert "다시 계산하면" in c.get("/api/pbt/trades?job=pbt_20991231_000002&row=fake").get_json()["msg"]
 
 
 def test_pbt_api_passes_strength(dash, monkeypatch):

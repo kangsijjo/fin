@@ -2872,6 +2872,24 @@ def api_stratcurves():
         return jsonify({"error": f"{type(e).__name__}: {str(e)[:200]}"})
 
 
+@app.route("/api/stratcurves/trades")
+def api_stratcurves_trades():
+    """[§135] 전략별 곡선 — 한 전략의 실제로 산 매매(강도 v2 / 개선 AI). 카드를 눌러 크게 볼 때만 읽는다."""
+    try:
+        import strategy_curves as SCV
+        st_, en_, sl_, name = (request.args.get(k) or "" for k in ("start", "end", "slots", "strategy"))
+        if not (re.fullmatch(r"\d{8}", st_) and re.fullmatch(r"\d{8}", en_) and sl_.isdigit() and name):
+            return jsonify({"ok": False, "msg": "기간·종목 수·전략을 확인하세요"}), 400
+        d = SCV.load_trades(st_, en_, int(sl_))
+        if d is None:
+            return jsonify({"ok": False, "msg": "이 결과는 매매 내역을 저장하기 전 계산입니다 — [이 기간 계산]을 다시 누르면 보입니다"})
+        if name not in d:
+            return jsonify({"ok": False, "msg": "이 전략의 매매 내역이 없습니다"})
+        return jsonify({"ok": True, "strategy": name, "trades": d[name]})
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"{type(e).__name__}: {str(e)[:200]}"})
+
+
 @app.route("/api/universe")
 def api_universe():
     try:
@@ -4127,6 +4145,24 @@ def api_pbt_status():
     return jsonify(d)
 
 
+@app.route("/api/pbt/trades")
+def api_pbt_trades():
+    """[§135] 기간 백테스트 한 줄(전략 또는 '전략 ≥강도')에서 실제로 산 매매 — 줄 이름을 누를 때만 읽는다."""
+    job, row = request.args.get("job", ""), request.args.get("row", "")
+    if not _PBT_JOB_RE.fullmatch(job):
+        return jsonify({"ok": False, "msg": "잘못된 작업 ID"}), 400
+    for path in (_PBT_DIR / "trades" / f"{job}.json", _PBT_DIR / "archive" / "trades" / f"{job}.json"):
+        if path.exists():
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as e:
+                return jsonify({"ok": False, "msg": f"내역 읽기 실패: {type(e).__name__}"})
+            if row not in d:
+                return jsonify({"ok": False, "msg": "이 줄의 매매 내역이 없습니다"})
+            return jsonify({"ok": True, "row": row, "trades": d[row]})
+    return jsonify({"ok": False, "msg": "이 계산은 매매 내역을 저장하기 전 결과입니다 — 같은 조건으로 다시 계산하면 보입니다"})
+
+
 # ── 9c. 부족한 데이터 수동 수집 (2026-10-18) ─────────────────────────────────────
 # 테스트기 점검에서 '데이터 부족'이 나오면 그 구간을 버튼으로 수집한다.
 # 실제 수집은 collect_aux.py(별도 프로세스)가 기존 수집기를 기간 인자로 부른다 — 명령은 그 표(KINDS)에서만 만든다.
@@ -4718,6 +4754,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     <div id="pbt-warn" style="margin-top:10px"></div>
     <div id="pbt-prog" style="margin-top:8px;font-size:12px;color:#94a3b8"></div>
     <div id="pbt-res" style="margin-top:8px;overflow-x:auto"></div>
+    <div id="pbt-trades" style="margin-top:10px"></div>
     <div id="pbt-luckbox" style="margin-top:10px"></div>
   </div>
   <div class="section" id="uni-sec">
@@ -4831,12 +4868,13 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <span id="sc-meta" style="color:#64748b"></span></div>
     <div id="sc-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px"></div>
     <div id="sc-modal" onclick="if(event.target===this)scClose()" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.78);z-index:9999;align-items:center;justify-content:center">
-      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px 16px;width:min(1100px,94vw)">
+      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px 16px;width:min(1100px,94vw);max-height:94vh;overflow:auto">
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px"><b id="sc-modal-title" style="color:#e2e8f0;font-size:15px"></b>
           <span id="sc-modal-read" style="font-size:12px;color:#94a3b8"></span>
           <button class="runbtn" style="margin-left:auto" onclick="scClose()">닫기 ✕</button></div>
         <div id="sc-modal-body"></div>
         <div id="sc-modal-stats" style="margin-top:8px;overflow-x:auto"></div>
+        <div id="sc-modal-trades" style="margin-top:12px"></div>
       </div>
     </div>
   </div>
@@ -6001,8 +6039,46 @@ function scOpen(st){
     _SC_LINES.map(L=>`<tr><td style="color:${L.color}">● ${L.name}</td>${F.map(f=>`<td class="r">${f[2]((r[L.k]||{})[f[1]])}</td>`).join('')}</tr>`).join('')+
     `</tbody></table><div style="color:#64748b;font-size:11px;margin-top:4px">기간 안 신호 ${r.signals.toLocaleString()}건 중 최대 ${R.slots}종목만 삼 · 점수 못 매긴 신호(그 해 이전 학습 표본 부족)는 같은 날 순위에서 맨 뒤</div>`);
   const m=document.getElementById('sc-modal'); if(m) m.style.display='flex';
+  setHtml('sc-modal-trades',''); scTrades('v2');                     // [§135]
 }
 function scClose(){ const m=document.getElementById('sc-modal'); if(m) m.style.display='none'; _scModal=null; }
+// [§135] 실제로 산 매매 내역 표(전략별 곡선 · 기간 백테스트 공용) — 열 제목 클릭 정렬은 공용 정렬기가 처리
+function _trHtml(rows, tbid){
+  rows=rows||[];
+  if(!rows.length) return '<div style="color:#8b949e;font-size:12px">이 기간에 산 매매가 없습니다</div>';
+  const done=rows.filter(r=>!r.open), wins=done.filter(r=>r.ret>0).length;
+  const pnl=rows.reduce((a,r)=>a+(Number(r.pnl)||0),0);
+  const won=v=>v==null?'-':Number(v).toLocaleString();
+  const dv=v=>(v==null||v==='')?'':v;
+  const head=`<div style="font-size:12px;color:#cbd5e1;margin:4px 0">산 매매 <b>${rows.length}</b>건(끝난 매매 ${done.length} · 기간 끝 보유 ${rows.length-done.length}) · 승률 <b>${done.length?(wins/done.length*100).toFixed(1)+'%':'-'}</b> · 손익 합계 <b style="color:${pnl>=0?'#10b981':'#f87171'}">${pnl>=0?'+':''}${won(pnl)}원</b> <span style="color:#64748b">(전략마다 자본 1,000만 원 기준 · 투자금 = 그날 현금 ÷ 빈 칸)</span></div>`;
+  const body=rows.map(r=>`<tr${r.open?' style="background:#0b1220"':''}>
+    <td data-v="${dv(r.entry_date)}">${_uniD(r.entry_date)}</td>
+    <td data-v="${_uniEsc(r.name||r.code)}">${_uniEsc(r.name||'')} <span style="color:#64748b">${_uniEsc(r.code)}</span></td>
+    <td class="r" data-v="${dv(r.score)}">${r.score==null?'<span style="color:#64748b" title="그 해 이전 학습 표본이 모자라 점수를 못 매김">-</span>':Number(r.score).toFixed(1)}</td>
+    <td class="r" data-v="${dv(r.entry_price)}">${won(r.entry_price)}</td>
+    <td class="r" data-v="${dv(r.amount)}">${won(r.amount)}</td>
+    <td data-v="${dv(r.exit_date)}">${_uniD(r.exit_date)}${r.open?' <span style="color:#64748b">(기간 뒤)</span>':''}</td>
+    <td class="r" data-v="${dv(r.exit_price)}">${won(r.exit_price)}${r.open?'<span style="color:#64748b">*</span>':''}</td>
+    <td class="r" data-v="${dv(r.ret)}" style="font-weight:600;color:${(r.ret||0)>=0?'#10b981':'#f87171'}">${_scPct(r.ret)}</td>
+    <td class="r" data-v="${dv(r.pnl)}" style="color:${(r.pnl||0)>=0?'#10b981':'#f87171'}">${won(r.pnl)}</td>
+    <td data-v="${_uniEsc(r.why)}" style="color:${r.open?'#fbbf24':'#94a3b8'}">${_uniEsc(r.why)}${r.hold?' · '+r.hold+'일':''}</td></tr>`).join('');
+  return head+`<div style="max-height:420px;overflow:auto"><table class="tbl-click" style="font-size:12px"><thead><tr><th>매수일</th><th>종목</th><th class="r">점수</th><th class="r">매수가</th><th class="r">투자금</th><th>매도일</th><th class="r">매도가</th><th class="r">수익률</th><th class="r">손익(원)</th><th>청산</th></tr></thead><tbody id="${tbid}">${body}</tbody></table></div>`+
+    `<div style="font-size:11px;color:#64748b;margin-top:4px">수익률 = 비용(왕복 ≈0.33%) 뺀 값 · * 기간 끝까지 안 판 종목은 마지막 날 종가로 평가(비용 전) · 매수가 = 다음날 시가 · 칸이 차서 못 산 신호는 없음</div>`;
+}
+async function scTrades(kind){
+  const M=_scModal, R=_scRes; if(!M||!R) return;
+  M.kind=kind||M.kind||'v2';
+  const tabs=_SC_LINES.map(L=>`<button class="runbtn" style="${M.kind===L.k?'background:'+L.color+';color:#0f172a;font-weight:700':''}" onclick="scTrades('${L.k}')">${L.name} 순</button>`).join(' ');
+  if(!M.tr){
+    setHtml('sc-modal-trades',`<b style="color:#e2e8f0;font-size:13px">📋 매매 내역</b> <span style="color:#94a3b8;font-size:12px">불러오는 중…</span>`);
+    try{ M.tr=await fetch(`/api/stratcurves/trades?start=${R.start}&end=${R.end}&slots=${R.slots}&strategy=${encodeURIComponent(M.r.strategy)}`).then(r=>r.json()); }
+    catch(e){ M.tr={ok:false,msg:e.message}; }
+    if(_scModal!==M) return;                       // 그 사이 닫았거나 다른 카드를 열었음
+  }
+  if(!M.tr.ok){ setHtml('sc-modal-trades',`<b style="color:#e2e8f0;font-size:13px">📋 매매 내역</b> <span style="color:#fbbf24;font-size:12px">${_uniEsc(M.tr.msg||'')}</span>`); return; }
+  setHtml('sc-modal-trades',`<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><b style="color:#e2e8f0;font-size:13px">📋 매매 내역</b> ${tabs} <span style="color:#64748b;font-size:11px">같은 날 후보가 많으면 이 점수 높은 순으로 최대 ${R.slots}종목</span></div>`+
+    _trHtml((M.tr.trades||{})[M.kind],'sc-tr-rows'));
+}
 function scHover(ev){
   const M=_scModal, vl=document.getElementById('sc-modal-vline'); if(!M||!vl) return;
   if(!ev){ vl.setAttribute('x1',-10); vl.setAttribute('x2',-10); return; }
@@ -6254,6 +6330,18 @@ async function pbtRun(){
   if(!d.ok){ setHtml('pbt-prog',`<span style="color:#ef4444">${_pbtEsc(d.msg||'실행 실패')}</span>`); if(d.job) pbtPoll(d.job); return; }
   setHtml('pbt-res',''); setHtml('pbt-luckbox',''); pbtPoll(d.job);
 }
+// [§135] 기간 백테스트 한 줄의 매매 내역 — 줄 끝 📋 를 누르면 결과 표 아래에
+async function pbtTrades(row){
+  const d=_pbtLastRes; if(!d||!d.job) return;
+  setHtml('pbt-trades',`<b style="color:#e2e8f0;font-size:13px">📋 ${_pbtEsc(row)} 매매 내역</b> <span style="color:#94a3b8;font-size:12px">불러오는 중…</span>`);
+  let t; try{ t=await fetch(`/api/pbt/trades?job=${encodeURIComponent(d.job)}&row=${encodeURIComponent(row)}`).then(r=>r.json()); }
+  catch(e){ t={ok:false,msg:e.message}; }
+  const close=`<button class="runbtn" style="margin-left:8px" onclick="setHtml('pbt-trades','')">닫기 ✕</button>`;
+  if(!t.ok){ setHtml('pbt-trades',`<b style="color:#e2e8f0;font-size:13px">📋 ${_pbtEsc(row)} 매매 내역</b> <span style="color:#fbbf24;font-size:12px">${_pbtEsc(t.msg||'')}</span>${close}`); return; }
+  const p=d.params||{};
+  setHtml('pbt-trades',`<div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px 12px"><div style="display:flex;align-items:center;gap:8px"><b style="color:#e2e8f0;font-size:13px">📋 ${_pbtEsc(row)} 매매 내역</b> <span style="color:#64748b;font-size:12px">${_pbtD(p.start)} ~ ${_pbtD(p.eff_end||p.end)} · ${_pbtEsc(p.rank||'')}</span>${close}</div>`+_trHtml(t.trades,'pbt-tr-rows')+'</div>');
+  const el=document.getElementById('pbt-trades'); if(el&&el.scrollIntoView) el.scrollIntoView({behavior:'smooth',block:'nearest'});
+}
 async function pbtPoll(job){
   clearTimeout(_pbtTimer);
   let d; try{ d=await fetch('/api/pbt/status?job='+encodeURIComponent(job)).then(r=>r.json()); }catch(e){ _pbtTimer=setTimeout(()=>pbtPoll(job),5000); return; }
@@ -6299,7 +6387,7 @@ function pbtRender(d){
   const dv=v=>(v==null||v===''||(typeof v==='number'&&isNaN(v)))?'':v;
   const row=(r,isM)=>`<tr${isM?' data-pin="1"':''}${r.strength_min!=null?' style="background:#0b1220;font-size:12px"':(!isM&&_live(r.strategy)?' style="background:rgba(251,191,36,0.06)"':'')}${isM?' style="background:#111827;font-style:italic"':''}>
     <td style="font-weight:500" data-v="${_pbtEsc(isM?'':(r.strength_min!=null?(r.base||'')+' '+String(r.strength_min).padStart(5,'0'):r.strategy))}">${r.strength_min!=null?`<span style="color:#64748b;padding-left:14px">└ 강도 ≥${r.strength_min}</span> <span style="color:#475569;font-size:11px">${_pbtEsc(r.base||'')}</span> <span style="color:#64748b;font-size:11px" title="이 전략 신호 중 강도 기준을 넘은 비율">(통과 ${r.pass_pct??'-'}%)</span>${_wMark([...(wmap['S:'+r.base]||[]),...(wmap[r.strategy]||[])])}`:
-      `${!isM?_star(r.strategy):''}${isM?_pbtEsc(r.name):`<a href="javascript:void(0)" onclick="pbtExplain('${_pbtEsc(r.strategy)}')" style="color:#93c5fd;text-decoration:underline dotted" title="눌러서 전략 설명 보기">${_pbtEsc(r.strategy)}</a>`}`}${r.strength_min==null?_wMark(wmap[r.strategy]):''}${r.error?` <span style="color:#ef4444" title="${_pbtEsc(r.error)}">오류</span>`:''}</td>
+      `${!isM?_star(r.strategy):''}${isM?_pbtEsc(r.name):`<a href="javascript:void(0)" onclick="pbtExplain('${_pbtEsc(r.strategy)}')" style="color:#93c5fd;text-decoration:underline dotted" title="눌러서 전략 설명 보기">${_pbtEsc(r.strategy)}</a>`}`}${r.strength_min==null?_wMark(wmap[r.strategy]):''}${r.error?` <span style="color:#ef4444" title="${_pbtEsc(r.error)}">오류</span>`:''}${!isM&&!r.error&&d.has_trades?` <a href="javascript:void(0)" onclick="pbtTrades(this.dataset.row)" data-row="${_pbtEsc(r.strategy)}" title="이 줄에서 실제로 산 매매 내역(아래에 표)" style="text-decoration:none">📋</a>`:''}</td>
     <td class="r" style="color:#94a3b8" data-v="${isM?'':dv(r.n_trades)}">${isM?'-':(r.n_trades??'-')}${!isM&&r.n_open?`<span style="font-size:10px" title="기간 안에 신호가 났지만 종료일 뒤에 청산되는 매매 — 신호 평균·승률에서 제외, 자본곡선에선 실제로 보유 중인 것만 종료일 종가로 평가"> (미완료 ${r.n_open})</span>`:''}</td>
     <td class="r" data-v="${isM?'':dv(r.win)}">${isM||r.win==null?'-':r.win.toFixed(1)+'%'}</td>
     <td class="r ${c(r.avg_net)}" data-v="${isM?'':dv(r.avg_net)}">${isM?'-':f(r.avg_net)}</td>
@@ -6311,7 +6399,7 @@ function pbtRender(d){
     <td class="r ${c(r.vs_mkt)}" data-v="${isM?'':dv(r.vs_mkt)}">${isM?'기준':f(r.vs_mkt,1)+'p'}</td>
     ${years.map(y=>`<td class="r ${c((r.yearly||{})[y])}" data-v="${dv((r.yearly||{})[y])}">${f((r.yearly||{})[y],1)}</td>`).join('')}</tr>`;
   const th=(k,lab)=>`<th class="r"><span class="pbt-tip" data-tip="${_pbtEsc(_PBT_TIPS[k])}">${lab}</span></th>`;
-  if(_pbtLastRes&&_pbtLastRes.job!==d.job) delete _tblSort['pbt-res-rows'];   // [§95] 다른 계산을 열면 정렬 초기화(열 구성이 다를 수 있음)
+  if(_pbtLastRes&&_pbtLastRes.job!==d.job){ delete _tblSort['pbt-res-rows']; setHtml('pbt-trades',''); }   // [§135] 다른 계산이면 내역도 닫음   // [§95] 다른 계산을 열면 정렬 초기화(열 구성이 다를 수 있음)
   _pbtLastRes=d;
   setHtml('pbt-res', `<div style="font-size:11px;color:#64748b;margin-bottom:4px">열 제목 클릭 = 오름차순 ▲(다시 클릭 = 내림차순 ▼) · 시장 줄은 맨 위 고정</div><table class="tbl-click"><thead><tr><th><span class="pbt-tip" data-tip="${_pbtEsc(_PBT_TIPS.strategy)}">전략</span></th>${th('n','매매수')}${th('win','승률')}${th('avg','신호 평균')}${th('slot','슬롯 실매매')}
     ${th('tot','총수익')}${th('cagr','CAGR')}${th('mdd','MDD')}${th('sharpe','샤프')}${th('vs','시장 대비')}${years.map(y=>`<th class="r"><span class="pbt-tip" data-tip="${_pbtEsc(_PBT_TIPS.year)}">${y}</span></th>`).join('')}</tr></thead>

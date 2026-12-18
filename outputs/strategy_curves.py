@@ -46,6 +46,20 @@ def out_path(start, end, slots):
     return os.path.join(OUT_DIR, f"{start}_{end}_s{int(slots)}.json")
 
 
+def trades_path(start, end, slots):
+    """[§135] 전략 × (강도 v2 / 개선 AI) 실제로 산 매매 — 곡선 결과와 따로(화면은 카드를 누를 때만 읽음)."""
+    return os.path.join(OUT_DIR, "trades", f"{start}_{end}_s{int(slots)}.json")
+
+
+def load_trades(start, end, slots, strategy=None):
+    p = trades_path(start, end, slots)
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        d = json.load(f)
+    return d.get(strategy) if strategy else d
+
+
 def list_runs():
     """저장된 결과 목록(최근 것 먼저) — 곡선 없이 머리 정보만."""
     out = []
@@ -123,6 +137,10 @@ def run(start, end, slots=3, names=None, log=_log):
              "capital": P.CAPITAL0, "kinds": {k: KIND_NAME[k] for k in KINDS},
              "rule": f"전략마다 자본 {P.CAPITAL0 / 1e4:,.0f}만 원 · 최대 {slots}종목 · 같은 날 후보는 점수 높은 순(강도 v2 줄 / 개선 AI 줄)"}
     _write(state)
+    try:                                         # [§135] 같은 기간 옛 내역은 지운다(이번 계산이 실패하면 곡선과 안 맞는 내역이 남지 않게)
+        os.remove(trades_path(start, end, slots))
+    except OSError:
+        pass
     df = load_macro_daily()
     df["date"] = df["date"].astype(str)
     df["code"] = df["code"].astype(str).str.zfill(6)
@@ -183,18 +201,30 @@ def run(start, end, slots=3, names=None, log=_log):
     meq = (1 + m / 100).cumprod() * P.CAPITAL0
     cap = float(P.CAPITAL0)
     rows = []
+    trades = {}                                  # [§135] 전략 → {v2: [...], ai: [...]}
     for n, ts in tw.items():
         r = {"strategy": n, "live": live.get(n, ""), "signals": len(ts)}
+        trades[n] = {}
         for kind in KINDS:
             sc = scores[kind].get(n)
             ranked = SS.rank_by_score({n: ts}, {n: sc})[n] if sc is not None else ts
-            eq, taken = P.equity_curve(ranked, pm, win, slots=slots, capital=cap)
+            trades[n][kind] = []
+            eq, taken = P.equity_curve(ranked, pm, win, slots=slots, capital=cap, detail=trades[n][kind])
             r[kind] = _stats(eq, taken, cap)
             r[kind]["covered"] = (round(float(np.isfinite(np.asarray(sc, float)).mean()) * 100, 1)
                                   if sc is not None and len(ts) else None)
             r[kind + "_curve"] = [round((v / cap - 1) * 100, 2) for v in eq.to_numpy(float)]
         rows.append(r)
     rows.sort(key=lambda r: -max(r["v2"]["ret"], r["ai"]["ret"]))
+    try:                                         # [§135] 매매 내역(실패해도 곡선 결과는 그대로)
+        nm = P.name_map()
+        for n in trades:
+            P.add_names(trades[n], nm)
+        os.makedirs(os.path.dirname(trades_path(start, end, slots)), exist_ok=True)
+        state["has_trades"] = bool(P.write_json_atomic(trades_path(start, end, slots), trades))
+    except Exception as e:
+        warns.append({"level": "info", "strategy": "", "msg": f"매매 내역 저장 실패(곡선은 정상): {type(e).__name__}: {str(e)[:100]}"})
+    trades = None
     state.update(status="done", current="", dates=win, strategies=rows,
                  market={"name": "시장(국내 전체 동일가중)", "curve": [round((v / cap - 1) * 100, 2) for v in meq.to_numpy(float)],
                          **P.curve_stats(meq)},

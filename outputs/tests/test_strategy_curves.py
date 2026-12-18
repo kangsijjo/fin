@@ -80,6 +80,56 @@ def test_run_two_lines_slots_and_file(monkeypatch, tmp_path):
     assert SCV.load_run(CAL[0], CAL[-1], 3) is None, "종목 수가 다르면 다른 결과"
 
 
+def test_trades_saved_per_strategy_and_kind(monkeypatch, tmp_path):
+    """[§135] 실제로 산 매매만(칸이 차서 못 산 신호 제외) 전략 × 점수 방식으로 따로 저장 — 목록·곡선 결과와 섞이지 않게."""
+    SCV, _ = _patch(monkeypatch, tmp_path)
+    import period_backtest as P
+    monkeypatch.setattr(P, "name_map", lambda path=None: {"000000": "좋은주"})
+    st = SCV.run(CAL[0], CAL[-1], slots=2, log=lambda *a: None)
+    assert st["has_trades"]
+    tr = SCV.load_trades(CAL[0], CAL[-1], 2, "s1")
+    a = {x["strategy"]: x for x in st["strategies"]}["s1"]
+    assert len(tr["v2"]) == a["v2"]["n"] and len(tr["ai"]) == a["ai"]["n"], "표의 '산 매매' 수와 같다"
+    assert {r["code"] for r in tr["v2"]} == {"000000", "000001"} and all(r["ret"] == 10.0 for r in tr["v2"])
+    assert {r["code"] for r in tr["ai"]} == {"000002", "000003"} and all(r["ret"] == -10.0 for r in tr["ai"])
+    r0 = tr["v2"][0]
+    assert r0["name"] == "좋은주" and r0["entry_date"] == CAL[0] and r0["entry_price"] == 100 and r0["score"] == 9.0
+    assert r0["amount"] == 5_000_000 and r0["pnl"] == 500_000 and r0["why"] == "만기" and not r0["open"], "첫날 1,000만 원 ÷ 2칸"
+    assert [x["start"] for x in SCV.list_runs()] == [CAL[0]], "내역 파일은 결과 목록에 안 섞인다"
+    assert SCV.load_trades(CAL[0], CAL[-1], 3) is None
+
+
+def test_open_position_at_period_end_is_evaluated(monkeypatch):
+    """[§135] 기간 끝까지 안 판 종목 — open, 마지막 날 종가 평가, 청산 '기간 끝 보유 중'."""
+    import period_backtest as P
+    cal = CAL[:5]
+    t = SimpleNamespace(code="000009", entry_date=cal[1], exit_date=CAL[10], entry_price=100.0, net_pct=30.0,
+                        gross_pct=30.3, exit_price=130.0, holding_days=10, exit_reason="hold_exit", score=7.0)
+    pm = {("000009", d): 100.0 + i for i, d in enumerate(cal)}
+    det = []
+    P.equity_curve([t], pm, cal, slots=1, capital=1_000_000, detail=det)
+    assert len(det) == 1 and det[0]["open"] and det[0]["exit_price"] == 104 and det[0]["ret"] == 4.0
+    assert det[0]["why"] == "기간 끝 보유 중" and det[0]["hold"] == 10 and det[0]["pnl"] == 40_000
+
+
+def test_trades_api(monkeypatch, tmp_path):
+    import integrated_dashboard_server as D
+    import strategy_curves as SCV
+    monkeypatch.setattr(SCV, "OUT_DIR", str(tmp_path))
+    c = D.app.test_client()
+    assert c.get("/api/stratcurves/trades?start=x&end=20251205&slots=3&strategy=s1").status_code == 400
+    d = c.get("/api/stratcurves/trades?start=20250101&end=20251205&slots=3&strategy=s1").get_json()
+    assert not d["ok"] and "다시 누르면" in d["msg"], "내역 저장 전 결과"
+    os.makedirs(tmp_path / "trades")
+    with open(tmp_path / "trades" / "20250101_20251205_s3.json", "w", encoding="utf-8") as f:
+        json.dump({"s1": {"v2": [{"code": "000001"}], "ai": []}}, f)
+    d = c.get("/api/stratcurves/trades?start=20250101&end=20251205&slots=3&strategy=s1").get_json()
+    assert d["ok"] and d["trades"]["v2"][0]["code"] == "000001"
+    assert not c.get("/api/stratcurves/trades?start=20250101&end=20251205&slots=3&strategy=zz").get_json()["ok"]
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert 'id="sc-modal-trades"' in src and "scTrades('v2')" in src and 'id="pbt-trades"' in src and "pbtTrades(" in src
+
+
 def test_slots_change_result(monkeypatch, tmp_path):
     SCV, _ = _patch(monkeypatch, tmp_path)
     a = SCV.run(CAL[0], CAL[-1], slots=2, log=lambda *a: None)["strategies"][0]["v2"]
