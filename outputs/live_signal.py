@@ -436,9 +436,12 @@ def _real_account_signals(df, last_date, all_dates, name_cache, known, groups):
 
 
 # ─── 메인 ─────────────────────────────────────────────────────────────────────
-def main():
+def main(argv=None):
     import live_config as LC
     import engine_signals as ES
+    argv = sys.argv[1:] if argv is None else argv
+    if "--real-only" in argv:          # [§132] 본계좌 신호 재검증 — 본계좌 설정 전략만 다시(모의 신호 CSV 는 건드리지 않음)
+        return main_real_only()
     acc = LC.account("kiwoom")
     print("=== Paper Trading 신호 감지 v5 (키움 — 설정: db/live_config.json) ===")
     print(f"실행 시각: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -562,6 +565,27 @@ def main():
             print(f"[strength_logger][warn] {_e}")
     else:
         print("\n[skip] 모두 중복 신호 — CSV 저장 없음")
+
+
+def main_real_only():
+    """[§132 2026-12-18] 대시보드 [본계좌 신호 재검증] — 장중에 본계좌 전략 설정을 바꾼 뒤, 오늘 매수에 쓸 신호(전 거래일 종가 기준)를
+    지금 설정으로 다시 만든다. 이미 있는 (날짜·종목·전략) 신호는 그대로 두고 빠진 것만 추가(_real_account_signals 와 같은 규칙).
+    모의계좌 신호(paper_signals.csv)는 건드리지 않는다 — 모의는 18:30 정기 신호대로."""
+    print("=== 본계좌 신호 재검증 — 지금 본계좌 설정으로 오늘 신호 다시 만들기 ===")
+    print(f"실행 시각: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    df = load_macro_daily().reset_index(drop=True)
+    last_date = df["date"].max()
+    all_dates = sorted(df["date"].unique())
+    print(f"[data] {df['code'].nunique()} 종목, 최신 일봉 {last_date}")
+    name_cache = load_name_cache()
+    mkt_dict = _compute_mkt_strong(df)
+    known = {"high_500d_filt": lambda d, ld, ad, nc: detect_high_500d_filt(d, ld, ad, nc, mkt_dict),
+             "high_52w_filt": lambda d, ld, ad, nc: detect_high_52w_filt(d, ld, ad, nc, mkt_dict),
+             "rsi_reversal": detect_rsi_reversal, "rsi_vol": detect_rsi_vol}
+    df["date"] = df["date"].astype(str)
+    df["code"] = df["code"].astype(str).str.zfill(6)
+    _real_account_signals(df, last_date, all_dates, name_cache, known, [])   # 모의 결과를 빌리지 않고 본계좌 전략 전부 계산
+    return 0
 
 
 if __name__ == "__main__":

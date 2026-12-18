@@ -35,6 +35,49 @@ def test_real_order_hours(monkeypatch):
     assert D._trade_window_block("real_buy", tue(9, 30)) == ""
 
 
+def test_real_signal_check_task(monkeypatch, tmp_path):
+    """[§132] 본계좌 신호 재검증 — 본계좌 작업(동시 실행 금지)·증권사 키 사용(자동매매 시간 차단)·정규장만."""
+    import integrated_dashboard_server as D
+    import market_calendar
+    assert D._RUN_TASKS["real_signal_check"][1:] == [str(D.BASE / "real_signal_check.py")]
+    assert "real_signal_check" in D._REAL_TASKS and "real_signal_check" in D._BROKER_TASKS
+    assert "real_signal_check" not in D._REAL_ORDER_TASKS, "주문 작업이 아니다"
+    monkeypatch.setattr(market_calendar, "is_trading_day", lambda d: d.weekday() < 5)
+    tue = lambda h, m: datetime(2026, 12, 8, h, m)   # noqa: E731
+    assert D._real_order_block("real_signal_check", tue(13, 50)) == ""
+    assert "정규장" in D._real_order_block("real_signal_check", tue(19, 0))
+    assert D._trade_window_block("real_signal_check", tue(9, 10)), "09:00 매수와 같은 키"
+    assert "real_signal_check" in D.HTML and "본계좌 신호 재검증" in D.HTML
+
+
+def test_real_signal_check_script(monkeypatch, tmp_path):
+    import json
+    import real_signal_check as R
+    sent, cmds = [], []
+    plan = tmp_path / "plan_now.json"
+    monkeypatch.setattr(R, "PLAN_PATH", str(plan))
+    monkeypatch.setattr(R, "_send", lambda t: sent.append(t))
+
+    def fake_run(cmd, extra_env=None, timeout=600):
+        cmds.append((cmd[-1], dict(extra_env or {})))
+        if cmd[-1] == "--real-only":
+            return 0, "[본계좌] 신호 5건 (새 신호 2건) · rsi_vol 3 / for_high60 2"
+        plan.write_text(json.dumps({"ok": True, "real": True, "mode": "live", "kind": "now", "sells": [],
+                                    "buys": [{"code": "111111", "name": "가", "strategy": "rsi_vol", "why": "v2 6.1",
+                                              "qty": 10, "amount": 1_000_000}],
+                                    "info": {"held": 2, "avail": 1, "max_hold": 3, "deposit": 1_000_000, "n_signals": 5}}),
+                        encoding="utf-8")
+        return 0, ""
+    monkeypatch.setattr(R, "_run", fake_run)
+    assert R.main() == 0
+    assert cmds == [("--real-only", {}), ("plan-now", {"KIWOOM_PROFILE": "real"})], "신호 단계엔 본계좌 프로필 없이"
+    assert sent and "새 신호 2건" in sent[0] and "가(111111)" in sent[0] and "[본계좌 매수]" in sent[0]
+    # 신호 만들기가 실패하면 예정 계산으로 가지 않는다
+    cmds.clear(); sent.clear()
+    monkeypatch.setattr(R, "_run", lambda cmd, extra_env=None, timeout=600: (cmds.append(cmd[-1]) or (1, "boom")))
+    assert R.main() == 1 and cmds == ["--real-only"] and "중단" in sent[0]
+
+
 def test_api_run_flow(monkeypatch):
     import integrated_dashboard_server as D
     calls = []

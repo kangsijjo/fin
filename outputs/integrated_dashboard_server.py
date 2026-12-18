@@ -2521,6 +2521,9 @@ _RUN_TASKS = {
     # [§109] 본계좌 수동 매수·매도 — 09:00·15:21 자동 실행이 실패했을 때 되살리기용(모의 '키움 매수/매도'와 같은 명령, 본계좌 프로필)
     "real_buy":      [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "buy"],
     "real_sell":     [_VENV_PYTHON, str(BASE / "kiwoom_trader.py"), "sell"],
+    # [§132] 본계좌 신호 재검증 — 장중에 바꾼 본계좌 설정으로 오늘 신호를 다시 만들고, 지금 [본계좌 매수]를 누르면 살 종목을
+    #   주문 없이 계산 → 텔레그램. 확인 뒤 [본계좌 매수]. 주문·원장 변경 없음.
+    "real_signal_check": [_VENV_PYTHON, str(BASE / "real_signal_check.py")],
     # [§110] 매매 예고 텔레그램(주문 없음) — 평소엔 작업 스케줄러가 15:10·19:00 자동. 시간이 안 맞으면 스크립트가 이유를 남기고 끝냄
     "trade_plan_evening":  [_VENV_PYTHON, str(BASE / "trade_plan.py"), "evening"],
     "trade_plan_preclose": [_VENV_PYTHON, str(BASE / "trade_plan.py"), "preclose"],
@@ -2584,13 +2587,15 @@ _RUN_TASKS = {
 # [2026-12-07] ai_pipeline 추가 — 2단계 수집(run_backfill)이 KIS 모의 키로 수급을 부른다. 12-07 14:26 에 눌려
 #   15:05 손절·15:21 만기 매도와 겹칠 뻔했다(개별 '수급' 버튼은 막히는데 파이프라인 버튼은 열려 있던 구멍).
 _BROKER_TASKS = {"backfill", "supply_demand", "credit", "program", "after_market", "recheck", "market_grid", "real_status",
-                 "ai_pipeline", "real_buy", "real_sell"}
+                 "ai_pipeline", "real_buy", "real_sell", "real_signal_check"}
 _RUN_ENV = {"real_status": {"KIWOOM_PROFILE": "real"},   # [§96] 작업별 환경변수(본계좌 프로필)
-            "real_buy": {"KIWOOM_PROFILE": "real"}, "real_sell": {"KIWOOM_PROFILE": "real"}}
+            "real_buy": {"KIWOOM_PROFILE": "real"}, "real_sell": {"KIWOOM_PROFILE": "real"},
+            "real_signal_check": {"KIWOOM_PROFILE": "real"}}   # [§132] 스크립트가 신호 단계엔 프로필을 빼고, 예정 계산에만 씀
 # [§109] 본계좌 작업은 서로 동시에 안 돈다(같은 원장·같은 키) · 주문 버튼은 정규장(거래일 09:00~15:30)에만 —
 #   자동매매 시간(08:40~09:25·15:00~15:45, _TRADE_WINDOWS)도 막히므로 실제로 누를 수 있는 건 09:25~15:00.
-_REAL_TASKS = {"real_status", "real_buy", "real_sell"}
+_REAL_TASKS = {"real_status", "real_buy", "real_sell", "real_signal_check"}
 _REAL_ORDER_TASKS = {"real_buy", "real_sell"}
+_REAL_HOURS_TASKS = _REAL_ORDER_TASKS | {"real_signal_check"}   # [§132] 정규장에만 — 재검증은 '지금 살 종목'을 보는 것이라 장중에만 뜻이 있다
 _REAL_ORDER_HOURS = ("0900", "1530")
 _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
@@ -2630,7 +2635,7 @@ def _trade_window_block(task, now=None):
 def _real_order_block(task, now=None):
     """[§109] 본계좌 주문 버튼 — 거래일 정규장(09:00~15:30) 밖이면 막는 이유 문구, 아니면 ''.
     장 밖 주문은 거부되거나 다음 장 시작에 엉뚱한 가격으로 나갈 수 있다."""
-    if task not in _REAL_ORDER_TASKS:
+    if task not in _REAL_HOURS_TASKS:
         return ""
     now = now or datetime.now()
     try:
@@ -2640,7 +2645,7 @@ def _real_order_block(task, now=None):
         td = now.weekday() < 5
     a, b = _REAL_ORDER_HOURS
     if not td or not (a <= now.strftime("%H%M") < b):
-        return (f"본계좌 주문 버튼은 거래일 정규장({a[:2]}:{a[2:]}~{b[:2]}:{b[2:]})에만 됩니다 — 지금({now:%m-%d %H:%M})은 "
+        return (f"본계좌 매수·매도·신호 재검증 버튼은 거래일 정규장({a[:2]}:{a[2:]}~{b[:2]}:{b[2:]})에만 됩니다 — 지금({now:%m-%d %H:%M})은 "
                 f"장이 아니라 막았습니다. 놓친 매도는 다음 거래일 자동 실행이 만기·손절 대상으로 다시 잡습니다.")
     return ""
 
@@ -4958,6 +4963,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('kiwoom_status','키움 잔고 새로고침',5000)">키움 잔고</button>
         <button class="runbtn" onclick="runTask('kis_status','KIS 잔고 새로고침',5000)">KIS 잔고</button>
         <span style="color:#fca5a5;font-size:12px;margin-left:8px">본계좌</span>
+        <button class="runbtn" style="border-color:#f59e0b;color:#fcd34d" title="[§132] 본계좌 신호 재검증(주문 없음) — 장중에 본계좌 전략 설정을 바꿨을 때 먼저 누르세요. ① 지금 본계좌 설정으로 오늘 신호(전 거래일 종가 기준)를 다시 만들고(이미 있는 신호는 그대로, 새 전략·빠진 신호만 추가 · 모의계좌 신호는 안 건드림) ② 지금 [본계좌 매수]를 누르면 살 종목·수량·금액을 계산해 텔레그램과 로그로 보여 줍니다(1~3분). 확인 뒤 [본계좌 매수]. 거래일 09:25~15:00" onclick="realRunTask('real_signal_check','본계좌 신호 재검증')">본계좌 신호 재검증</button>
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 현재가 +2% 지정가. 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매도 — 15:21 자동 매도가 실패했을 때. 만기·손절·급락 대상만 시장가(오늘 판 종목은 다시 안 팜, 프로그램이 산 종목만). 거래일 09:25~15:00 에만. 모드가 실주문이면 실제 돈" onclick="realRunTask('real_sell','본계좌 매도')">본계좌 매도</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="본계좌 잔고 조회(주문 없음) — 본계좌 탭 [본계좌 잔고 조회]와 같음" onclick="realRunTask('real_status','본계좌 잔고',5000)">본계좌 잔고</button>
@@ -6571,7 +6577,9 @@ async function realRunTask(task, label, reloadMs){
   const mode=(m&&m.mode)||'?';
   if(task!=='real_status'){
     if(mode==='off'){ if(el) el.innerHTML=`<span style="color:#ef4444">[${label}] 본계좌 모드가 '꺼짐'이라 실행해도 아무것도 안 합니다 — 본계좌 탭에서 모드를 먼저 켜세요</span>`; return; }
-    const what=task==='real_buy'
+    const what=task==='real_signal_check'
+      ?'· 주문은 내지 않습니다\\n· 지금 본계좌 설정으로 오늘 신호를 다시 만들고(새 전략·빠진 신호만 추가)\\n· 지금 [본계좌 매수]를 누르면 살 종목을 계산해 텔레그램·로그로 보여 줍니다(1~3분)\\n· 확인 뒤 [본계좌 매수]를 누르세요'
+      :task==='real_buy'
       ?'· 오늘 신호 중 아직 안 산 종목만 삽니다(오늘 이미 산 종목은 다시 안 삼)\\n· 금액 = 주문가능 현금 ÷ 남은 빈 칸, 현재가 +2% 지정가\\n· 지금 가격으로 사므로 09:00 매수 가격과 다를 수 있음\\n· 매수 전 일일 손실 한도 점검'
       :'· 만기·손절·급락 대상만 시장가로 팝니다(프로그램이 산 종목만, 오늘 판 종목은 다시 안 팜)';
     const head=mode==='live'?'⚠ 본계좌 [실주문 중] — 실제 돈으로 주문합니다.':(mode==='dryrun'?'본계좌 [드라이런] — 주문은 안 내고 냈을 주문만 기록합니다.':'본계좌 모드를 읽지 못했습니다(주문은 모드대로).');

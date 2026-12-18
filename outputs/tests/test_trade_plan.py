@@ -93,6 +93,31 @@ def test_real_plan_close_sells_and_aux_buy_no_orders(real_kt, keep_notifier, mon
     assert sells["444444"]["qty"] == 5 and sells["444444"]["pnl_pct"] == 10.0
 
 
+def test_real_plan_now_buys_only_no_sells_no_orders(real_kt, keep_notifier, monkeypatch):
+    """[§132] 본계좌 신호 재검증의 계산 — 지금 [본계좌 매수]를 누르면 살 종목만(매도 예고 없음 · 오늘 이미 산 종목 제외 · 주문 없음)."""
+    kt, RA, tmp = real_kt
+    kt.MODE, kt.DRY = "live", False
+    kt.save_kiwoom_position("444444", 1_000, "high_500d_filt", "20200102", 20, qty=5)
+    api = FakeApi(pages=[[_item("444444", 5, 1_100, 1_000)]], deposit=3_000_000,
+                  quotes={"111111": (10_000, 13_000), "222222": (20_000, 26_000)})
+    kt._API_BUNDLE = api
+    monkeypatch.setattr(kt, "codes_due_for_exit", lambda: {"444444"})          # 만기여도 '지금' 계산엔 매도 없음
+    monkeypatch.setattr(kt, "todays_signals", lambda: [
+        {"code": c, "name": "N" + c, "strategy": "high_500d_filt", "entry_price_close": px, "signal_date": "20200102"}
+        for c, px in (("111111", 10_000), ("222222", 20_000))])
+    monkeypatch.setattr(kt, "_strength_map", lambda sigs: {(s["code"], s["strategy"]): 9.0 for s in sigs})
+    monkeypatch.setattr(kt, "today_ordered_codes", lambda side=None: {"222222"} if side in (None, "buy") else set())
+    assert kt._run_plan("plan-now") == 0
+    assert api.orders == [], "재검증은 주문을 하나도 보내지 않는다"
+    p = json.load(open(tmp / "db" / "kiwoom_real" / "plan_now.json", encoding="utf-8"))
+    assert p["ok"] and p["kind"] == "now" and p["sells"] == []
+    assert [b["code"] for b in p["buys"]] == ["111111"], "오늘 이미 산 222222 는 다시 안 삼"
+    assert not list((tmp / "db" / "kiwoom_real").glob("orders_*.csv"))
+    import trade_plan as TP
+    txt = TP.account_block(dict(p, _label="본계좌"), "now")
+    assert "지금 [본계좌 매수]를 누르면" in txt and "111111" in txt
+
+
 def test_real_plan_mode_off(real_kt, keep_notifier):
     kt, RA, tmp = real_kt
     kt.MODE = "off"

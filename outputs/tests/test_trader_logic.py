@@ -2449,7 +2449,7 @@ def test_kiwoom_buy_skips_unknown_strategy_instead_of_remapping():
 def test_live_signal_generates_configured_kiwoom_strategies():
     """[2026-10-21] 신호 대상 = live_config 의 키움 전략(대시보드에서 고름). 감지기가 있으면 감지기, 없으면 엔진 신호."""
     src = open(os.path.join(OUTPUTS, "live_signal.py"), encoding="utf-8").read()
-    main = src[src.index("def main():"):]
+    main = src[src.index("def main("):]
     assert 'ES.run_configured("kiwoom"' in main
     assert "_HIGH_500D = dict(_HIGH_52W, lookback=500)" in src
     ksrc = open(os.path.join(OUTPUTS, "kis_live_signal.py"), encoding="utf-8").read()

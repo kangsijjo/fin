@@ -296,6 +296,7 @@ def _pool_order(cands, strength):
 # ── [§110 2026-12-09] 매매 예고(plan) — 주문 없이 '이번에 무엇을 사고팔지'만 계산 ─────────────────────────────
 #   PLAN = "next": 저녁(18:30 신호 뒤) — 내일 09:00 매수 예정(오늘 신호·오늘 주문 기록 무시·지금 잔고·빈 칸)
 #   PLAN = "close": 마감 전(15:10) — 오늘 15:21 매도(만기·손절·급락) + 빈 칸 보조 매수 예정
+#   PLAN = "now":   [§132] 장중 [본계좌 신호 재검증] — 지금 [본계좌 매수]를 누르면 살 종목(오늘 신호·오늘 주문 기록·지금 잔고)
 #   cmd_buy 의 드라이런 갈래를 그대로 써서 라이브와 같은 고르기(칸·점수 순·기준·예산). 주문·원장·전송 기록·후보수 기록 안 씀.
 PLAN = None
 _PLAN = {"buys": [], "sells": [], "notes": [], "short": [], "info": {}}
@@ -1760,6 +1761,16 @@ def _own(pos):
     return out
 
 
+def _sell_qty(code, own, allpos):
+    """[§127] 매도 수량. 본계좌는 그 종목 **잔고 전량** — 자동매매 종목을 사용자가 직접 더 샀으면 그 몫도 매도일에 함께 판다
+    (사용자 요청 2026-12-15). 원장에 없는 종목(직접만 산 종목)은 애초에 own 에 없어 여기 오지 않는다 — 그건 여전히 안 판다.
+    allpos = 같은 실행에서 방금 조회한 브로커 잔고(get_positions)."""
+    q = _to_int(own[code].get("qty", 0))
+    if REAL:
+        q = max(q, _to_int((allpos.get(code) or {}).get("qty", 0)))
+    return q
+
+
 def _real_sold_dates():
     """{code: 마지막 '성공 매도' 날짜} — 본계좌 원장 복구 때 '이미 판 종목'을 되살리지 않게(주문로그 기준)."""
     out = {}
@@ -1867,8 +1878,8 @@ def _ensure_real_ledger(pos):
                                             "자동매매가 관리하지 않습니다(직접 산 것일 수도 있어 함부로 가져오지 않음). 확인해 주세요.",
                                             f"real_unknown:{datetime.now():%Y%m%d}:{','.join(unknown)}")
                 if mixed:
-                    notifier.safe_send_once(f"ℹ️ [{LABEL}] 자동매매 종목 {mixed} 을(를) 직접 더 사셨네요 — 자동매매는 "
-                                            "자기가 산 수량만 팔고, 직접 산 몫은 건드리지 않습니다.",
+                    notifier.safe_send_once(f"ℹ️ [{LABEL}] 자동매매 종목 {mixed} 을(를) 직접 더 사셨네요 — 매도일(만기·손절)에 "
+                                            "잔고를 확인해 직접 산 몫까지 전량 매도합니다. 계속 들고 가려면 그 전에 알려 주세요.",
                                             f"real_mixed:{datetime.now():%Y%m%d}:{','.join(mixed)}")
             except Exception:
                 pass
@@ -2115,8 +2126,8 @@ def cmd_place_targets(api=None, pos=None):
     """
     guard_mock_only()
     api = api or get_api()
-    pos = pos if pos is not None else get_positions(api)
-    pos = _own(pos)                   # [§96] 본계좌: 프로그램 몫만(수량도 원장 수량) — 직접 산 종목엔 익절 주문 안 냄
+    pos_all = pos if pos is not None else get_positions(api)
+    pos = _own(pos_all)               # [§96] 본계좌: 프로그램 종목만 — 직접만 산 종목엔 익절 주문 안 냄(수량은 [§127] 잔고 전량)
     if not pos:
         print("[target] 보유 없음 — 종료")
         return
@@ -2132,7 +2143,7 @@ def cmd_place_targets(api=None, pos=None):
         if tgt is None or code in placed:
             continue
         entry = float(p.get("avg_price", 0) or 0)
-        qty = _to_int(p.get("qty", 0))
+        qty = _sell_qty(code, pos, pos_all)
         name = str(p.get("name", ""))
         if entry <= 0 or qty <= 0:
             print(f"  [skip] {code} {name} — 매입평균 미확인({entry}) → 발주 보류")
@@ -2308,9 +2319,9 @@ def _today_close_map():
 def cmd_sell():
     guard_mock_only()
     api = get_api()
-    pos = get_positions(api)
-    _reconcile_tp_fills(pos)   # 오늘 익절 지정가 체결분 기록/알림 (만기 없어도 매 오후 수행)
-    pos = _own(pos)            # [§96] 본계좌: 아래 만기·손절·서킷브레이커·수량은 전부 프로그램 몫만(모의는 그대로)
+    pos_all = get_positions(api)
+    _reconcile_tp_fills(pos_all)   # 오늘 익절 지정가 체결분 기록/알림 (만기 없어도 매 오후 수행)
+    pos = _own(pos_all)        # [§96] 본계좌: 만기·손절·서킷브레이커 판정은 프로그램 종목·진입가로(모의는 그대로). 수량은 [§127] 잔고 전량
     due = codes_due_for_exit()
     cb = _circuit_breaker_codes(pos)   # 재해성 손실(-40%) 서킷브레이커(2026-07-10)
     _smap0 = get_signal_strategy_map()
@@ -2370,13 +2381,16 @@ def cmd_sell():
     n_placed = 0
     failures = []      # [(code, name, msg)] — 청산 실패 집계(아래에서 긴급 통지)
     for code in sorted(targets):
-        qty = pos[code]["qty"]
+        qty = _sell_qty(code, pos, pos_all)
+        extra = qty - _to_int(pos[code].get("qty", 0))       # [§127] 직접 더 산 몫(전량 매도에 포함)
         name = pos[code]["name"]
         strat = strategy_map.get(str(code).zfill(6), "")
         _cp = close_map.get(code, 0)
         ref_px = int(_cp) if (_cp and _cp == _cp) else 0   # NaN(자기비교 False) 크래시 방어
         reason = (f"stop({cb[code]:+.1f}% ≤ {STRATEGY_STOP.get(strat, 0) * 100:.0f}%)" if code in sl
                   else f"circuit_breaker({cb[code]:+.1f}%)" if code in cb else "")
+        if extra > 0:
+            reason = (reason + " | " if reason else "") + f"전량(직접 산 {extra}주 포함)"
         if DRY:                    # [§96] 본계좌 드라이런 — 취소·매도·원장 변경 없음
             _dry_record("sell", code, name, strat, qty, ref_px or pos[code].get("price", 0), reason or "만기")
             continue
@@ -2473,7 +2487,8 @@ def _real_loss_check():
 def _plan_sells(api):
     """[§110] 오늘 15:21 매도 예정 — cmd_sell 과 같은 대상(만기 · 전략 손절 · 급락 서킷브레이커, 프로그램 몫만).
     손절·급락은 지금 시세 기준이라 15:21 에 달라질 수 있다. 익절 체결 기록(_reconcile_tp_fills)은 하지 않는다."""
-    pos = _own(get_positions(api))
+    pos_all = get_positions(api)
+    pos = _own(pos_all)
     due = codes_due_for_exit()
     cb = _circuit_breaker_codes(pos)
     smap = get_signal_strategy_map()
@@ -2490,15 +2505,15 @@ def _plan_sells(api):
         cur, avg = float(p.get("price", 0) or 0), float(p.get("avg_price", 0) or 0)
         pnl = round((cur / avg - 1) * 100, 2) if cur > 0 and avg > 0 else None
         why = ("만기" if code in due else "") or (f"전략 손절({sl[code]:+.1f}%)" if code in sl else f"급락 청산({cb[code]:+.1f}%)")
-        rows.append({"code": code, "name": str(p.get("name", "")), "strategy": smap.get(code, ""), "qty": _to_int(p.get("qty", 0)),
+        rows.append({"code": code, "name": str(p.get("name", "")), "strategy": smap.get(code, ""), "qty": _sell_qty(code, pos, pos_all),
                      "price": cur, "pnl_pct": pnl, "why": why})
     return rows
 
 
 def _run_plan(kind):
-    """[§110] 매매 예고 실행 → {ORDERS_DIR}/plan_{next|close}.json. 주문·원장·알림 없음(알림은 trade_plan.py 가 묶어서)."""
+    """[§110] 매매 예고 실행 → {ORDERS_DIR}/plan_{next|close|now}.json. 주문·원장·알림 없음(알림은 trade_plan.py 가 묶어서)."""
     global PLAN
-    PLAN = "next" if kind == "plan-next" else "close"
+    PLAN = {"plan-next": "next", "plan-now": "now"}.get(kind, "close")
     _PLAN.clear()
     _PLAN.update(buys=[], sells=[], notes=[], short=[], failed=[], info={})
     try:                                   # 예고 중엔 어떤 경보도 보내지 않는다(같은 경보가 실제 매매 때 다시 나간다)
@@ -2654,7 +2669,7 @@ if __name__ == "__main__":
         sys.__excepthook__(_tp, _val, _tb)
     sys.excepthook = _crash_hook
 
-    if cmd in ("plan-next", "plan-close"):   # [§110] 매매 예고(주문 없음) — 본계좌 모드 '꺼짐'도 결과 파일에 남김
+    if cmd in ("plan-next", "plan-close", "plan-now"):   # [§110] 매매 예고(주문 없음) — 본계좌 모드 '꺼짐'도 결과 파일에 남김
         sys.excepthook = sys.__excepthook__     # 예고 실패는 '매매 크래시' 경보가 아니다(trade_plan 이 알림)
         sys.exit(_run_plan(cmd))
 

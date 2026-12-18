@@ -353,7 +353,8 @@ def test_loss_limit_engages_halt_and_blocks_buy_not_sell(real_kt, monkeypatch, c
 
 
 # ── 매도·원장 ─────────────────────────────────────────────────────────────────
-def test_sell_only_program_qty_never_user_holdings(real_kt, monkeypatch):
+def test_sell_full_balance_of_program_stock_never_user_only_holdings(real_kt, monkeypatch):
+    """[§127] 자동매매 종목은 매도일에 잔고 전량(직접 더 산 몫 포함). 직접만 산 종목은 여전히 절대 안 판다."""
     kt, RA, tmp = real_kt
     kt.MODE, kt.DRY = "live", False
     kt.save_kiwoom_position("444444", 1_000, "high_500d_filt", SIG_DATE, 20, qty=5)
@@ -363,8 +364,23 @@ def test_sell_only_program_qty_never_user_holdings(real_kt, monkeypatch):
     monkeypatch.setattr(kt, "codes_due_for_exit", lambda: {"444444", "555555"})   # 옛 신호가 있어도
     kt.cmd_sell()
     sells = [(kw["stk_cd"], kw["ord_qty"]) for s, kw in api.orders if s == "sell"]
-    assert sells == [("444444", "5")], "프로그램이 산 5주만 — 사용자 종목·추가분은 절대 안 판다"
+    assert sells == [("444444", "8")], "자동매매 종목은 잔고 8주 전량 — 사용자만 가진 종목은 절대 안 판다"
     assert "444444" not in kt.load_kiwoom_positions()
+    log = pd.read_csv(next((tmp / "db" / "kiwoom_real").glob("orders_*.csv")), dtype={"code": str})
+    row = log[(log["side"] == "sell") & (log["code"] == "444444")].iloc[0]
+    assert int(row["qty"]) == 8 and "직접 산 3주 포함" in str(row["msg"])
+
+
+def test_sell_qty_is_full_balance_only_on_real(real_kt):
+    kt, RA, tmp = real_kt
+    own, allpos = {"444444": {"qty": 5}}, {"444444": {"qty": 8}}
+    assert kt._sell_qty("444444", own, allpos) == 8
+    assert kt._sell_qty("444444", own, {}) == 5, "잔고에 없으면(이상) 원장 수량 — 더 많이 팔 일은 없다"
+    kt.REAL = False
+    try:
+        assert kt._sell_qty("444444", own, allpos) == 5, "모의는 계좌 전체가 프로그램 몫 — 그대로"
+    finally:
+        kt.REAL = True
 
 
 def test_real_due_has_no_signal_csv_fallback(real_kt, monkeypatch):
@@ -513,6 +529,24 @@ def test_live_signal_real_signals_reuse_mock_rows(tmp_path, monkeypatch):
     assert len(pd.read_csv(tmp_path / "db" / "kiwoom_real" / "signals.csv")) == 1, "같은 신호는 한 번만"
 
 
+def test_live_signal_real_only_touches_only_real_csv(tmp_path, monkeypatch):
+    """[§132] live_signal.py --real-only — 본계좌 전략 전부를 직접 계산(모의 결과 안 빌림), 모의 신호 CSV 는 안 건드림."""
+    monkeypatch.chdir(tmp_path)
+    import live_signal as ls
+    seen = {}
+    df = pd.DataFrame({"code": ["123456", "123456"], "date": ["20200101", SIG_DATE], "close": [1, 1]})
+    monkeypatch.setattr(ls, "load_macro_daily", lambda *a, **k: df.copy())
+    monkeypatch.setattr(ls, "load_name_cache", lambda: {})
+    monkeypatch.setattr(ls, "_compute_mkt_strong", lambda d: {})
+    monkeypatch.setattr(ls, "_real_account_signals",
+                        lambda d, ld, ad, nc, known, groups: seen.update(ld=str(ld), groups=groups, known=set(known)))
+    monkeypatch.setattr(ls, "_migrate_signals_csv", lambda: (_ for _ in ()).throw(AssertionError("모의 CSV 손대면 안 됨")))
+    assert ls.main(["--real-only"]) == 0
+    assert seen["ld"] == SIG_DATE and seen["groups"] == [], "모의 신호를 빌리지 않고 본계좌 전략 전부 계산"
+    assert {"rsi_vol", "high_500d_filt"} <= seen["known"], "감지기 전략도 본계좌 계산에 넘김"
+    assert not (tmp_path / "paper_signals.csv").exists()
+
+
 def test_dashboard_real_switch_guards(tmp_path, monkeypatch):
     sys.argv = [sys.argv[0]]
     import integrated_dashboard_server as srv
@@ -531,7 +565,8 @@ def test_dashboard_real_switch_guards(tmp_path, monkeypatch):
     assert RA.get_mode() == "live"
     assert c.get("/api/real").get_json()["ok"]
     src = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert set(srv._RUN_ENV) == srv._REAL_TASKS == {"real_status", "real_buy", "real_sell"} and 'if k != "KIWOOM_PROFILE"' in src, \
+    assert set(srv._RUN_ENV) == srv._REAL_TASKS == {"real_status", "real_buy", "real_sell", "real_signal_check"} \
+        and 'if k != "KIWOOM_PROFILE"' in src, \
         "본계좌 프로필은 본계좌 작업(잔고·§109 수동 매수/매도)에만 — 다른 수동 작업으로 새면 안 된다"
     assert "real_status" in srv._BROKER_TASKS and "market_grid" in srv._BROKER_TASKS
     # [§109 2026-12-09] 사용자 요청으로 본계좌 수동 매수·매도 버튼 추가(§96 의 '만들지 않음'을 바꿈) — 정규장만·자동매매 시간 차단·
