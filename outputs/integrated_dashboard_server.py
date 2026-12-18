@@ -6008,19 +6008,20 @@ function scDraw(){
   const R=_scRes, box=document.getElementById('sc-grid'), tools=document.getElementById('sc-tools'); if(!box) return;
   if(!R||R.status!=='done'||!(R.dates||[]).length){ box.innerHTML=''; setHtml('sc-sum',''); if(tools) tools.style.display='none'; return; }
   if(tools) tools.style.display='';
-  const S=R.summary||{}, n=(R.strategies||[]).length, mk=R.market||{};
+  const S=R.summary||{}, n=(R.strategies||[]).filter(r=>!r.combined).length, mk=R.market||{};
   setHtml('sc-sum',`${_uniD(R.start)} ~ ${_uniD(R.eff_end||R.end)} · ${n}전략 · 최대 ${R.slots}종목 &nbsp;|&nbsp; `+
     `<span style="color:#38bdf8">강도 v2 가 더 나은 전략 <b>${(S.v2||{}).wins||0}</b>개 (평균 ${_scPct((S.v2||{}).avg_ret)})</span> · `+
     `<span style="color:#f472b6">개선 AI 가 더 나은 전략 <b>${(S.ai||{}).wins||0}</b>개 (평균 ${_scPct((S.ai||{}).avg_ret)})</span> · `+
     `<span style="color:#94a3b8">시장 ${_scPct(mk.total_ret)}</span>`);
   const q=((document.getElementById('sc-q')||{}).value||'').trim().toLowerCase(), so=(document.getElementById('sc-sort')||{}).value||'best';
   const key={best:r=>-Math.max(r.v2.ret,r.ai.ret), v2:r=>-r.v2.ret, ai:r=>-r.ai.ret, diff:r=>-(r.ai.ret-r.v2.ret)}[so];
-  const rows=(R.strategies||[]).filter(r=>!q||String(r.strategy).toLowerCase().includes(q)||String(r.live||'').toLowerCase().includes(q))
-    .sort((a,b)=>key?(key(a)-key(b))||String(a.strategy).localeCompare(String(b.strategy)):String(a.strategy).localeCompare(String(b.strategy)));
-  setHtml('sc-meta',` · ${rows.length}/${n}전략 · 카드를 누르면 크게(시장 점선 포함)`);
+  const comb=(R.strategies||[]).filter(r=>r.combined);                // [§136] 합친 계좌 카드는 맨 앞 고정(찾기·정렬과 무관)
+  const rows=comb.concat((R.strategies||[]).filter(r=>!r.combined).filter(r=>!q||String(r.strategy).toLowerCase().includes(q)||String(r.live||'').toLowerCase().includes(q))
+    .sort((a,b)=>key?(key(a)-key(b))||String(a.strategy).localeCompare(String(b.strategy)):String(a.strategy).localeCompare(String(b.strategy))));
+  setHtml('sc-meta',` · ${rows.length-comb.length}/${n}전략 · 카드를 누르면 크게(시장 점선 포함) + 매매 내역`);
   box.innerHTML=rows.map(r=>`<div onclick="scOpen(this.dataset.st)" data-st="${_uniEsc(r.strategy)}" title="클릭: 크게 보기"
-      style="cursor:zoom-in;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:8px">
-      <div style="font-size:12px;color:#e2e8f0;margin-bottom:2px"><b>${_uniEsc(r.strategy)}</b>${r.live?` <span style="color:#fbbf24;font-size:10px">★ ${_uniEsc(r.live)}</span>`:''}</div>
+      style="cursor:zoom-in;background:#0f172a;border:1px solid ${r.combined?'#059669':'#1e293b'};border-radius:8px;padding:8px">
+      <div style="font-size:12px;color:#e2e8f0;margin-bottom:2px"><b${r.combined?' style="color:#34d399"':''}>${_uniEsc(r.strategy)}</b>${r.live?` <span style="color:#fbbf24;font-size:10px">★ ${_uniEsc(r.live)}</span>`:''}${r.combined?`<div style="font-size:10px;color:#94a3b8">${_uniEsc((r.members||[]).join(' + '))} · 예수금 하나 · ${R.slots}칸 공유</div>`:''}</div>
       <div style="font-size:11px;margin-bottom:4px">${_scLegend(r)} <span style="color:#64748b">· 매매 ${r.v2.n}/${r.ai.n}</span></div>
       ${_scSvg(R.dates, r, false)}
       <div style="display:flex;justify-content:space-between;font-size:10px;color:#64748b"><span>${_uniD(R.dates[0])}</span><span>${_uniD(R.dates[R.dates.length-1])}</span></div></div>`).join('')
@@ -6037,7 +6038,7 @@ function scOpen(st){
            ['산 매매','n',v=>v==null?'-':v],['승률','win',v=>v==null?'-':Number(v).toFixed(1)+'%'],['평균 수익','avg',v=>_scPct(v)],['점수 매긴 신호','covered',v=>v==null?'-':Number(v).toFixed(0)+'%']];
   setHtml('sc-modal-stats',`<table><thead><tr><th></th>${F.map(f=>`<th class="r">${f[0]}</th>`).join('')}</tr></thead><tbody>`+
     _SC_LINES.map(L=>`<tr><td style="color:${L.color}">● ${L.name}</td>${F.map(f=>`<td class="r">${f[2]((r[L.k]||{})[f[1]])}</td>`).join('')}</tr>`).join('')+
-    `</tbody></table><div style="color:#64748b;font-size:11px;margin-top:4px">기간 안 신호 ${r.signals.toLocaleString()}건 중 최대 ${R.slots}종목만 삼 · 점수 못 매긴 신호(그 해 이전 학습 표본 부족)는 같은 날 순위에서 맨 뒤</div>`);
+    `</tbody></table><div style="color:#64748b;font-size:11px;margin-top:4px">${r.combined?`<b style="color:#34d399">합친 계좌</b>: ${_uniEsc((r.members||[]).join(' + '))} 가 1,000만 원 하나와 전체 ${R.slots}칸을 나눠 씀(본계좌 '칸 없음' 규칙) · 같은 날 후보는 전략 구분 없이 점수 높은 순 · 이미 든 종목은 다른 전략 신호여도 다시 안 삼 · 기준 점수 거르기 없음 · `:''}기간 안 신호 ${r.signals.toLocaleString()}건 중 최대 ${R.slots}종목만 삼 · 점수 못 매긴 신호(그 해 이전 학습 표본 부족)는 같은 날 순위에서 맨 뒤</div>`);
   const m=document.getElementById('sc-modal'); if(m) m.style.display='flex';
   setHtml('sc-modal-trades',''); scTrades('v2');                     // [§135]
 }
@@ -6050,10 +6051,11 @@ function _trHtml(rows, tbid){
   const pnl=rows.reduce((a,r)=>a+(Number(r.pnl)||0),0);
   const won=v=>v==null?'-':Number(v).toLocaleString();
   const dv=v=>(v==null||v==='')?'':v;
+  const multi=new Set(rows.map(r=>r.strategy||'')).size>1;       // [§136] 합친 계좌면 전략 열
   const head=`<div style="font-size:12px;color:#cbd5e1;margin:4px 0">산 매매 <b>${rows.length}</b>건(끝난 매매 ${done.length} · 기간 끝 보유 ${rows.length-done.length}) · 승률 <b>${done.length?(wins/done.length*100).toFixed(1)+'%':'-'}</b> · 손익 합계 <b style="color:${pnl>=0?'#10b981':'#f87171'}">${pnl>=0?'+':''}${won(pnl)}원</b> <span style="color:#64748b">(전략마다 자본 1,000만 원 기준 · 투자금 = 그날 현금 ÷ 빈 칸)</span></div>`;
   const body=rows.map(r=>`<tr${r.open?' style="background:#0b1220"':''}>
     <td data-v="${dv(r.entry_date)}">${_uniD(r.entry_date)}</td>
-    <td data-v="${_uniEsc(r.name||r.code)}">${_uniEsc(r.name||'')} <span style="color:#64748b">${_uniEsc(r.code)}</span></td>
+    <td data-v="${_uniEsc(r.name||r.code)}">${_uniEsc(r.name||'')} <span style="color:#64748b">${_uniEsc(r.code)}</span></td>${multi?`<td data-v="${_uniEsc(r.strategy||'')}" style="color:#94a3b8">${_uniEsc(r.strategy||'')}</td>`:''}
     <td class="r" data-v="${dv(r.score)}">${r.score==null?'<span style="color:#64748b" title="그 해 이전 학습 표본이 모자라 점수를 못 매김">-</span>':Number(r.score).toFixed(1)}</td>
     <td class="r" data-v="${dv(r.entry_price)}">${won(r.entry_price)}</td>
     <td class="r" data-v="${dv(r.amount)}">${won(r.amount)}</td>
@@ -6062,7 +6064,7 @@ function _trHtml(rows, tbid){
     <td class="r" data-v="${dv(r.ret)}" style="font-weight:600;color:${(r.ret||0)>=0?'#10b981':'#f87171'}">${_scPct(r.ret)}</td>
     <td class="r" data-v="${dv(r.pnl)}" style="color:${(r.pnl||0)>=0?'#10b981':'#f87171'}">${won(r.pnl)}</td>
     <td data-v="${_uniEsc(r.why)}" style="color:${r.open?'#fbbf24':'#94a3b8'}">${_uniEsc(r.why)}${r.hold?' · '+r.hold+'일':''}</td></tr>`).join('');
-  return head+`<div style="max-height:420px;overflow:auto"><table class="tbl-click" style="font-size:12px"><thead><tr><th>매수일</th><th>종목</th><th class="r">점수</th><th class="r">매수가</th><th class="r">투자금</th><th>매도일</th><th class="r">매도가</th><th class="r">수익률</th><th class="r">손익(원)</th><th>청산</th></tr></thead><tbody id="${tbid}">${body}</tbody></table></div>`+
+  return head+`<div style="max-height:420px;overflow:auto"><table class="tbl-click" style="font-size:12px"><thead><tr><th>매수일</th><th>종목</th>${multi?'<th>전략</th>':''}<th class="r">점수</th><th class="r">매수가</th><th class="r">투자금</th><th>매도일</th><th class="r">매도가</th><th class="r">수익률</th><th class="r">손익(원)</th><th>청산</th></tr></thead><tbody id="${tbid}">${body}</tbody></table></div>`+
     `<div style="font-size:11px;color:#64748b;margin-top:4px">수익률 = 비용(왕복 ≈0.33%) 뺀 값 · * 기간 끝까지 안 판 종목은 마지막 날 종가로 평가(비용 전) · 매수가 = 다음날 시가 · 칸이 차서 못 산 신호는 없음</div>`;
 }
 async function scTrades(kind){
@@ -6365,6 +6367,7 @@ function pbtRender(d){
     rs.filter(r=>r.strength_min!=null).forEach(r=>{ (sub[r.base]=sub[r.base]||[]).push(r); });
     rs=base.flatMap(b=>[b,...(sub[b.strategy]||[]).sort((x,y)=>x.strength_min-y.strength_min)]);
   }
+  const comb=rs.filter(r=>r.combined); rs=rs.filter(r=>!r.combined);   // [§136] 합친 계좌 줄은 시장 줄 아래 고정
   if(!rs.length&&!d.market){ setHtml('pbt-res',''); return; }
   const years=[...new Set([...(d.market?Object.keys(d.market.yearly||{}):[]),...rs.flatMap(r=>Object.keys(r.yearly||{}))])].sort();
   const f=(v,k)=>v==null||isNaN(v)?'-':(v>0?'+':'')+Number(v).toFixed(k==null?2:k)+'%';
@@ -6385,9 +6388,9 @@ function pbtRender(d){
   const _star=n=>_pbtBadge(((_pbtMeta&&_pbtMeta.strategies)||[]).find(z=>z.name===n));
   // [§95] 머리글 클릭 정렬 — 칸마다 data-v(정렬값). 시장 줄은 맨 위 고정(data-pin). 강도 줄엔 어느 전략인지(정렬하면 기본 줄과 떨어지므로)
   const dv=v=>(v==null||v===''||(typeof v==='number'&&isNaN(v)))?'':v;
-  const row=(r,isM)=>`<tr${isM?' data-pin="1"':''}${r.strength_min!=null?' style="background:#0b1220;font-size:12px"':(!isM&&_live(r.strategy)?' style="background:rgba(251,191,36,0.06)"':'')}${isM?' style="background:#111827;font-style:italic"':''}>
+  const row=(r,isM)=>`<tr${(isM||r.combined)?' data-pin="1"':''}${r.combined?' style="background:rgba(16,185,129,0.07)"':''}${r.strength_min!=null?' style="background:#0b1220;font-size:12px"':(!isM&&_live(r.strategy)?' style="background:rgba(251,191,36,0.06)"':'')}${isM?' style="background:#111827;font-style:italic"':''}>
     <td style="font-weight:500" data-v="${_pbtEsc(isM?'':(r.strength_min!=null?(r.base||'')+' '+String(r.strength_min).padStart(5,'0'):r.strategy))}">${r.strength_min!=null?`<span style="color:#64748b;padding-left:14px">└ 강도 ≥${r.strength_min}</span> <span style="color:#475569;font-size:11px">${_pbtEsc(r.base||'')}</span> <span style="color:#64748b;font-size:11px" title="이 전략 신호 중 강도 기준을 넘은 비율">(통과 ${r.pass_pct??'-'}%)</span>${_wMark([...(wmap['S:'+r.base]||[]),...(wmap[r.strategy]||[])])}`:
-      `${!isM?_star(r.strategy):''}${isM?_pbtEsc(r.name):`<a href="javascript:void(0)" onclick="pbtExplain('${_pbtEsc(r.strategy)}')" style="color:#93c5fd;text-decoration:underline dotted" title="눌러서 전략 설명 보기">${_pbtEsc(r.strategy)}</a>`}`}${r.strength_min==null?_wMark(wmap[r.strategy]):''}${r.error?` <span style="color:#ef4444" title="${_pbtEsc(r.error)}">오류</span>`:''}${!isM&&!r.error&&d.has_trades?` <a href="javascript:void(0)" onclick="pbtTrades(this.dataset.row)" data-row="${_pbtEsc(r.strategy)}" title="이 줄에서 실제로 산 매매 내역(아래에 표)" style="text-decoration:none">📋</a>`:''}</td>
+      `${!isM&&!r.combined?_star(r.strategy):''}${isM?_pbtEsc(r.name):r.combined?`<b style="color:#34d399" title="${_pbtEsc((r.members||[]).join(' + '))} — 1,000만 원 하나와 전체 ${p.slots||''}칸을 나눠 씀(본계좌 칸 없음 규칙). 같은 날 후보는 전략 구분 없이 점수 높은 순, 이미 든 종목은 다시 안 삼">${_pbtEsc(r.strategy)}</b> <span style="color:#64748b;font-size:11px">${(r.members||[]).length}전략 · ${p.slots||''}칸 공유</span>`:`<a href="javascript:void(0)" onclick="pbtExplain('${_pbtEsc(r.strategy)}')" style="color:#93c5fd;text-decoration:underline dotted" title="눌러서 전략 설명 보기">${_pbtEsc(r.strategy)}</a>`}`}${r.strength_min==null?_wMark(wmap[r.strategy]):''}${r.error?` <span style="color:#ef4444" title="${_pbtEsc(r.error)}">오류</span>`:''}${!isM&&!r.error&&d.has_trades?` <a href="javascript:void(0)" onclick="pbtTrades(this.dataset.row)" data-row="${_pbtEsc(r.strategy)}" title="이 줄에서 실제로 산 매매 내역(아래에 표)" style="text-decoration:none">📋</a>`:''}</td>
     <td class="r" style="color:#94a3b8" data-v="${isM?'':dv(r.n_trades)}">${isM?'-':(r.n_trades??'-')}${!isM&&r.n_open?`<span style="font-size:10px" title="기간 안에 신호가 났지만 종료일 뒤에 청산되는 매매 — 신호 평균·승률에서 제외, 자본곡선에선 실제로 보유 중인 것만 종료일 종가로 평가"> (미완료 ${r.n_open})</span>`:''}</td>
     <td class="r" data-v="${isM?'':dv(r.win)}">${isM||r.win==null?'-':r.win.toFixed(1)+'%'}</td>
     <td class="r ${c(r.avg_net)}" data-v="${isM?'':dv(r.avg_net)}">${isM?'-':f(r.avg_net)}</td>
@@ -6403,7 +6406,7 @@ function pbtRender(d){
   _pbtLastRes=d;
   setHtml('pbt-res', `<div style="font-size:11px;color:#64748b;margin-bottom:4px">열 제목 클릭 = 오름차순 ▲(다시 클릭 = 내림차순 ▼) · 시장 줄은 맨 위 고정</div><table class="tbl-click"><thead><tr><th><span class="pbt-tip" data-tip="${_pbtEsc(_PBT_TIPS.strategy)}">전략</span></th>${th('n','매매수')}${th('win','승률')}${th('avg','신호 평균')}${th('slot','슬롯 실매매')}
     ${th('tot','총수익')}${th('cagr','CAGR')}${th('mdd','MDD')}${th('sharpe','샤프')}${th('vs','시장 대비')}${years.map(y=>`<th class="r"><span class="pbt-tip" data-tip="${_pbtEsc(_PBT_TIPS.year)}">${y}</span></th>`).join('')}</tr></thead>
-    <tbody id="pbt-res-rows">${d.market?row(d.market,true):''}${rs.map(r=>row(r,false)).join('')}</tbody></table>
+    <tbody id="pbt-res-rows">${d.market?row(d.market,true):''}${comb.map(r=>row(r,false)).join('')}${rs.map(r=>row(r,false)).join('')}</tbody></table>
     <div style="font-size:11px;color:#64748b;margin-top:6px">${p.slots?`전략마다 <b>${_pbtEsc(p.rank||('최대 '+p.slots+'종목'))}</b> 단독`:'전략마다 10슬롯 단독(예전 계산)'} · 다음날 시가 진입·보유일 만기${(p.stop!=null||p.take!=null)?'':'·손절/익절 없음'}·비용 왕복 ≈0.33%(연도별 거래세) · 상한가 시초가 미체결 · 상폐·정지는 마지막 거래가 청산 · 분할·병합 낀 신호 제외 · 일별 평가(MTM) · 시장 = 일봉 유니버스(국내 전체) 동일가중 · 연도별은 기간 안 각 해의 자본 증감${(p.strength||[]).length?` · <b>강도 줄(${_pbtEsc(p.strength_version||'v1')})</b> = 강도 기준 넘은 신호만, 강도 높은 순으로 담음(기본 줄은 기준 없이 전략 설정 점수 순)`:''}${(p.stop!=null||p.take!=null)?` · <b>청산</b>: ${p.stop!=null?'손절 '+p.stop+'%':''}${p.stop!=null&&p.take!=null?' / ':''}${p.take!=null?'익절 +'+p.take+'%':''} (${p.exit_mode==='intraday'?'장중 도달 → 그 가격':'종가 판정 → 다음날 시가'})`:''}${p.skip_limitup?' · <b>신호일 상한가 마감 신호 제외</b>(모든 줄)':''}</div>
     ${d.strength_info&&Object.keys(d.strength_info).length?`<div style="font-size:11px;color:#64748b;margin-top:3px">강도 ${_pbtEsc(p.strength_version||'v1')} 가중치(워크포워드) — ${
       p.strength_version==='v2'||p.strength_version==='ai'

@@ -99,6 +99,23 @@ def test_trades_saved_per_strategy_and_kind(monkeypatch, tmp_path):
     assert SCV.load_trades(CAL[0], CAL[-1], 3) is None
 
 
+def test_combined_account_card_for_real_strategies(monkeypatch, tmp_path):
+    """[§136] 본계좌 전략 합친 계좌 카드 — 예수금 하나·전체 N칸 공유, 같은 종목은 한 번만, 요약(이긴 전략 수)엔 안 셈."""
+    SCV, _ = _patch(monkeypatch, tmp_path)
+    monkeypatch.setattr(SCV, "_real_members", lambda names: ["s1", "s2"])
+    st = SCV.run(CAL[0], CAL[-1], slots=2, log=lambda *a: None)
+    c = st["strategies"][0]
+    assert c.get("combined") and c["members"] == ["s1", "s2"] and c["strategy"].startswith("🧺 합친 계좌")
+    assert st["summary"]["v2"]["wins"] == 2, "합친 계좌 카드는 전략 비교 요약에서 뺀다"
+    assert c["v2"]["n"] == {x["strategy"]: x for x in st["strategies"]}["s1"]["v2"]["n"], \
+        "두 전략이 같은 종목을 내면 한 번만 산다 — 칸 2개를 같은 좋은 종목 2개가 채움"
+    tr = SCV.load_trades(CAL[0], CAL[-1], 2, c["strategy"])
+    assert {r["strategy"] for r in tr["v2"]} <= {"s1", "s2"} and all(r["strategy"] for r in tr["v2"])
+    monkeypatch.setattr(SCV, "_real_members", lambda names: ["s1"])
+    assert not any(x.get("combined") for x in SCV.run(CAL[0], CAL[-1], slots=2, log=lambda *a: None)["strategies"]), \
+        "전략 1개면 합칠 게 없다"
+
+
 def test_open_position_at_period_end_is_evaluated(monkeypatch):
     """[§135] 기간 끝까지 안 판 종목 — open, 마지막 날 종가 평가, 청산 '기간 끝 보유 중'."""
     import period_backtest as P

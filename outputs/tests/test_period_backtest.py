@@ -592,6 +592,44 @@ def test_run_job_strength_rows(monkeypatch, tmp_path):
     assert "다시 계산하면" in c.get("/api/pbt/trades?job=pbt_20991231_000002&row=fake").get_json()["msg"]
 
 
+def test_run_job_combined_account_row(monkeypatch, tmp_path):
+    """[§136] 고른 전략이 2개 이상이면 '합친 계좌' 줄 — 예수금 하나·전체 N칸, 같은 날은 전략 구분 없이 점수 순, 같은 종목은 한 번."""
+    import period_backtest as P
+    import pandas as pd
+    cal = _cal(140, start=20240101)
+    df = pd.DataFrame([{"code": c, "date": d, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "change_pct": 0.0,
+                        "trading_value": 5e9, "volume": 1e5} for d in cal for c in ("A", "B", "C")])
+    mk = lambda c, n, sc: NS(entry_date=cal[100], exit_date=cal[110], code=c, entry_price=100.0, net_pct=n, gross_pct=n,  # noqa: E731
+                             score=sc)
+
+    class S:
+        holding_days = 10
+
+        def __init__(self, name, trs):
+            self.name, self.trs = name, trs
+
+        def backtest(self, d, costs):
+            return list(self.trs)
+    strats = {"x1": S("x1", [mk("A", 5.0, 9), mk("B", -3.0, 1)]), "x2": S("x2", [mk("A", 5.0, 8), mk("C", 1.0, 5)])}
+    monkeypatch.setattr(P, "OUT_DIR", str(tmp_path))
+    monkeypatch.setattr(P, "trading_calendar", lambda: cal)
+    monkeypatch.setattr(P, "strategies_by_name", lambda: (strats, {}))
+    monkeypatch.setattr(P, "aux_coverage", lambda c, d=None, force=False: {})
+    monkeypatch.setattr(P, "_notify", lambda t: None)
+    import strategies.daily_loader as DL
+    monkeypatch.setattr(DL, "load_macro_daily", lambda *a, **k: df.copy())
+    P.run_job("pbt_20991231_000003", cal[90], cal[-1], ["x1", "x2"], False, slots=2, rank_score=False)
+    st = json.load(open(P._job_path("pbt_20991231_000003"), encoding="utf-8"))
+    r = {x["strategy"]: x for x in st["results"]}
+    c = r[P.COMBINED_LABEL]
+    assert c["combined"] and c["members"] == ["x1", "x2"] and c["slot_n"] == 2
+    tr = json.load(open(P.trades_path("pbt_20991231_000003"), encoding="utf-8"))[P.COMBINED_LABEL]
+    assert sorted((x["code"], x["strategy"]) for x in tr) == [("00000A", "x1"), ("00000C", "x2")], \
+        "A(점수 9) → A 는 이미 보유(다른 전략 신호라도 안 삼) → C(5). B(1)는 칸이 없음"
+    assert all(x["amount"] == 5_000_000 for x in tr), "1,000만 원 하나를 빈 칸 2개로"
+    assert r["x1"].get("combined") is None and r["x1"]["slot_n"] == 2, "전략별 줄은 그대로"
+
+
 def test_pbt_api_passes_strength(dash, monkeypatch):
     calls = []
 

@@ -344,7 +344,8 @@ def trade_rows(picked, price_map, last_day):
             sc = None if sc is None or sc != sc or float(sc) <= -1 else round(float(sc), 2)   # -1 = 점수 없음(slot_score.UNSCORED)
         except (TypeError, ValueError):
             sc = None
-        row = {"code": str(t.code).zfill(6), "entry_date": str(t.entry_date), "exit_date": xd,
+        row = {"code": str(t.code).zfill(6), "strategy": getattr(t, "strategy", None) or None,
+               "entry_date": str(t.entry_date), "exit_date": xd,
                "entry_price": round(ep), "amount": round(float(v)), "score": sc, "open": open_,
                "why": EXIT_WHY.get(str(getattr(t, "exit_why", None) or getattr(t, "exit_reason", "default")), "만기")}
         hd = getattr(t, "holding_days", None)
@@ -362,6 +363,27 @@ def trade_rows(picked, price_map, last_day):
         row["pnl"] = round(float(v) * (row["ret"] or 0) / 100)
         out.append(row)
     return out
+
+
+COMBINED_LABEL = "🧺 합친 계좌"      # [§136] 고른 전략들을 한 계좌로(예수금 하나 · 전체 N칸 공유)
+
+
+def tag_strategy(t, name):
+    """매매 사본에 전략 이름을 붙인다(합친 계좌에서 어느 전략 매매인지 — 원본은 다른 줄과 공유하므로 사본)."""
+    import copy
+    import dataclasses
+    try:
+        return dataclasses.replace(t, strategy=name)
+    except Exception:
+        t2 = copy.copy(t)
+        t2.strategy = name
+        return t2
+
+
+def pool_trades(ranked_by_name):
+    """{전략: [점수 붙은 매매]} → 한 목록(전략 이름 붙임). 같은 날 후보는 equity_curve 가 전략 구분 없이 점수 높은 순으로 담고,
+    이미 들고 있는 종목은 다른 전략 신호여도 다시 사지 않는다 — 본계좌 '칸 없음(전체 N칸)'과 같은 규칙."""
+    return [tag_strategy(t, n) for n, ts in ranked_by_name.items() for t in ts]
 
 
 def name_map(path=None):
@@ -594,7 +616,8 @@ def apply_exits(trades, panel, stop=None, take=None, mode="close"):
         cost = float(getattr(t, "gross_pct", t.net_pct) or 0) - float(t.net_pct)
         g = (px / ep - 1) * 100
         out.append(SimpleNamespace(entry_date=t.entry_date, exit_date=xd, code=t.code, entry_price=ep, exit_price=px,
-                                   gross_pct=g, net_pct=g - cost, score=getattr(t, "score", 0), exit_why=why))
+                                   gross_pct=g, net_pct=g - cost, score=getattr(t, "score", 0), exit_why=why,
+                                   strategy=getattr(t, "strategy", None)))
     return out
 
 
@@ -790,6 +813,27 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
             row = {"strategy": n, "live": live.get(n, ""), "warmup": warmup_days(smap[n]),
                    "error": f"{type(e).__name__}: {str(e)[:120]}"}
         state["results"].append(row)
+    if len(base_tw) >= 2:
+        # [§136 2026-12-18] 합친 계좌 줄 — 고른 전략들이 예수금 하나(1,000만 원)와 전체 N칸을 나눠 쓴다(본계좌 '칸 없음'과 같은 규칙).
+        #   같은 날 후보는 전략 구분 없이 점수 높은 순(점수는 0~10 · 5 = 그 전략 보통이라 전략끼리 비교 가능), 이미 든 종목은 다시 안 삼.
+        #   전략별 줄은 그대로(전략끼리 비교용). 강도 기준·손절·익절을 주면 기본 줄과 같은 규칙(강도 기준 줄은 합치지 않음).
+        state["current"] = "합친 계좌"
+        _write(job, state)
+        try:
+            members = [n for n in names if n in base_tw]
+            pooled = pool_trades({n: (SS.rank_by_score({n: base_tw[n]}, base_sc)[n] if n in base_sc else base_tw[n])
+                                  for n in members})
+            trades_out[COMBINED_LABEL] = []
+            row, _rc, n_done = _result_row(COMBINED_LABEL, "", max(warmup_days(smap[n]) for n in members), pooled, eff_end,
+                                           win, df, state["market"]["cagr"], slots=slots, detail=trades_out[COMBINED_LABEL])
+            row.update(combined=True, members=members)
+            if rank_score:
+                row["rank_kind"] = "전략별 점수"
+            state["results"].append(row)
+            del pooled
+        except Exception as e:
+            state["warnings"].append({"level": "warn", "strategy": "",
+                                      "msg": f"합친 계좌 계산 실패 — {type(e).__name__}: {str(e)[:120]}"})
     base_tw.clear()
     gc.collect()
     if skip_limitup:
@@ -897,8 +941,10 @@ def run_job(job, start, end, names, luck, strength=None, stop=None, take=None, e
     state["ai_learn"] = _spawn_learn(names)
     _write(job, state)
     _cleanup()
-    okr = sorted([r for r in state["results"] if r.get("cagr") is not None], key=lambda r: -r["cagr"])
+    okr = sorted([r for r in state["results"] if r.get("cagr") is not None and not r.get("combined")], key=lambda r: -r["cagr"])
     lines = [f"  {r['strategy']}: CAGR {r['cagr']:+.1f}% / MDD {r['mdd']:.1f}%" for r in okr[:3]]
+    lines += [f"  {r['strategy']}({len(r.get('members') or [])}전략 · {slots}칸 공유): CAGR {r['cagr']:+.1f}% / MDD {r['mdd']:.1f}%"
+              for r in state["results"] if r.get("combined") and r.get("cagr") is not None]   # [§136]
     lk = state.get("luck") or {}
     _notify(f"📊 [기간 백테스트 완료] {start}~{eff_end} · {len(names)}전략 · {state['elapsed_sec']}초\n"
             f"  시장 CAGR {state['market']['cagr']:+.1f}%\n" + "\n".join(lines) +

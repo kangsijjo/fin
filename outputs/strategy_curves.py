@@ -111,6 +111,16 @@ def _train_tables(names, df, log):
     return out
 
 
+def _real_members(names):
+    """[§136] 지금 본계좌 설정의 전략(엔진 이름) 중 이번 계산에 있는 것 — 합친 계좌 카드 구성원."""
+    try:
+        import live_config as LC
+        A = (LC.load().get("accounts") or {}).get("kiwoom_real") or {}
+        return [s["engine"] for s in A.get("strategies", []) if s.get("engine") in names]
+    except Exception:
+        return []
+
+
 def _stats(eq, taken, capital):
     import period_backtest as P
     s = P.curve_stats(eq)
@@ -216,6 +226,22 @@ def run(start, end, slots=3, names=None, log=_log):
             r[kind + "_curve"] = [round((v / cap - 1) * 100, 2) for v in eq.to_numpy(float)]
         rows.append(r)
     rows.sort(key=lambda r: -max(r["v2"]["ret"], r["ai"]["ret"]))
+    members = _real_members(list(tw))
+    if len(members) >= 2:
+        # [§136 2026-12-18] 합친 계좌 카드 — 지금 본계좌 전략들이 예수금 하나(1,000만 원)와 전체 N칸을 나눠 쓴다(칸 없음 규칙).
+        #   같은 날 후보는 전략 구분 없이 점수 높은 순, 이미 든 종목은 다른 전략 신호여도 다시 안 삼. 기준 점수 거르기는 없음(다른 카드와 같게).
+        key = P.COMBINED_LABEL + " · 본계좌 전략"
+        r = {"strategy": key, "live": "", "combined": True, "members": members, "signals": sum(len(tw[n]) for n in members)}
+        trades[key] = {}
+        for kind in KINDS:
+            ranked = {n: (SS.rank_by_score({n: tw[n]}, {n: scores[kind][n]})[n] if scores[kind].get(n) is not None else tw[n])
+                      for n in members}
+            trades[key][kind] = []
+            eq, taken = P.equity_curve(P.pool_trades(ranked), pm, win, slots=slots, capital=cap, detail=trades[key][kind])
+            r[kind] = _stats(eq, taken, cap)
+            r[kind]["covered"] = None
+            r[kind + "_curve"] = [round((v / cap - 1) * 100, 2) for v in eq.to_numpy(float)]
+        rows.insert(0, r)
     try:                                         # [§135] 매매 내역(실패해도 곡선 결과는 그대로)
         nm = P.name_map()
         for n in trades:
@@ -225,11 +251,12 @@ def run(start, end, slots=3, names=None, log=_log):
     except Exception as e:
         warns.append({"level": "info", "strategy": "", "msg": f"매매 내역 저장 실패(곡선은 정상): {type(e).__name__}: {str(e)[:100]}"})
     trades = None
+    solo = [r for r in rows if not r.get("combined")]
     state.update(status="done", current="", dates=win, strategies=rows,
                  market={"name": "시장(국내 전체 동일가중)", "curve": [round((v / cap - 1) * 100, 2) for v in meq.to_numpy(float)],
                          **P.curve_stats(meq)},
-                 summary={k: {"wins": sum(1 for r in rows if r[k]["ret"] > r[o]["ret"]),
-                              "avg_ret": round(float(np.mean([r[k]["ret"] for r in rows])), 2) if rows else None}
+                 summary={k: {"wins": sum(1 for r in solo if r[k]["ret"] > r[o]["ret"]),       # [§136] 합친 계좌 카드는 빼고
+                              "avg_ret": round(float(np.mean([r[k]["ret"] for r in solo])), 2) if solo else None}
                           for k, o in (("v2", "ai"), ("ai", "v2"))},
                  elapsed_min=round((time.time() - t0) / 60, 1), finished=datetime.now().strftime("%Y-%m-%d %H:%M"))
     _write(state)
@@ -270,11 +297,13 @@ def main():
         from notifier import safe_send
         if st.get("status") == "done":
             S = st["summary"]
-            top = st["strategies"][:3]
-            safe_send(f"📈 [전략별 곡선] {st['start']}~{st['eff_end']} · {len(st['strategies'])}전략 · 최대 {st['slots']}종목 · "
+            solo = [r for r in st["strategies"] if not r.get("combined")]
+            comb = [r for r in st["strategies"] if r.get("combined")]           # [§136]
+            top = solo[:3]
+            safe_send(f"📈 [전략별 곡선] {st['start']}~{st['eff_end']} · {len(solo)}전략 · 최대 {st['slots']}종목 · "
                       f"{st['elapsed_min']}분\n  강도 v2 가 더 나은 전략 {S['v2']['wins']}개(평균 {S['v2']['avg_ret']:+.1f}%) · "
                       f"개선 AI 가 더 나은 전략 {S['ai']['wins']}개(평균 {S['ai']['avg_ret']:+.1f}%)\n" +
-                      "\n".join(f"  {r['strategy']}: v2 {r['v2']['ret']:+.1f}% · AI {r['ai']['ret']:+.1f}%" for r in top))
+                      "\n".join(f"  {r['strategy']}: v2 {r['v2']['ret']:+.1f}% · AI {r['ai']['ret']:+.1f}%" for r in top + comb))
         else:
             safe_send(f"🚨 [전략별 곡선] {a.start}~{a.end} 실패: {st.get('error')}")
     except Exception:
