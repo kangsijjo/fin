@@ -48,7 +48,7 @@ import time
 import json
 import glob as _glob
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 
@@ -867,10 +867,83 @@ def _real_cashflow(api, today=None):
     return out
 
 
+def _program_orders(files):
+    """주문 기록 → (이 프로그램 주문번호 set(앞 0 뺌), {날짜: 그날 프로그램이 판 종목})  — [§138] 직접 기록 줄은 뺀다."""
+    nos, sells = set(), {}
+    for f in files:
+        try:
+            df = pd.read_csv(f, dtype={"code": str, "order_no": str}).fillna("")
+        except Exception:
+            continue
+        if "side" not in df.columns:
+            continue
+        df = df[~df.get("msg", pd.Series("", index=df.index)).astype(str).str.startswith("[직접]")]
+        d = os.path.basename(f)[7:15]
+        for _, r in df.iterrows():
+            no = str(r.get("order_no", "") or "").replace(".0", "").lstrip("0")
+            if no:
+                nos.add(no)
+            if r.get("side") in ("sell", "tp_sell"):
+                sells.setdefault(d, set()).add(str(r.get("code", "")).zfill(6))
+    return nos, sells
+
+
+def _real_reconcile_fills(api, n_days=3):
+    """[§138] 본계좌 직접 매매 자동 대조 — 키움 주문체결내역(kt00007, 조회만)에서 최근 n_days 거래일의
+    ① 자동매매 종목을 사용자가 직접 판 체결 ② 자동 매수 주문을 취소한 것을 찾아 real_manual 에 기록
+    (주문 기록 '직접 매도' 줄 · 취소된 매수는 원장 정리 · 복구 빈틈 막음). 원문 첫 20줄은 manual_probe.json(필드 확인용)."""
+    import real_manual as RM
+    import market_calendar as MC
+    days, d = [], datetime.today().date()
+    if MC.is_trading_day(d):
+        days.append(d.strftime("%Y%m%d"))
+    while len(days) < n_days:
+        d = MC.prev_trading_day(d)
+        days.append(d.strftime("%Y%m%d"))
+    files = sorted(_glob.glob(f"{ORDERS_DIR}/orders_*.csv"))[-40:]
+    pnos, psells = _program_orders(files)
+    led = load_kiwoom_positions()
+    sold = _real_sold_dates()
+    cutoff = (datetime.today() - timedelta(days=60)).strftime("%Y%m%d")
+    ours = set(led) | {c for c, v in _held_buy_map().items() if v["date"] >= cutoff and sold.get(c, "") < v["date"]}
+    n_new, raw_all = [], []
+    for day in days:
+        rows, nk, cont = [], "", "N"
+        for _ in range(5):                                  # 연속 조회(한 날 주문이 많을 때)
+            r = _read_with_retry(lambda: api.acct.account_order_execution_detail_request_kt00007(
+                qry_tp="1", stk_bond_tp="1", sell_tp="0", dmst_stex_tp="%", ord_dt=day, cont_yn=cont, next_key=nk),
+                "주문체결내역 조회")
+            rows += (r or {}).get("acnt_ord_cntr_prps_dtl") or []
+            nk = str((r or {}).get("next_key", "") or (r or {}).get("next-key", "") or "")
+            if str((r or {}).get("cont_yn", "") or (r or {}).get("cont-yn", "")).upper() != "Y" or not nk:
+                break
+            cont = "Y"
+        raw_all += rows
+        for ev in RM.classify(rows, pnos, psells.get(day, set()), ours, day):
+            ok, msg = RM.record(ev)
+            if ok:
+                n_new.append(msg)
+                print(f"[직접 매매] {msg} — 자동 대조")
+    RM.save_probe(raw_all)
+    if n_new:
+        try:
+            import notifier
+            notifier.safe_send(f"✍️ [{LABEL}] 직접 매매 {len(n_new)}건 자동 기록(키움 주문체결내역)\n  " + "\n  ".join(n_new)
+                               + "\n  틀렸으면 본계좌 탭 '직접 매매 기록'에서 지우고 다시 입력")
+        except Exception:
+            pass
+    return n_new
+
+
 def cmd_status():
     api = get_api()
     dep = get_deposit(api)
     pos = get_positions(api)
+    if REAL and not DRY:        # [§138] 직접 매도·매수 취소 자동 대조 — 원장 정리 전에(직접 판 종목이 '판 기록'을 먼저 갖게)
+        try:
+            _real_reconcile_fills(api)
+        except Exception as e:
+            print(f"[warn] 직접 매매 자동 대조 실패(다음 조회 때 다시): {str(e)[:150]}")
     ensure_kiwoom_ledger(pos)   # 진입가 원장 자가치유(최초 시드 포함)
     _log_slippage(pos)          # 실체결 슬리피지 누적(매입평균 vs 신호종가)
     securities = sum(p.get("evlt_amt", 0) for p in pos.values())   # 보유 평가금액 합
@@ -1638,6 +1711,13 @@ def _held_buy_map():
     실제 매수 시점 정보가 진실원천(최신 '신호' 기준 strategy_map 은 오배정 위험,
     2026-07-03). ref_px = 주문 참조가(신호일 종가) — 슬리피지 측정의 기준가."""
     out = {}
+    c_keys, c_nos = set(), set()
+    if REAL:                            # [§138] 취소돼 한 주도 안 산 자동 매수는 '성공 매수'가 아니다(원장 복구 빈틈)
+        try:
+            import real_manual as _RM
+            c_keys, c_nos = _RM.canceled_buy_orders()
+        except Exception:
+            pass
     try:
         for f in sorted(_glob.glob(f"{ORDERS_DIR}/orders_*.csv")):
             try:
@@ -1650,6 +1730,9 @@ def _held_buy_map():
                    & df["ok"].astype(str).str.lower().isin(("true", "1"))]
             date = os.path.basename(f)[7:15]
             for _, r in b.iterrows():   # 파일 오름차순 순회 → 최근 매수가 덮어씀
+                ono = str(r.get("order_no", "") or "").replace(".0", "").lstrip("0")
+                if (date, str(r.get("code", "")).zfill(6)) in c_keys or (ono and ono in c_nos):
+                    continue
                 out[str(r.get("code", "")).zfill(6)] = {
                     "strategy": str(r.get("strategy", "") or ""),
                     "date": date,

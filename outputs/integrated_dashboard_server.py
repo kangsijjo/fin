@@ -772,6 +772,14 @@ def _attach_realized_pnl(combined, sell_px_mode="close"):
             if side == "buy":
                 if price > 0:
                     lots.setdefault(code, []).append([price, qty])
+            elif side == "buy_cancel":     # [§138] 취소된 매수 수량은 가장 최근 매수에서 뺀다
+                rem, q = qty, lots.get(code, [])
+                while rem > 0 and q:
+                    take = min(rem, q[-1][1])
+                    q[-1][1] -= take
+                    rem -= take
+                    if q[-1][1] <= 0:
+                        q.pop()
             elif side == "sell":
                 if sell_px_mode == "open":
                     d8 = r.get("date", "")
@@ -902,6 +910,14 @@ def _round_trip_trades(combined, strength_idx):
                     "strategy": str(r.get("strategy", "") or ""), "score_ic": sc,
                     "buy_date": str(r.get("date", "")), "buy_time": str(r.get("time", "")),
                     "buy_price": int(round(price)), "qty": qty})
+            elif side == "buy_cancel":     # [§138] 취소된 매수 → 그 수량만큼 최근 매수 로트를 줄임(다 취소면 '보유중'에서 사라짐)
+                rem, q = qty, lots.get(code)
+                while rem > 0 and q:
+                    take = min(rem, q[-1]["qty"])
+                    q[-1]["qty"] -= take
+                    rem -= take
+                    if q[-1]["qty"] <= 0:
+                        q.pop()
             elif side == "sell":   # tp_sell(발주)은 제외
                 rem = qty
                 q = lots.get(code)
@@ -3504,6 +3520,11 @@ def get_kiwoom_real():
     lc, _ = RA.read_json("loss_check.json")
     out["loss_check"] = lc or {}
     out["missed"] = _real_missed()                                       # [§122] 칸이 차서 못 산 신호
+    try:                                                                 # [§138] 직접 매매 기록(자동 대조 + 수동)
+        import real_manual as RM
+        out["manual"] = {"rows": RM.recent(40), "probe": (REAL_DIR / "manual_probe.json").exists()}
+    except Exception as e:
+        out["manual"] = {"rows": [], "error": f"{type(e).__name__}: {str(e)[:120]}"}
     cf, _ = RA.read_json("cashflow.json")                              # [§121] 투자 원금·누적 수익률
     out["perf"] = _real_perf(snap, cf)
     out["perf_fetched"] = (cf or {}).get("fetched")
@@ -3570,6 +3591,26 @@ def api_real_mode():
     rec = RA.set_mode(mode, note=str(b.get("note", ""))[:200], who="dashboard")
     return jsonify({"ok": True, "mode": RA.mode_info(), "msg": f"모드: {RA.MODES[mode]}",
                     "changed_at": rec.get("changed_at")})
+
+
+@app.route("/api/real/manual", methods=["POST"])
+def api_real_manual():
+    """[§138] 본계좌 직접 매매 기록 — action=add(직접 매도·매수 주문 취소 입력) / delete(자동 대조가 틀렸을 때 지움)."""
+    g = _real_guard(request)
+    if g:
+        return g
+    import real_manual as RM
+    b = request.get_json(silent=True) or {}
+    act = str(b.get("action", ""))
+    if act == "add":
+        ev = dict(b.get("ev") or {})
+        ev["source"] = "manual"
+        ok, msg = RM.record(ev)
+        return jsonify({"ok": ok, "msg": msg}), (200 if ok else 400)
+    if act == "delete":
+        ok, msg = RM.delete(str(b.get("key", "")))
+        return jsonify({"ok": ok, "msg": msg}), (200 if ok else 404)
+    return jsonify({"ok": False, "msg": "action 은 add / delete"}), 400
 
 
 @app.route("/api/real/halt", methods=["POST"])
@@ -4622,6 +4663,26 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </tr></thead>
     <tbody id="real-missed"><tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음</td></tr></tbody>
     </table>
+  </div>
+  <div class="section">
+    <h2>✍️ 직접 매매 기록 <span style="color:#8b949e;font-size:11px;font-weight:400">— 자동매매 종목을 직접 판 것 · 자동 매수 주문을 취소한 것. 잔고 조회 때(15:40 등) 키움 주문체결내역으로 자동 기록되고, 빠졌거나 틀리면 여기서 넣고 지웁니다 (§138)</span></h2>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px;margin-bottom:8px">
+      <select id="rm-kind" onchange="rmKind()"><option value="sell">직접 매도</option><option value="buy_cancel">매수 주문 취소</option></select>
+      <input id="rm-date" placeholder="날짜 YYYYMMDD" style="width:110px">
+      <input id="rm-code" placeholder="종목코드" style="width:80px">
+      <input id="rm-qty" placeholder="수량" style="width:70px" title="직접 매도: 판 수량 / 매수 취소: 취소한 수량">
+      <input id="rm-price" placeholder="매도 가격" style="width:90px">
+      <input id="rm-filled" placeholder="체결된 수량" style="width:90px;display:none" title="취소 전에 일부라도 체결됐으면 그 수량(없으면 0)">
+      <input id="rm-note" placeholder="메모(선택)" style="width:160px">
+      <button class="runbtn" style="border-color:#f59e0b;color:#fcd34d" onclick="rmAdd()">기록</button>
+      <span id="rm-msg"></span>
+    </div>
+    <table><thead><tr>
+      <th>날짜</th><th>구분</th><th>종목</th><th class="r">수량</th><th class="r">가격</th><th>출처</th><th>메모</th><th></th>
+    </tr></thead>
+    <tbody id="real-manual"><tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음</td></tr></tbody>
+    </table>
+    <div style="color:#64748b;font-size:11px;margin-top:4px">직접 매도 → 매매 내역·성과에 들어가고, 같은 종목을 나중에 직접 다시 사도 자동매매가 자기 종목으로 착각하지 않습니다 · 매수 취소 → 그 매수는 없던 것으로(칸이 비어 다른 신호가 들어갈 수 있음, 같은 종목은 오늘 다시 사지 않음) · 지우면 그 기록과 매매 내역 줄만 지워지고 보유 목록은 다음 잔고 조회 때 잔고에 맞춰집니다</div>
   </div>
   <div class="section">
     <h2>드라이런 기록 <span style="color:#8b949e;font-size:11px;font-weight:400">— 실주문이었다면 냈을 주문(최근 5거래일). 실제로는 아무 주문도 나가지 않았습니다</span></h2>
@@ -7220,6 +7281,40 @@ async function _realPost(url,body){
   const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Action':'1'},body:JSON.stringify(body)});
   let d={}; try{ d=await r.json(); }catch(e){ d={ok:false,msg:'응답 해석 실패 ('+r.status+')'}; } return d;
 }
+// [§138] 직접 매매 기록
+function rmKind(){
+  const k=(document.getElementById('rm-kind')||{}).value;
+  const pr=document.getElementById('rm-price'), fl=document.getElementById('rm-filled');
+  if(pr) pr.style.display=k==='sell'?'':'none'; if(fl) fl.style.display=k==='buy_cancel'?'':'none';
+}
+async function rmAdd(){
+  const v=id=>((document.getElementById(id)||{}).value||'').trim();
+  const kind=v('rm-kind'), ev={kind, date:v('rm-date')||new Date().toISOString().slice(0,10).replace(/-/g,''), code:v('rm-code'),
+    qty:v('rm-qty'), price:kind==='sell'?v('rm-price'):0, filled:kind==='buy_cancel'?(v('rm-filled')||0):0, note:v('rm-note')};
+  const what=kind==='sell'?`직접 매도 ${ev.code} ${ev.qty}주 @ ${ev.price}`:`매수 주문 취소 ${ev.code} ${ev.qty}주(체결 ${ev.filled}주)`;
+  if(!window.confirm(`${ev.date} ${what} 을(를) 기록할까요?`)) return;
+  const d=await _realPost('/api/real/manual',{action:'add',ev});
+  setHtml('rm-msg', d.ok?`<span style="color:#10b981">✓ ${_lcEsc(d.msg)}</span>`:`<span style="color:#ef4444">${_lcEsc(d.msg||'실패')}</span>`);
+  if(d.ok){ ['rm-code','rm-qty','rm-price','rm-filled','rm-note'].forEach(id=>{const e=document.getElementById(id); if(e) e.value='';}); realLoad(); }
+}
+async function rmDel(key){
+  if(!window.confirm('이 기록을 지울까요? (매매 내역의 그 줄도 지워집니다)')) return;
+  const d=await _realPost('/api/real/manual',{action:'delete',key});
+  setHtml('rm-msg', d.ok?`<span style="color:#10b981">✓ ${_lcEsc(d.msg)}</span>`:`<span style="color:#ef4444">${_lcEsc(d.msg||'실패')}</span>`);
+  if(d.ok) realLoad();
+}
+function rmRender(M){
+  const rows=(M&&M.rows)||[], d8=x=>x&&x.length===8?x.slice(0,4)+'-'+x.slice(4,6)+'-'+x.slice(6,8):(x||'');
+  setHtml('real-manual', rows.length?rows.map(r=>`<tr><td>${d8(String(r.date||''))} <span style="color:#64748b">${_lcEsc(String(r.time||'').slice(0,5))}</span></td>
+    <td>${r.kind==='sell'?'<b style="color:#ef4444">직접 매도</b>':'<span style="color:#94a3b8">매수 주문 취소</span>'}</td>
+    <td>${_lcEsc(r.name||'')} <span style="color:#64748b">${_lcEsc(r.code||'')}</span></td>
+    <td class="r">${fmt(Number(r.qty)||0)}${r.kind==='buy_cancel'&&Number(r.filled)>0?` <span style="color:#64748b">(체결 ${fmt(Number(r.filled))})</span>`:''}</td>
+    <td class="r">${Number(r.price)?fmt(Number(r.price)):'-'}</td>
+    <td style="font-size:12px;color:${r.source==='auto'?'#38bdf8':'#fbbf24'}">${r.source==='auto'?'자동 대조':'수동 입력'}</td>
+    <td style="font-size:12px;color:#94a3b8">${_lcEsc(r.note||'')}</td>
+    <td><button class="runbtn" style="font-size:11px;padding:1px 6px" data-k="${_lcEsc(r.key||'')}" onclick="rmDel(this.dataset.k)">지우기</button></td></tr>`).join('')
+    :`<tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음${M&&M.error?' — '+_lcEsc(M.error):''}</td></tr>`);
+}
 function _realMsg(d){ setHtml('real-msg', d.ok?`<span style="color:#10b981">✓ ${_lcEsc(d.msg||'완료')}</span>`:`<span style="color:#ef4444">${_lcEsc(d.msg||'실패')}</span>`); }
 function realRender(){
   const R=_real; if(!R) return;
@@ -7293,6 +7388,7 @@ function realRender(){
     <td class="r ${r.ret_pct==null?'':clr(r.ret_pct)}">${r.ret_pct==null?'-':((r.ret_pct>0?'+':'')+r.ret_pct+'%')}</td>
     <td style="font-size:12px;color:#94a3b8">${_lcEsc(r.why||'')}</td></tr>`).join('')
     :'<tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음 — 칸이 모자라 못 산 신호가 생기면 여기에 쌓입니다</td></tr>');
+  rmRender(R.manual);                                                   // [§138]
   if(MS.last_date) setHtml('real-missed-note',`— 강도는 통과했는데 빈 칸이 없어 차례가 오지 않은 신호(최근 30일) · '이후' = 신호 종가 대비 ${d8(MS.last_date)} 종가 (§122)`);
   setHtml('real-pos', pos.length?pos.map(r=>{
     const ev=(r.evlt_amt!=null&&r.evlt_amt!=='')?r.evlt_amt:(Number(r.qty)||0)*(Number(r.cur_price)||0);
@@ -7303,7 +7399,7 @@ function realRender(){
       <td class="r ${clr(r.pnl)}" style="font-weight:600">${r.pnl==null?'-':fmt(r.pnl)+'원'}</td>
       <td class="r ${clr(r.pnl_pct)}" style="font-weight:600">${r.pnl_pct==null?'-':pct(r.pnl_pct)}</td></tr>`;
   }).join(''):'<tr><td colspan="8" style="color:#9ca3af;text-align:center">보유 없음(또는 아직 스냅샷 없음)</td></tr>');
-  const sideTxt={buy:'<b style="color:#10b981">매수</b>',sell:'<b style="color:#ef4444">매도</b>',tp_sell:'<span style="color:#fbbf24">익절 지정가</span>'};
+  const sideTxt={buy:'<b style="color:#10b981">매수</b>',sell:'<b style="color:#ef4444">매도</b>',tp_sell:'<span style="color:#fbbf24">익절 지정가</span>',buy_cancel:'<span style="color:#94a3b8">매수 취소</span>'};
   const dr=R.dryrun||[];
   setHtml('real-dry', dr.length?dr.slice(0,120).map(r=>`<tr><td class="r" style="font-size:12px">${_lcEsc(_vcD(String(r.date||'')))}</td>
       <td class="r" style="font-size:12px">${_lcEsc(String(r.time||'').slice(0,5))}</td><td>${sideTxt[r.side]||_lcEsc(r.side)}</td>

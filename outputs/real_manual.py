@@ -1,0 +1,274 @@
+# -*- coding: utf-8 -*-
+"""
+real_manual.py — [§138 2026-12-18] 본계좌 '직접 매매' 기록 — 사용자가 HTS·MTS 에서 직접 판 것 · 자동 매수 주문을 취소한 것.
+
+왜
+  본계좌 원장(kiwoom_positions.csv)은 잔고를 보고 스스로 정리되지만(§96), 직접 판 가격·손익은 주문 기록에 없어
+  매매 내역·성과에서 빠졌다. 또 자동매매 종목을 직접 판 뒤 같은 종목을 직접 다시 사면 원장 복구 규칙(④ '프로그램 매수
+  기록이 마지막 매도보다 뒤')이 그 종목을 자동매매 몫으로 되살려 만기에 팔 수 있었다. 취소한 매수 주문도 '성공 매수'로
+  남아 같은 빈틈이 있었다.
+
+무엇을
+  manual_trades.csv(db/kiwoom_real) 한 곳에 사건을 쌓는다 — kind: sell(직접 매도) · buy_cancel(자동 매수 주문 취소)
+    source: auto(키움 주문체결내역 kt00007 자동 대조 — kiwoom_trader 잔고 조회 때) · manual(대시보드 입력)
+  sell → 그 날짜 주문 기록(orders_YYYYMMDD.csv)에 '성공 매도' 한 줄(order_type 직접 매도) — 매매 내역·성과·원장 복구가 본다.
+         원장 수량은 다음 잔고 조회의 원장 정리(§96 ①②)가 잔고에 맞춘다(여기서 직접 줄이지 않음 — 일부만 판 경우도 잔고가 정답).
+  buy_cancel → 그 날짜 주문 기록에 'buy_cancel' 한 줄 + 원장: 한 주도 안 샀으면 그 종목 줄을 지움, 일부만 샀으면 산 수량으로.
+         kiwoom_trader._held_buy_map 이 취소된 매수를 '성공 매수'로 보지 않는다(복구 빈틈 막음).
+         같은 날 같은 종목 재매수는 그대로 막는다(취소한 데는 이유가 있다고 봄 — 칸만 비워 다른 신호가 들어오게).
+  삭제(대시보드 '수정'): 그 사건과 그것이 더한 주문 기록 줄을 지운다(원장은 잔고 정리가 다시 맞춤).
+"""
+import csv
+import json
+import os
+import re
+from datetime import datetime
+
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DIR = os.path.join(HERE, "db", "kiwoom_real")
+FIELDS = ["key", "date", "time", "kind", "code", "name", "qty", "price", "filled", "order_no", "orig_no",
+          "source", "note", "recorded"]
+ORDER_FIELDS = ["time", "side", "code", "name", "strategy", "qty", "price", "order_type", "ok", "order_no", "msg"]
+MARK = "[직접]"                       # 이 모듈이 주문 기록에 더한 줄 표시(msg 앞) — 삭제 때 이것만 지움
+KINDS = {"sell": "직접 매도", "buy_cancel": "매수 주문 취소"}
+
+
+def _p(name):
+    return os.path.join(DIR, name)
+
+
+def load():
+    p = _p("manual_trades.csv")
+    if not os.path.exists(p):
+        return []
+    try:
+        df = pd.read_csv(p, dtype=str, encoding="utf-8-sig").fillna("")
+        return df.to_dict("records")
+    except Exception:
+        return []
+
+
+def _write_all(rows):
+    os.makedirs(DIR, exist_ok=True)
+    p = _p("manual_trades.csv")
+    with open(p + ".tmp", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+    os.replace(p + ".tmp", p)
+
+
+def make_key(ev):
+    if ev.get("order_no"):
+        return f"{ev['kind']}#{ev['order_no']}"
+    return f"{ev['kind']}#{ev['date']}#{ev['code']}#{ev.get('qty', '')}#{ev.get('price', '')}#{ev.get('time', '')}"
+
+
+def _orders_path(date):
+    return _p(f"orders_{date}.csv")
+
+
+def _append_order(date, row):
+    path = _orders_path(date)
+    new = not os.path.exists(path)
+    os.makedirs(DIR, exist_ok=True)
+    with open(path, "a", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=ORDER_FIELDS, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerow(row)
+
+
+def _ledger_path():
+    return _p("kiwoom_positions.csv")
+
+
+def _ledger_fix_cancel(code, filled):
+    """매수 취소 → 원장: 한 주도 안 샀으면 그 종목 줄 삭제, 일부만 샀으면 산 수량으로(tmp → 교체)."""
+    p = _ledger_path()
+    if not os.path.exists(p):
+        return False
+    df = pd.read_csv(p, dtype=str, encoding="utf-8-sig").fillna("")
+    df["code"] = df["code"].astype(str).str.zfill(6)
+    m = df["code"] == code
+    if not m.any():
+        return False
+    if int(filled or 0) <= 0:
+        df = df[~m]
+    else:
+        df.loc[m, "qty"] = str(int(filled))
+    df.to_csv(p + ".tmp", index=False, encoding="utf-8-sig")
+    os.replace(p + ".tmp", p)
+    return True
+
+
+def _strategy_of(code, date):
+    """그 종목의 자동매매 전략(원장 → 그날 이전 마지막 매수 기록) — 주문 기록 줄에 같이 적어 성과가 전략별로 묶이게."""
+    try:
+        df = pd.read_csv(_ledger_path(), dtype=str, encoding="utf-8-sig").fillna("")
+        r = df[df["code"].astype(str).str.zfill(6) == code]
+        if len(r):
+            return str(r.iloc[0].get("strategy", ""))
+    except Exception:
+        pass
+    import glob
+    for f in sorted(glob.glob(_p("orders_*.csv")), reverse=True):
+        if os.path.basename(f)[7:15] > date:
+            continue
+        try:
+            o = pd.read_csv(f, dtype={"code": str})
+        except Exception:
+            continue
+        b = o[(o.get("side") == "buy") & (o["code"].astype(str).str.zfill(6) == code)]
+        if len(b):
+            return str(b.iloc[-1].get("strategy", "") or "")
+    return ""
+
+
+def validate(ev):
+    """사건 검사 → (정리된 사건, 오류 문구)."""
+    kind = str(ev.get("kind", ""))
+    if kind not in KINDS:
+        return None, "종류는 직접 매도(sell) / 매수 주문 취소(buy_cancel)"
+    date = re.sub(r"\D", "", str(ev.get("date", "")))
+    if not re.fullmatch(r"20\d{6}", date):
+        return None, "날짜는 YYYYMMDD"
+    code = re.sub(r"\D", "", str(ev.get("code", "")))
+    if not code or len(code) > 6:
+        return None, "종목코드 6자리"
+    code = code.zfill(6)
+    try:
+        qty = int(float(ev.get("qty") or 0))
+        price = int(float(ev.get("price") or 0))
+        filled = int(float(ev.get("filled") or 0))
+    except (TypeError, ValueError):
+        return None, "수량·가격은 숫자"
+    if kind == "sell" and (qty <= 0 or price <= 0):
+        return None, "직접 매도는 수량·매도 가격이 필요합니다"
+    if kind == "buy_cancel" and (qty < 0 or filled < 0):
+        return None, "수량은 0 이상"
+    t = re.sub(r"\D", "", str(ev.get("time") or ""))[:6]       # 키움 '093000' · 입력 '09:30' → '09:30:00'(주문 기록과 같은 꼴 — 시간순 정렬이 맞게)
+    t = f"{t[:2]}:{t[2:4]}:{t[4:6] or '00'}" if len(t) >= 4 else ""
+    out = {"kind": kind, "date": date, "time": t, "code": code,
+           "name": str(ev.get("name") or "")[:40], "qty": qty, "price": price, "filled": filled,
+           "order_no": re.sub(r"\D", "", str(ev.get("order_no") or "")), "orig_no": re.sub(r"\D", "", str(ev.get("orig_no") or "")),
+           "source": "auto" if ev.get("source") == "auto" else "manual", "note": str(ev.get("note") or "")[:200]}
+    out["key"] = make_key(out)
+    return out, ""
+
+
+def record(ev):
+    """사건 하나 기록(같은 key 면 건너뜀) → (기록됨?, 문구)."""
+    e, err = validate(ev)
+    if err:
+        return False, err
+    rows = load()
+    if any(r.get("key") == e["key"] for r in rows):
+        return False, "이미 기록됨"
+    e["recorded"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    strat = _strategy_of(e["code"], e["date"])
+    src = "자동 대조" if e["source"] == "auto" else "수동 입력"
+    if e["kind"] == "sell":
+        _append_order(e["date"], {"time": e["time"] or "23:59:00", "side": "sell", "code": e["code"], "name": e["name"],
+                                  "strategy": strat, "qty": e["qty"], "price": e["price"], "order_type": "직접 매도",
+                                  "ok": True, "order_no": e["order_no"], "msg": f"{MARK} 직접 매도({src}) {e['note']}".strip()})
+    else:
+        _append_order(e["date"], {"time": e["time"] or "23:59:00", "side": "buy_cancel", "code": e["code"], "name": e["name"],
+                                  "strategy": strat, "qty": e["qty"], "price": 0, "order_type": "매수 취소",
+                                  "ok": True, "order_no": e["orig_no"] or e["order_no"],
+                                  "msg": f"{MARK} 매수 주문 취소({src}) 체결 {e['filled']}주 {e['note']}".strip()})
+        _ledger_fix_cancel(e["code"], e["filled"])
+    rows.append(e)
+    _write_all(rows)
+    return True, f"{KINDS[e['kind']]} 기록: {e['code']} {e['name']} {e['qty']}주" + (f" @ {e['price']:,}" if e["price"] else "")
+
+
+def delete(key):
+    """사건과 그것이 더한 주문 기록 줄 삭제 → (지움?, 문구). 원장은 다음 잔고 정리가 잔고에 다시 맞춘다."""
+    rows = load()
+    hit = [r for r in rows if r.get("key") == key]
+    if not hit:
+        return False, "그런 기록이 없습니다"
+    e = hit[0]
+    path = _orders_path(e["date"])
+    if os.path.exists(path):
+        try:
+            o = pd.read_csv(path, dtype=str, encoding="utf-8-sig").fillna("")
+            side = "sell" if e["kind"] == "sell" else "buy_cancel"
+            m = ((o["side"] == side) & (o["code"].astype(str).str.zfill(6) == e["code"])
+                 & o["msg"].astype(str).str.startswith(MARK)
+                 & (o["qty"].astype(str).str.replace(r"\.0$", "", regex=True) == str(e["qty"])))
+            idx = list(o[m].index)
+            if idx:
+                o = o.drop(idx[-1:])
+                o.to_csv(path + ".tmp", index=False, encoding="utf-8-sig")
+                os.replace(path + ".tmp", path)
+        except Exception:
+            pass
+    _write_all([r for r in rows if r.get("key") != key])
+    return True, f"삭제: {KINDS.get(e['kind'], e['kind'])} {e['code']} {e.get('name', '')}"
+
+
+def canceled_buy_orders():
+    """취소돼 '한 주도 안 산' 자동 매수 → {(날짜, 종목)} · {주문번호} — kiwoom_trader._held_buy_map 이 빼고 본다."""
+    keys, nos = set(), set()
+    for r in load():
+        if r.get("kind") == "buy_cancel" and int(float(r.get("filled") or 0)) <= 0:
+            keys.add((str(r.get("date")), str(r.get("code")).zfill(6)))
+            for k in ("orig_no", "order_no"):
+                if r.get(k):
+                    nos.add(str(r[k]).lstrip("0"))
+    return keys, nos
+
+
+# ── 자동 대조(키움 kt00007 주문체결내역) ──────────────────────────────────────────
+def _num(x):
+    try:
+        return int(float(str(x).replace(",", "").replace("+", "").strip() or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def classify(rows, program_nos, program_sell_codes, ours, date):
+    """한 날짜의 주문체결내역 → 기록할 사건 목록.
+    program_nos: 이 프로그램이 낸 주문번호(앞 0 뺀 문자열) · program_sell_codes: 그날 프로그램이 판 종목(주문번호가 비었을 때 대비)
+    ours: 자동매매 종목(원장 · 프로그램 매수 기록) — 직접만 산 종목의 매매는 기록하지 않는다."""
+    by_no = {str(r.get("ord_no", "")).lstrip("0"): r for r in rows}
+    out = []
+    for r in rows:
+        nm = f"{r.get('io_tp_nm', '')} {r.get('mdfy_cncl', '')} {r.get('trde_tp', '')}"
+        code = re.sub(r"\D", "", str(r.get("stk_cd", "")))[-6:].zfill(6)
+        no = str(r.get("ord_no", "")).lstrip("0")
+        ori = str(r.get("ori_ord", "")).lstrip("0")
+        is_cancel = "취소" in nm
+        is_sell = "매도" in nm
+        is_buy = "매수" in nm and not is_sell
+        if is_cancel and is_buy and ori and ori in program_nos:
+            orig = by_no.get(ori) or {}
+            out.append({"kind": "buy_cancel", "date": date, "time": str(r.get("ord_tm", "") or "")[:8], "code": code,
+                        "name": str(r.get("stk_nm", "") or ""), "qty": _num(r.get("cnfm_qty") or r.get("ord_qty")),
+                        "price": 0, "filled": _num(orig.get("cntr_qty")), "order_no": no, "orig_no": ori, "source": "auto",
+                        "note": "키움 주문체결내역"})
+        elif (is_sell and not is_cancel and "정정" not in nm and _num(r.get("cntr_qty")) > 0 and no
+              and no not in program_nos and code not in program_sell_codes and code in ours):
+            out.append({"kind": "sell", "date": date, "time": str(r.get("ord_tm", "") or "")[:8], "code": code,
+                        "name": str(r.get("stk_nm", "") or ""), "qty": _num(r.get("cntr_qty")), "price": _num(r.get("cntr_uv")),
+                        "order_no": no, "source": "auto", "note": "키움 주문체결내역"})
+    return out
+
+
+def save_probe(rows):
+    """첫 원문 몇 줄을 남겨 필드 값(주문구분·정정취소 표기)을 사람이 확인할 수 있게."""
+    p = _p("manual_probe.json")
+    if rows and not os.path.exists(p):
+        os.makedirs(DIR, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(rows[:20], f, ensure_ascii=False, indent=1)
+
+
+def recent(n=40):
+    rows = sorted(load(), key=lambda r: (r.get("date", ""), r.get("time", ""), r.get("recorded", "")), reverse=True)
+    return rows[:n]

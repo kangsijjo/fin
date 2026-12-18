@@ -516,6 +516,8 @@ def check_account_blocked(days=3):
                 with open(p, encoding="utf-8-sig", newline="") as fh:
                     for r in _csv.DictReader(fh):
                         msg = (r.get("msg") or "")
+                        if msg.startswith("[직접]"):
+                            continue             # [§138] 사용자의 직접 매매 기록 — 이 프로그램의 주문 성패가 아니다
                         if str(r.get("ok", "")).strip().lower() == "true":
                             ok_n += 1
                         elif not any(t in msg for t in _TRANSIENT_ORDER_MSGS):
