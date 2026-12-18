@@ -1781,6 +1781,28 @@ def get_ai_jobs_status(now=None):
     except Exception:
         pass
     rows.append(r)
+
+    # [§137] 합친 계좌 촘촘 탐색(본계좌 · 일요일 파이프라인 [12])
+    r = {"name": "합친 계좌 촘촘 탐색(본계좌 · 보유×손절×익절 1%)", "next": _next_weekly(6, 3, 0, now) + " (파이프라인 [12])",
+         "status": "none", "when": "-", "detail": "결과 없음", "took": "", "log": str(BASE / "logs" / "run_combo_exit_sweep.log")}
+    try:
+        rs = sorted((BASE / "results").glob("combo_exit_sweep_real_*.json"), key=lambda p_: p_.stat().st_mtime)
+        if rs:
+            d_ = json.loads(rs[-1].read_text(encoding="utf-8"))
+            rows_ = d_.get("rows") or []
+            n_adv = sum(1 for x in rows_ if x.get("status") == "권장")
+            C_ = d_.get("combined") or {}
+            r["when"] = str(d_.get("made") or "")[5:16]
+            r["took"] = f"{int(d_.get('min') or 0)}분"
+            r["detail"] = (f"{len(rows_)}전략 · {d_.get('slots')}칸 공유 · 권장 {n_adv}개 · 계좌 연 {((C_.get('cur') or {}).get('cagr'))}%"
+                           f" → {((C_.get('final') or {}).get('cagr'))}%" + (f" · 해마다 {C_.get('wf_wins')}" if C_.get("wf_wins") else ""))
+            r["status"] = "stale" if age_days(rs[-1].stat().st_mtime) > 8 else "ok"
+        p_ = _RUN_PROCS.get("combo_exit_sweep")
+        if p_ is not None and p_.poll() is None:
+            r["status"], r["detail"] = "run", "진행 중 · 이전: " + r["detail"]
+    except Exception:
+        pass
+    rows.append(r)
     return {"rows": rows, "now": now.strftime("%Y-%m-%d %H:%M")}
 
 
@@ -2574,6 +2596,9 @@ _RUN_TASKS = {
     "strategy_curves": [_VENV_PYTHON, str(BASE / "strategy_curves.py")],
     # [§112] 본계좌 전략마다 보유일 × 손절 × 익절 함께 탐색(지금 기준 점수·칸 수 그대로, 해마다 검증) — 결과만, 설정은 안 바꿈
     "real_exit_sweep": [_VENV_PYTHON, str(BASE / "real_exit_sweep.py")],
+    # [§137] 합친 계좌 촘촘 탐색 — 전략마다 보유 5~25일 × 손절 −30~−1% × 익절 +1~+30%(1%). 기본 = 본계좌 설정,
+    #   names·slots 를 주면 백테스트 탭에서 고른 전략. 결과·분석 기록·AI 실험 'sweep' 정답만, 설정은 안 바꿈.
+    "combo_exit_sweep": [_VENV_PYTHON, str(BASE / "combo_exit_sweep.py")],
     # [§118] 모든 전략 보유일 × 손절 × 익절 추천 → db/exit_reco.json(본계좌 설정에서 전략 고르면 요약) — 몇 시간, 토요일 13:00 자동
     "exit_reco": [_VENV_PYTHON, str(BASE / "real_exit_sweep.py"), "--all"],
     # [§119] 갭 필터 검증 — 아침 시가가 전날 종가보다 크게 다르면 안 사는 규칙이 도움이 되나(본계좌 전략, 수 분)
@@ -2601,7 +2626,7 @@ _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 # [2026-12-07] 계좌 재현 — 오래 걸리고(10~20분) 일봉 전체를 메모리에 올린다. 거래일 08:30~18:45 엔
 #   08:30 KRX 수집·장중 매매·15:50 일봉 수집·18:30 신호 생성과 겹치므로 막는다.
 _HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "ai_experiment_day", "strategy_curves",
-                "real_exit_sweep", "exit_reco", "gap_check"}
+                "real_exit_sweep", "exit_reco", "gap_check", "combo_exit_sweep"}
 from market_calendar import HEAVY_WINDOW as _HEAVY_WINDOW   # [§134] 스크립트와 같은 값
 # [§129·§130 2026-12-18] 무거운 작업은 모두 PC 안 파일만 읽는다(증권사·KRX 접속 없음 — 결과는 매매와 무관한 파일에만 씀).
 #   그래서 막을 것은 '시작'이 매매·수집의 바쁜 순간과 겹치는 것뿐이다. 시작 직후 1~2분이 일봉 전체(500만 행)를 읽는 가장 무거운 때다.
@@ -2694,7 +2719,7 @@ _RUN_PROCS: dict = {}   # task -> 마지막 Popen. 중복실행 가드용(2026-0
 # 동시 실행 시 학습이 재작성 중인 파일을 읽는 오염 발생(12:44 실사례) → 상호배제.
 _AI_GROUP = {"ai_dataset", "ai_train", "ai_pipeline", "setting_sweep", "strength_v2", "ai_experiment",
              "ai_experiment_alt", "ai_experiment_day", "strategy_curves", "real_exit_sweep",
-             "exit_reco", "gap_check"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
+             "exit_reco", "gap_check", "combo_exit_sweep"}   # [§87] 설정 탐색 · [§93] v2(학습표 공유)도 배타 · [§104] 학습 실험
 
 
 @app.after_request
@@ -2785,6 +2810,16 @@ def api_run(task):
                     logf.close()
                     return jsonify({"ok": False, "msg": "최대 보유 종목 수는 0~20 사이 숫자(0 = 계좌 설정 그대로)"}), 400
                 cmd += ["--max-hold", mh]
+        if task == "combo_exit_sweep" and (request.args.get("names") or "").strip():   # [§137] 백테스트 탭 — 고른 전략·칸
+            nm_ = [x.strip() for x in request.args.get("names", "").split(",") if x.strip()]
+            sl_ = (request.args.get("slots") or "3").strip()
+            import strategy_engine as _SE
+            known_ = {s_.name for s_ in _SE.ALL_STRATEGIES}
+            if (len(nm_) < 2 or len(nm_) > 12 or not all(re.fullmatch(r"[A-Za-z0-9_]+", x) for x in nm_)
+                    or (known_ and not set(nm_) <= known_) or not sl_.isdigit() or not 1 <= int(sl_) <= 20):
+                logf.close()
+                return jsonify({"ok": False, "msg": "전략 2~12개(엔진 이름)와 칸 수(1~20)를 확인하세요"}), 400
+            cmd += ["--names", ",".join(nm_), "--slots", sl_]
         if task == "strategy_curves":              # [2026-12-08] 전략별 곡선 — 기간(YYYYMMDD) 필수 · 종목 수 1~20(빈칸 = 3)
             st_, en_ = (request.args.get("start") or "").strip(), (request.args.get("end") or "").strip()
             sl_ = (request.args.get("slots") or "3").strip()
@@ -4741,6 +4776,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <span style="flex:1"></span>
       <button class="runbtn" onclick="pbtCheck()">데이터 점검</button>
       <button class="runbtn" style="background:#2563eb;color:#fff" onclick="pbtRun()">실행</button>
+      <button class="runbtn" style="border-color:#059669;color:#6ee7b7" title="[§137] 고른 전략(2~12개)을 한 계좌로 합쳐(예수금 하나 · 위 '최대 종목' 칸 공유) 전략마다 보유 5~25일 × 손절 −30~−1% × 익절 +1~+30%(1% 간격)를 다 계산 — 2021년부터 해마다 검증해 '권장/지금 유지'. 기간 칸과 무관(2021~ 전체). 전략 수에 따라 20분~수 시간. 결과는 📒 분석 기록(데이터+로그 탭)·텔레그램" onclick="pbtComboSweep()">🧺 촘촘 탐색</button>
     </div>
     <div id="pbt-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:2px 10px;max-height:190px;overflow:auto;padding:8px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;font-size:12px"></div>
     <details id="pbt-colbox" style="margin-top:10px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px 10px" ontoggle="if(this.open) pbtColLoad()">
@@ -5019,6 +5055,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" title="강도 v2 재학습 — 모의계좌 두 계좌 + 강도매매 탭 전략(전략당 1~3분). 학습할 매매가 모자라면 기존 학습표·모델을 그대로 둠 · 평소엔 일요일 AI 파이프라인 [7]이 자동. 끝난 뒤 [AI 학습]을 누르면 개선 AI 도 새 학습표로 학습" onclick="runTask('strength_v2','강도 v2 학습')">강도 v2 학습</button>
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(약 5분 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
+        <button class="runbtn" style="border-color:#059669" title="[§137] 합친 계좌 촘촘 탐색(본계좌) — 본계좌 전략들이 예수금 하나·최대 보유 수를 나눠 쓰는 계좌에서, 전략마다 보유 5~25일 × 손절 없음·−30~−1% × 익절 +1~+30%·없음(1% 간격, 약 2만 조합)을 다 계산. 이웃 평균·해마다 검증으로 고르고 '권장/지금 유지' 판정(약 20~60분 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤). 일요일 파이프라인 [12] 자동. 결과는 📒 분석 기록 · 텔레그램 · AI 실험 '탐색 추천 규칙 정답'. 설정은 안 바꿈" onclick="runTask('combo_exit_sweep','합친 계좌 촘촘 탐색(본계좌)')">합친 계좌 촘촘 탐색</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="[§118] 모든 전략의 보유일 × 손절 × 익절 추천을 다시 계산 — 본계좌에 있는 전략은 지금 설정, 없는 전략은 본계좌 기본값(3칸·기준 점수). 약 2시간 걸림(거래일엔 09:30~15:00·16:30~18:00·18:45 뒤), 토요일 13:00 자동. 결과는 본계좌 설정에서 전략을 고르면 요약으로 보임(db/exit_reco.json) — 설정은 안 바꿈" onclick="runTask('exit_reco','전 전략 보유·손익 추천')">전 전략 보유·손익 추천</button>
         <button class="runbtn" title="[§119] 갭 필터 검증 — 신호는 전날 15:30 종가로 정해지고 다음날 09:00 시가에 산다. 그 사이(애프터마켓·밤사이) 크게 빠지거나 오른 종목을 거르면 나아지나? 본계좌 전략으로 하락·상승갭 규칙들을 해마다 칸 시뮬로 비교(약 1분 · 거래일엔 09:30~15:00·16:30~18:00·18:45 뒤) → results/gap_check_날짜.json. 설정은 안 바꿈" onclick="runTask('gap_check','갭 필터 검증')">갭 필터 검증</button>
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>
@@ -6331,6 +6368,18 @@ async function pbtRun(){
   const d=await _pbtPost('/api/pbt/run');
   if(!d.ok){ setHtml('pbt-prog',`<span style="color:#ef4444">${_pbtEsc(d.msg||'실행 실패')}</span>`); if(d.job) pbtPoll(d.job); return; }
   setHtml('pbt-res',''); setHtml('pbt-luckbox',''); pbtPoll(d.job);
+}
+// [§137] 고른 전략으로 합친 계좌 촘촘 탐색(combo_exit_sweep.py --names … --slots …)
+async function pbtComboSweep(){
+  const names=[...document.querySelectorAll('#pbt-list input:checked')].map(i=>i.value);
+  const sl=parseInt((document.getElementById('pbt-slots')||{}).value,10)||3;
+  if(names.length<2||names.length>12){ setHtml('pbt-prog','<span style="color:#ef4444">촘촘 탐색은 전략 2~12개를 고르세요(한 계좌로 합침)</span>'); return; }
+  if(!window.confirm(`고른 전략 ${names.length}개를 한 계좌(${sl}칸 공유)로 합쳐 전략마다 보유 5~25일 × 손절 −30~−1% × 익절 +1~+30%를 다 계산합니다.\n\n전략 ${names.length}개 × 약 2만 조합 — 20분~수 시간 걸릴 수 있습니다. 설정은 바꾸지 않습니다.\n\n시작할까요?`)) return;
+  setHtml('pbt-prog','<span style="color:#38bdf8">촘촘 탐색 시작 요청 중…</span>');
+  try{
+    const d=await fetch(`/api/run/combo_exit_sweep?names=${encodeURIComponent(names.join(','))}&slots=${sl}`,{method:'POST',headers:{'X-Dashboard-Action':'1'}}).then(r=>r.json());
+    setHtml('pbt-prog',`<span style="${d.ok?'color:#10b981':'color:#ef4444'}">[🧺 촘촘 탐색] ${_pbtEsc(d.msg||(d.ok?'시작됨':'실패'))}</span>`+(d.ok?' <span style="color:#64748b">— 끝나면 텔레그램 · 결과는 데이터+로그 탭 📒 분석 기록</span>':''));
+  }catch(e){ setHtml('pbt-prog',`<span style="color:#ef4444">오류: ${_pbtEsc(e.message)}</span>`); }
 }
 // [§135] 기간 백테스트 한 줄의 매매 내역 — 줄 끝 📋 를 누르면 결과 표 아래에
 async function pbtTrades(row){

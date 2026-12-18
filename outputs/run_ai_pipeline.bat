@@ -162,6 +162,30 @@ REM ---- 10 moved (2026-10-30, system doc 88) ----
 REM   The strength x stop x take setting search now runs on SATURDAY 02:00 as its own task
 REM   (StockAI\SettingSweep -> run_setting_sweep.bat, fine grid: strength 0.1 / stop 1pt / take 2pt).
 
+REM ---- 11 (NOT gated) real-account hold x stop x take search (2026-12-09, system doc 113) ----
+REM   real_exit_sweep.py : for each real-account strategy (current score type / min score / slots),
+REM   holding days x stop x take together + yearly walk-forward check, uses the step 7 strength v2 tables
+REM   -> results\real_exit_sweep_YYYYMMDD.json/.csv. RESULT ONLY - settings are never changed. 30-60 min.
+REM   Failure = warning only (previous result files stay).
+echo [%time%] [11] Real-account hold x stop x take search (real_exit_sweep, 30-60 min)...
+echo [11] real_exit_sweep.py ... >> "%LOG%"
+cd /d "%OUT%"
+"%PYEXE%" -u real_exit_sweep.py >> "%LOG%" 2>&1
+if errorlevel 1 ( echo [WARN] real-account hold/stop/take search failed ^(exit !ERRORLEVEL!^) - previous result kept >> "%LOG%" )
+echo [%time%] [11] done.
+
+REM [12] (2026-12-18, system doc 137) Combined-account fine search for the real account:
+REM   combo_exit_sweep.py : the real-account strategies share one cash pool and the max-hold slots; for each strategy
+REM   hold 5-25 days x stop none/-30..-1 pct x take +1..+30 pct/none (1 pct steps) with neighbor smoothing + yearly walk-forward.
+REM   -> results\combo_exit_sweep_real_*.json/.csv.gz, analysis\*_combo_exit_sweep_real.md, db\combo_exit_reco.json
+REM   (AI experiment variant "sweep" uses it). RESULT ONLY - settings are never changed. 20-60 min. Failure = warning only.
+echo [%time%] [12] Combined-account fine hold x stop x take search (combo_exit_sweep, 20-60 min)...
+echo [12] combo_exit_sweep.py ... >> "%LOG%"
+cd /d "%OUT%"
+"%PYEXE%" -u combo_exit_sweep.py >> "%LOG%" 2>&1
+if errorlevel 1 ( echo [WARN] combined-account fine search failed ^(exit !ERRORLEVEL!^) - previous result kept >> "%LOG%" )
+echo [%time%] [12] done.
+
 echo [%date% %time%] AI pipeline DONE >> "%LOG%"
 del "%LOCK%" 2>nul
 Forfiles /P "C:\fin\logs" /M ai_pipeline_*.log /D -60 /C "cmd /c del @file" 2>nul

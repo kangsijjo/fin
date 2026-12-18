@@ -17,6 +17,8 @@ ai_experiment.py — 개선 AI 를 더 잘 가르칠 방법을 **한 번 실행�
   [§123 2026-12-11] 전략 컨디션 — 그 전략이 요즘 먹히는 시기인가(신호일 **이전에 끝난** 매매만으로 계산, 미래 안 봄):
   stratmom 지금 목표 + 전략 최근 성적 피처(최근 90·180일 청산 매매 평균 수익·승률·날 단위 평균·건수)
   daymom   지금 목표 + 날 단위 피처 + 전략 최근 성적 피처
+  [§137 2026-12-18] sweep  정답을 **합친 계좌 촘촘 탐색이 고른 규칙**(db/combo_exit_reco.json — 전략별 보유일·손절·익절)으로
+           다시 매김. live 와 같은 방식, 규칙만 '지금 설정' 대신 '탐색 추천'. 탐색 결과가 없으면 기본 실행에서 빠진다.
 평가(세 가지)
   ① 같은 날 상위 2개 효과(%p) — 모든 전략, 원래 정답(엔진 기본 청산). 전체 · 해마다 · 최근 6개월
   ② 같은 날 상위 2개 효과 — **실제 계좌 전략만, 실제 규칙 정답**(라이브에서 실제로 벌 돈에 가장 가까움)
@@ -53,7 +55,7 @@ try:
 except Exception:
     pass
 
-VARIANTS = ("month", "day", "recent", "live", "combo", "dayfeat", "daytgt", "stratmom", "daymom")   # 기본 실행은 이 중 '지금 목표(ai_model.TARGET)와 같은 것'을 뺀다
+VARIANTS = ("month", "day", "recent", "live", "combo", "dayfeat", "daytgt", "stratmom", "daymom", "sweep")   # 기본 실행은 이 중 '지금 목표(ai_model.TARGET)와 같은 것'을 뺀다
 DAY_FEATS = ("n_sig_eng_l", "n_sig_all_l")   # [§117] 날 단위 피처(라이브에서도 그날 신호 목록으로 바로 셀 수 있는 것만)
 SM_FEATS = ("sm_ret90", "sm_win90", "sm_day90", "sm_ret180", "sm_n90_l")   # [§123] 전략 최근 성적(신호일 이전 청산분만)
 SM_MIN_N = 5                    # [§123] 창 안 청산 매매가 이보다 적으면 비움(NaN — 모델이 '모름'으로 다룸)
@@ -165,6 +167,23 @@ def live_rules(cfg=None):
     return out
 
 
+SWEEP_RECO = os.path.join(HERE, "db", "combo_exit_reco.json")
+
+
+def sweep_rules(path=None):
+    """[§137] 합친 계좌 촘촘 탐색이 고른 규칙 → {엔진: {holding, stop, take}} ('권장'이든 '지금 유지'든 그 탐색의 최고 후보). 없으면 {}."""
+    try:
+        with open(path or SWEEP_RECO, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return {}
+    out = {}
+    for eng, r in (d.get("rules") or {}).items():
+        if r.get("holding"):
+            out[eng] = {"holding": int(r["holding"]), "stop": r.get("stop"), "take": r.get("take"), "account": "sweep"}
+    return out
+
+
 def live_labels(daily, rules, log=_log):
     """엔진마다 실제 계좌 규칙으로 다시 백테스트 → {(엔진, code, entry_date): 실제 규칙 수익률(net%)}."""
     import copy
@@ -194,16 +213,16 @@ def live_labels(daily, rules, log=_log):
     return out
 
 
-def add_live(T, lab):
-    """T 에 net_live(실제 규칙 정답, 없으면 원래 정답)·y_live(같은 달 순위)·y_live_day(같은 날 순위)·is_live 열."""
+def add_live(T, lab, p="live"):
+    """T 에 net_{p}(규칙 정답, 없으면 원래 정답)·y_{p}(같은 달 순위)·y_{p}_day(같은 날 순위)·is_{p} 열. [§137] p='sweep' 도 같은 방식."""
     key = list(zip(T["engine"], T["code"].astype(str).str.zfill(6), T["entry_date"].astype(str)))
     v = np.array([lab.get(k, np.nan) for k in key], dtype=float)
-    T["is_live"] = ~np.isnan(v)
-    T["net_live"] = np.where(T["is_live"], v, T["net_pct"].to_numpy(float))
-    T["y_live"] = T.groupby(["engine", "ym"])["net_live"].rank(pct=True) - 0.5
-    r = T.groupby(["engine", "date"])["net_live"].rank(pct=True) - 0.5
-    n = T.groupby(["engine", "date"])["net_live"].transform("size")
-    T["y_live_day"] = np.where(n >= 2, r, 0.0)
+    T[f"is_{p}"] = ~np.isnan(v)
+    T[f"net_{p}"] = np.where(T[f"is_{p}"], v, T["net_pct"].to_numpy(float))
+    T[f"y_{p}"] = T.groupby(["engine", "ym"])[f"net_{p}"].rank(pct=True) - 0.5
+    r = T.groupby(["engine", "date"])[f"net_{p}"].rank(pct=True) - 0.5
+    n = T.groupby(["engine", "date"])[f"net_{p}"].transform("size")
+    T[f"y_{p}_day"] = np.where(n >= 2, r, 0.0)
     return T
 
 
@@ -221,12 +240,13 @@ def specs(target=None):
             "dayfeat": (AIM.Y_COLS[t], "net_pct", False, DAY_FEATS),
             "daytgt": ("y_yr", "net_pct", False, DAY_FEATS),
             "stratmom": (AIM.Y_COLS[t], "net_pct", False, SM_FEATS),
-            "daymom": (AIM.Y_COLS[t], "net_pct", False, DAY_FEATS + SM_FEATS)}
+            "daymom": (AIM.Y_COLS[t], "net_pct", False, DAY_FEATS + SM_FEATS),
+            "sweep": ("y_sweep_day" if t == "day" else "y_sweep", "net_sweep", False, ())}
 
 
 def default_variants():
     import ai_model as AIM
-    return [v for v in VARIANTS if v != AIM.TARGET]
+    return [v for v in VARIANTS if v != AIM.TARGET and (v != "sweep" or sweep_rules())]   # [§137] 탐색 결과 있을 때만
 
 
 SPECS = {k: None for k in VARIANTS}       # 이름 확인용(내용은 specs())
@@ -397,6 +417,7 @@ def verdict(S, cols, base="base"):
 NAME = {"base": "지금 AI", "v2": "강도 v2", "ens": "v2+AI 평균", "day": "같은 날 순위", "recent": "최근 가중",
         "live": "실제 규칙 정답", "combo": "날+최근+실제", "month": "같은 달 순위(예전)",
         "dayfeat": "날 단위 피처", "daytgt": "날 단위 목표", "stratmom": "전략 컨디션", "daymom": "날 단위+컨디션",
+        "sweep": "탐색 추천 규칙 정답",
         "all": "전부(점수 무시)"}
 
 
@@ -435,6 +456,11 @@ def run(variants=None, seeds=None, log=_log, seed_base=SEED_BASE, year_from=None
         lab = live_labels(daily, rules, log=log)
         add_live(T, lab)
         log(f"    실제 규칙으로 다시 매긴 매매 {int(T['is_live'].sum()):,}건")
+        if "sweep" in variants:            # [§137] 합친 계좌 촘촘 탐색이 고른 규칙 정답
+            srules = sweep_rules()
+            log(f"[2b] 탐색 추천 규칙 정답 — {len(srules)}전략 " + ", ".join(
+                f"{e} {r['holding']}일/{r['stop']}/{r['take']}" for e, r in srules.items()))
+            add_live(T, live_labels(daily, srules, log=log) if srules else {}, p="sweep")
         del daily
         import gc
         gc.collect()

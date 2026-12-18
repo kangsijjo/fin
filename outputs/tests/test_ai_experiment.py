@@ -371,3 +371,32 @@ def test_specs_strat_variants():
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "integrated_dashboard_server.py"),
                encoding="utf-8").read()
     assert '"--variants", "dayfeat,daytgt,stratmom,daymom"' in src
+
+
+def test_sweep_variant_uses_combo_reco(monkeypatch, tmp_path):
+    """[§137] 'sweep' = 합친 계좌 촘촘 탐색이 고른 규칙으로 정답을 다시 매긴 변형 — 탐색 결과가 있을 때만 기본 실행에 든다."""
+    import json as _json
+    import ai_experiment as X
+    import ai_model as AIM
+    import live_config as LC
+    import strategies.daily_loader as DL
+    p = tmp_path / "combo_exit_reco.json"
+    monkeypatch.setattr(X, "SWEEP_RECO", str(p))
+    monkeypatch.setattr(AIM, "TARGET", "day")
+    assert "sweep" not in X.default_variants() and X.sweep_rules() == {}
+    p.write_text(_json.dumps({"rules": {"gc_for3d": {"holding": 12, "stop": -8.0, "take": None, "status": "권장"},
+                                        "bad": {"holding": None}}}), encoding="utf-8")
+    assert X.sweep_rules() == {"gc_for3d": {"holding": 12, "stop": -8.0, "take": None, "account": "sweep"}}
+    assert X.default_variants()[-1] == "sweep" and X.specs()["sweep"] == ("y_sweep_day", "net_sweep", False, ())
+    seen = {}
+    _stub_models(monkeypatch)
+    monkeypatch.setattr(AIM, "model_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(AIM, "_p", lambda n: str(tmp_path / n))
+    monkeypatch.setattr(AIM, "load_tables", lambda daily=None, **k: _T())
+    monkeypatch.setattr(DL, "load_macro_daily", lambda: pd.DataFrame({"code": [5930], "date": [20240102]}))
+    monkeypatch.setattr(LC, "ALL_ACCOUNTS", [])
+    monkeypatch.setattr(AIM, "VALIDATE_FROM", 2021)
+    monkeypatch.setattr(X, "live_labels", lambda daily, rules, log=None: seen.setdefault("rules", []).append(rules) or {})
+    res = X.run(["sweep"], log=lambda *a: None)
+    assert res["ok"] and res["names"]["sweep"] == "탐색 추천 규칙 정답"
+    assert any(r.get("gc_for3d", {}).get("holding") == 12 for r in seen["rules"]), "탐색이 고른 규칙으로 정답을 다시 매김"
