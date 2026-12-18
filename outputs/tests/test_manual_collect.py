@@ -107,6 +107,22 @@ def test_universe_tasks_blocked_in_trading_daytime(dash):
     assert dash._heavy_window_block("strategy_full", mon.replace(hour=10)) == "", "다른 작업엔 영향 없음"
 
 
+def test_short_local_heavy_tasks_allowed_in_daytime_quiet_windows(dash):
+    """[§129] 전략별 곡선·갭 검증·본계좌 보유·손익 탐색은 거래일 09:30~13:30 · 16:30~17:30 에도 시작할 수 있다.
+    매수(09:00)·매도 예고(15:10)·매도(15:21)·일봉 수집(15:50)·신호(18:30) 근처는 그대로 막는다."""
+    mon = datetime(2026, 12, 7)
+    for t in ("strategy_curves", "gap_check", "real_exit_sweep"):
+        for h, m in ((9, 30), (12, 17), (13, 29), (16, 30), (17, 29)):
+            assert dash._heavy_window_block(t, mon.replace(hour=h, minute=m)) == "", (t, h, m)
+        for h, m in ((8, 40), (9, 10), (13, 30), (15, 0), (16, 10), (17, 30), (18, 40)):
+            msg = dash._heavy_window_block(t, mon.replace(hour=h, minute=m))
+            assert msg and "09:30~13:30" in msg, (t, h, m)
+        assert dash._heavy_window_block(t, mon.replace(hour=19)) == ""
+    for t in ("universe_replay", "exit_reco", "ai_experiment", "ai_experiment_day"):   # 몇 시간짜리는 그대로 저녁·휴일만
+        assert dash._heavy_window_block(t, mon.replace(hour=10)), t
+    assert dash._LOW_PRI == getattr(__import__("subprocess"), "BELOW_NORMAL_PRIORITY_CLASS", 0)
+
+
 def test_universe_api_reads_latest_results(dash, tmp_path, monkeypatch):
     import json
     res, daily = tmp_path / "results", tmp_path / "daily"

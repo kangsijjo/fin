@@ -2598,6 +2598,14 @@ _TRADE_WINDOWS = (("0840", "0925"), ("1500", "1545"))
 _HEAVY_TASKS = {"universe_replay", "ai_experiment", "ai_experiment_alt", "ai_experiment_day", "strategy_curves",
                 "real_exit_sweep", "exit_reco", "gap_check"}
 _HEAVY_WINDOW = ("0830", "1845")
+# [§129 2026-12-18] 1시간 안에 끝나고 PC 안 파일만 읽는 작업(증권사·KRX 접속 없음)은 거래일 낮의 '빈 시간'에도 시작 허용.
+#   09:30~13:30 = 09:00 매수·첫 점검 뒤 ~ 15:10 매도 예고 전(60분짜리도 14:30 전에 끝남)
+#   16:30~17:30 = 15:21 매도·15:50 일봉 수집 뒤 ~ 18:10 애프터마켓·18:30 신호 전
+#   그 밖(08:30~09:30 · 13:30~16:30 · 17:30~18:45)은 그대로 막고, 몇 시간 걸리는 작업(전 전략 추천·AI 실험·계좌 재현)은 저녁·휴일만.
+_DAY_OK_TASKS = {"strategy_curves", "gap_check", "real_exit_sweep"}
+_DAY_OK_WINDOWS = (("0930", "1330"), ("1630", "1730"))
+# [§129] 무거운 작업은 '낮은 우선순위'로 — 같은 PC의 매수·매도·수집이 CPU를 먼저 쓴다(저녁에도 해 없음)
+_LOW_PRI = getattr(_sp, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 
 
 def _trade_window_block(task, now=None):
@@ -2647,7 +2655,14 @@ def _heavy_window_block(task, now=None):
     except Exception:
         td = now.weekday() < 5
     a, b = _HEAVY_WINDOW
-    if td and a <= now.strftime("%H%M") < b:
+    hm = now.strftime("%H%M")
+    if td and a <= hm < b:
+        if task in _DAY_OK_TASKS:
+            if any(x <= hm < y for x, y in _DAY_OK_WINDOWS):
+                return ""
+            ws = " · ".join(f"{x[:2]}:{x[2:]}~{y[:2]}:{y[2:]}" for x, y in _DAY_OK_WINDOWS)
+            return (f"지금({now:%H:%M})은 거래일 매매·수집 시간이라 막았습니다. 낮에는 {ws}에 시작할 수 있고, "
+                    f"{b[:2]}:{b[2:]} 이후나 휴일엔 언제든 됩니다.")
         return (f"지금({now:%H:%M})은 거래일 {a[:2]}:{a[2:]}~{b[:2]}:{b[2:]} — 수집·매매·18:30 신호 생성과 겹쳐 "
                 f"막았습니다(오래 걸리고 KRX·메모리를 많이 씀). {b[:2]}:{b[2:]} 이후나 휴일에 눌러 주세요.")
     return ""
@@ -2778,7 +2793,7 @@ def api_run(task):
         proc = _sp.Popen(
             _resolve_cmd(cmd), cwd=_RUN_CWD.get(task, str(BASE)),
             stdout=logf, stderr=_sp.STDOUT,
-            creationflags=_NO_WIN,
+            creationflags=_NO_WIN | (_LOW_PRI if task in _HEAVY_TASKS else 0),   # [§129] 무거운 작업은 낮은 우선순위
             # [§93] 파이썬 출력을 바로 로그에 · [§96] 작업별 환경 — 본계좌 프로필은 그 작업에만(다른 작업엔 절대 안 샘)
             env=dict({k: v for k, v in os.environ.items() if k != "KIWOOM_PROFILE"},
                      PYTHONUNBUFFERED="1", **_RUN_ENV.get(task, {})),
@@ -4792,7 +4807,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <label style="font-size:13px;color:#cbd5e1">끝 <input type="date" id="sc-end" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
       <label style="font-size:13px;color:#cbd5e1">최대 종목 <input type="number" id="sc-slots" value="3" min="1" max="20" style="width:52px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:4px 6px"></label>
       <button class="runbtn" onclick="scLoad()">보기</button>
-      <button class="runbtn" id="sc-runbtn" style="background:#2563eb;color:#fff" onclick="scRun(this)" title="이 기간·종목 수로 모든 전략을 강도 v2 / 개선 AI 순으로 계산(20~60분, 평일 18:45 뒤·주말)">이 기간 계산</button>
+      <button class="runbtn" id="sc-runbtn" style="background:#2563eb;color:#fff" onclick="scRun(this)" title="이 기간·종목 수로 모든 전략을 강도 v2 / 개선 AI 순으로 계산(20~60분 · 거래일엔 09:30~13:30·16:30~17:30·18:45 뒤, 휴일 언제든)">이 기간 계산</button>
       <span id="sc-daily" style="font-size:12px;color:#64748b"></span>
     </div>
     <div id="sc-status" style="font-size:12px;margin-bottom:6px"></div>
@@ -4954,9 +4969,9 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" title="[§117] 날 단위 실험 — 2~3칸 계좌는 '같은 날 누구'보다 '오늘 살 날인가'가 성적을 정한다(분석 기록 12-10). 지금 AI 에 날 단위 피처(그날 신호 수)를 더한 것 · 목표를 같은 해 순위로 바꾼 것 · [§123] 전략 컨디션(그 전략의 최근 90·180일 성적, 신호일 전에 끝난 매매만) · 둘을 합친 것을 지금 AI·강도 v2 와 비교. 같은 날 효과 + 칸 시뮬(3칸·점수≥5, 전략마다 해별 수익)으로 판정(약 1~2시간, 장 마감 18:45 뒤). 모델은 바꾸지 않음 — 결과는 텔레그램 + db/ai_model/experiment.json" onclick="runTask('ai_experiment_day','AI 날 단위·전략 컨디션 실험')">날 단위·컨디션 실험</button>
         <button class="runbtn" title="강도 v2 재학습 — 모의계좌 두 계좌 + 강도매매 탭 전략(전략당 1~3분). 학습할 매매가 모자라면 기존 학습표·모델을 그대로 둠 · 평소엔 일요일 AI 파이프라인 [7]이 자동. 끝난 뒤 [AI 학습]을 누르면 개선 AI 도 새 학습표로 학습" onclick="runTask('strength_v2','강도 v2 학습')">강도 v2 학습</button>
         <button class="runbtn" title="고른 전략 + 추천 전략마다 강도×손절×익절 촘촘 탐색(강도 0.1·손절 1%p·익절 2%p) + 해마다 검증(1~2시간) → 설정 화면 '🎯 권장' — 평소엔 토요일 02:00 자동(StockAI\\SettingSweep)" onclick="runTask('setting_sweep','강도·손절·익절 탐색')">설정 탐색</button>
-        <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(수십 분, 장 마감 18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
+        <button class="runbtn" style="border-color:#7f1d1d" title="[§112] 본계좌 전략마다 보유일 × 손절 × 익절을 함께 탐색 — 지금 점수 방식·기준 점수·칸 수 그대로, 2021년부터 해마다 검증(수십 분 · 거래일엔 09:30~13:30·16:30~17:30·18:45 뒤). 결과만 보여 주고 설정은 안 바꿈 → results/real_exit_sweep_날짜.json" onclick="runTask('real_exit_sweep','본계좌 보유일·손절·익절 탐색')">본계좌 보유·손익 탐색</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="[§118] 모든 전략의 보유일 × 손절 × 익절 추천을 다시 계산 — 본계좌에 있는 전략은 지금 설정, 없는 전략은 본계좌 기본값(3칸·기준 점수). 몇 시간 걸림(장 마감 18:45 뒤), 토요일 13:00 자동. 결과는 본계좌 설정에서 전략을 고르면 요약으로 보임(db/exit_reco.json) — 설정은 안 바꿈" onclick="runTask('exit_reco','전 전략 보유·손익 추천')">전 전략 보유·손익 추천</button>
-        <button class="runbtn" title="[§119] 갭 필터 검증 — 신호는 전날 15:30 종가로 정해지고 다음날 09:00 시가에 산다. 그 사이(애프터마켓·밤사이) 크게 빠지거나 오른 종목을 거르면 나아지나? 본계좌 전략으로 하락·상승갭 규칙들을 해마다 칸 시뮬로 비교(수 분, 18:45 뒤) → results/gap_check_날짜.json. 설정은 안 바꿈" onclick="runTask('gap_check','갭 필터 검증')">갭 필터 검증</button>
+        <button class="runbtn" title="[§119] 갭 필터 검증 — 신호는 전날 15:30 종가로 정해지고 다음날 09:00 시가에 산다. 그 사이(애프터마켓·밤사이) 크게 빠지거나 오른 종목을 거르면 나아지나? 본계좌 전략으로 하락·상승갭 규칙들을 해마다 칸 시뮬로 비교(수 분 · 거래일엔 09:30~13:30·16:30~17:30·18:45 뒤) → results/gap_check_날짜.json. 설정은 안 바꿈" onclick="runTask('gap_check','갭 필터 검증')">갭 필터 검증</button>
         <button class="runbtn" onclick="runTask('strategy_lab','전략 랩')">전략 랩</button>
         <button class="runbtn" onclick="runTask('paper_tracker','페이퍼 추적')">페이퍼 추적</button>
         <button class="runbtn" onclick="runTask('preview','장중 예비후보')">장중예비</button>
