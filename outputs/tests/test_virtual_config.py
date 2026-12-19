@@ -34,15 +34,18 @@ def test_validate():
     assert VC.validate(_ports(ai_min=5.5)) == [], "[§85] AI 기준도 0~10(개선 AI 점수)"
     bad = _ports(ai_min=10.5)
     assert any("0~10" in e for e in VC.validate(bad))
-    rows = [{"engine": "gc_for3d", "slots": 9, "exempt": False, "stop": None, "take": None, "holding": 15}]
-    assert any("슬롯 합" in e for e in VC.validate(_ports(ai_rows=rows)))
+    rows = [{"engine": "gc_for3d", "slots": 4, "exempt": False, "stop": None, "take": None, "holding": 15}]
+    assert VC.validate(_ports(ai_rows=rows)) == [], "[§139] 칸 합 10 규칙 없음 — 전략마다 칸"
+    rows[0]["slots"] = 11
+    assert any("칸은 1~10" in e for e in VC.validate(_ports(ai_rows=rows)))
     assert any("알 수 없는" in e for e in VC.validate(_ports(), engine_names={"x"}))
 
 
-def test_default_portfolios_sum_to_ten():
+def test_default_portfolios_four_slots_each():
     d = VC.default_portfolios()
     for p in VC.PORTFOLIOS:
-        assert sum(s["slots"] for s in d[p]["strategies"]) == VC.SLOTS_TOTAL
+        assert all(s["slots"] == VC.DEFAULT_SLOTS == 4 for s in d[p]["strategies"]), "[§139] 전략마다 기본 4칸"
+        assert VC.total_slots(d[p]) == 4 * len(d[p]["strategies"])
         assert 1 <= len(d[p]["strategies"]) <= VC.MAX_STRATEGIES
     assert VC.validate(d) == []
 
@@ -139,3 +142,24 @@ def test_legacy_rules_follow_live_config_backups(tmp_path, monkeypatch):
     assert tl[-1][0] is None and tl[-1][1] == 5.0
     assert VC.legacy_rules(tl, "20200101")[0] == 5.7, "과거 신호일은 그때 값"
     assert VC.legacy_rules(tl, "29991231")[0] == 5.0
+
+
+def test_four_slots_per_strategy_total_is_sum():
+    """[§139] 전략마다 4칸 — 전체 칸 = 칸 합(3전략 = 12칸), 한 전략이 다른 전략 칸을 못 씀, 돈은 1,000만을 빈 칸으로 나눔."""
+    import ai_paper_trader as ap
+    rows = [{"engine": e, "slots": 4, "exempt": True, "stop": None, "take": None, "holding": 5}
+            for e in ("gc_for3d", "bo_60d_mkt", "rsi_reversal")]
+    hist = [{"effective": "20260101", "portfolios": {
+        "ai": {"min_score": None, "strength_version": "v1", "strategies": rows},
+        "strength": {"min_score": None, "strength_version": "v1", "strategies": rows}}}]
+    assert VC.total_slots(hist[0]["portfolios"]["ai"]) == 12
+    assert VC.total_slots(dict(hist[0]["portfolios"]["ai"], slot_mode="pool")) == VC.SLOTS_TOTAL
+    cal = ["20260105", "20260106", "20260107"]
+    base = dict(name="x", holding_days=5, entry_price_close=100.0, score_ic=7.0, score_v2=None, ai_prob=0.5)
+    sig = _sig([dict(base, signal_date="20260105", code=f"{st[:1]}{i:05d}", strategy=st)
+                for st, n in (("gc_for3d", 6), ("bo_60d_mkt", 5), ("rsi_reversal", 2)) for i in range(n)])
+    closes = {d: {c: 100.0 for c in sig["code"]} for d in cal}
+    r = ap.simulate(sig, cal, cal, closes, "score_ic", history=hist, port="strength")
+    by = pd.Series([p["strategy"] for p in r["positions"]]).value_counts().to_dict()
+    assert by == {"gc_for3d": 4, "bo_60d_mkt": 4, "rsi_reversal": 2}, by
+    assert r["n_pos"] == 10 and r["cash"] > 0, "빈 칸(rsi_reversal 2칸) 몫은 현금으로 남음"

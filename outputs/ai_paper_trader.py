@@ -4,7 +4,7 @@ ai_paper_trader.py — AI/강도 '가상매매 실행' (순수 장부 시뮬 —
 매일 18:31 신호 생성 직후(run_kis_signal.bat 훅) 실행. 신호 로그에서 전체 이력을
 매번 결정론적으로 재계산(strategy_lab 방식 — 상태파일 없음 = 드리프트/복구 걱정 없음).
 
-두 포트폴리오(각 10슬롯 · 시작 1,000만 · 2026-06-30~):
+두 포트폴리오(시작 1,000만 · 2026-06-30~ · 칸: 종전 규칙 10칸 / 설정 구간은 전략 칸의 합 — [§139] 전략마다 기본 4칸):
   ai       : 당일 신호를 AI 점수 내림차순으로 슬롯 채움 — [§85] 2026-11-02(ai_model.SINCE) 신호일부터 개선 AI
              score_ai(0~10, 같은 전략·같은 달 안 수익 순위 학습), 그 전은 옛 ai_prob(meta_model_v4 대박 확률) 기록 그대로
   strength : 동일 신호를 score_ic(IC 강도) 내림차순 + **5.7 미만 스킵**(라이브 키움 매수필터와
@@ -317,8 +317,10 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
 
 
 def _enter_configured(g, pc, port, d, cal_all, positions, cash_box):
-    """설정 항목이 있는 날의 진입 — 고른 전략만, 기준(면제 통과), 순위 높은 순, 전략별 칸 상한·전체 10칸."""
+    """설정 항목이 있는 날의 진입 — 고른 전략만, 기준(면제 통과), 순위 높은 순, 전략별 칸 상한·전체 칸(= 전략 칸 합, [§139])."""
     import live_config as LC
+    import virtual_config as VC
+    cap = VC.total_slots(pc)      # [§139] 전략마다 칸(기본 4) → 전체 = 칸 합 · 칸 없음은 10 · 예전 설정(합 10)은 종전과 같음
     rows = {LC.live_name(s["engine"]): s for s in pc["strategies"]}
     c = g[g["strategy"].isin(rows)].copy()
     if c.empty:
@@ -355,7 +357,7 @@ def _enter_configured(g, pc, port, d, cal_all, positions, cash_box):
         c["_rk"] = pd.to_numeric(c["_rk"], errors="coerce")
     c = c[ok].sort_values("_rk", ascending=False, na_position="last")
     for _, r in c.iterrows():
-        free = SLOTS - len(positions)
+        free = cap - len(positions)
         if free <= 0:
             break
         code, st = r["code"], r["strategy"]
@@ -385,8 +387,10 @@ def _config_view(history):
     today = pd.Timestamp.now().strftime("%Y%m%d")
     act = VC.entry_for(history, today)
     pend = sorted([e for e in history if e["effective"] > today], key=lambda e: e["effective"])
+    slots = {p: (SLOTS if not act or act.get("legacy") else VC.total_slots(act["portfolios"][p])) for p in VC.PORTFOLIOS}
     return {"active_effective": act["effective"] if act else None, "active_legacy": bool(act and act.get("legacy")),
-            "pending_effective": pend[-1]["effective"] if pend else None}
+            "pending_effective": pend[-1]["effective"] if pend else None,
+            "slots": slots}                                  # [§139] 지금 적용 중인 전체 칸(포트폴리오별)
 
 
 def main():

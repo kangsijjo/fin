@@ -20,6 +20,10 @@ virtual_config.py — AI·강도 '가상매매'(ai_paper_trader) 전략 설정. 
                [§85] 2026-11-02 신호일부터 개선 AI(ai_model score_ai). 그 전 신호일은 옛 AI 확률(0~1) 순 그대로이고,
                그 전에 저장한 AI 기준은 옛 척도라 11-02 부터는 적용하지 않는다(ai_paper_trader).
     strength : min_score = 강도 기준(0~10, 비우면 기준 없음). 순서는 강도(v1 score_ic / v2 score_v2) 높은 순.
+
+[§139 2026-12-19] 칸 = 전략마다 따로(기본 4칸, 1~10 으로 바꿀 수 있음). 예전의 '칸 합 = 10' 규칙은 없앴다 —
+    전체 칸 = 전략 칸의 합(total_slots), 돈은 그대로 1,000만 하나를 남은 빈 칸으로 나눠 씀(사용자 선택).
+    예전 설정(합 10)은 그대로 유효 → 과거 장부는 안 바뀐다. 칸 없음(pool)은 종전대로 전체 10종목.
 """
 import copy
 import json
@@ -29,7 +33,9 @@ from datetime import datetime, timedelta
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORTFOLIOS = ("ai", "strength")
 LABEL = {"ai": "AI 가상매매", "strength": "강도 가상매매"}
-SLOTS_TOTAL = 10
+SLOTS_TOTAL = 10           # 칸 없음(pool) 모드의 전체 종목 수 · 종전 규칙 구간의 칸 수
+DEFAULT_SLOTS = 4          # [§139] 전략을 넣으면 기본 칸 수
+SLOT_MAX = 10              # [§139] 전략 하나의 칸 상한
 MAX_STRATEGIES = 6
 CUTOFF = "1825"            # 거래일 이 시각 전 저장 → 오늘 신호부터 적용
 LEGACY_DATE = "00000000"
@@ -145,8 +151,15 @@ def legacy_by(timeline, signal_date, signal_time="183000"):
     return timeline[-1][3] if len(timeline[-1]) > 3 else {}
 
 
+def total_slots(P):
+    """[§139] 포트폴리오 설정의 전체 칸 = 전략 칸의 합(칸 없음이면 SLOTS_TOTAL)."""
+    if (P or {}).get("slot_mode", "slots") == "pool":
+        return SLOTS_TOTAL
+    return max(1, sum(int(s.get("slots") or 0) for s in (P or {}).get("strategies") or []))
+
+
 def default_portfolios():
-    """설정이 없을 때 편집기 초안 — 지금 모의계좌 두 계좌의 전략(최대 6개)을 슬롯 비율대로 10칸에 나눔."""
+    """설정이 없을 때 편집기 초안 — 지금 모의계좌 두 계좌의 전략(최대 6개), 전략마다 기본 4칸([§139])."""
     import live_config as LC
     cfg = LC.load()
     rows = []
@@ -156,16 +169,8 @@ def default_portfolios():
                 rows.append({"engine": s["engine"], "slots": int(s["slots"]), "exempt": bool(s.get("exempt")),
                              "stop": None, "take": None, "holding": int(s["holding"])})
     rows = rows[:MAX_STRATEGIES]
-    tot = sum(r["slots"] for r in rows) or 1
     for r in rows:
-        r["slots"] = max(1, int(r["slots"] * SLOTS_TOTAL / tot))
-    i = 0
-    while sum(r["slots"] for r in rows) < SLOTS_TOTAL:          # 반올림 손실분은 앞에서부터 채움
-        rows[i % len(rows)]["slots"] += 1
-        i += 1
-    while sum(r["slots"] for r in rows) > SLOTS_TOTAL:
-        j = max(range(len(rows)), key=lambda k: rows[k]["slots"])
-        rows[j]["slots"] -= 1
+        r["slots"] = DEFAULT_SLOTS
     ms = float(LC.account("kiwoom", cfg)["min_strength"])
     return {"ai": {"min_score": None, "strength_version": "v2", "strategies": copy.deepcopy(rows)},
             "strength": {"min_score": ms, "strength_version": "v2", "strategies": copy.deepcopy(rows)}}
@@ -192,7 +197,7 @@ def validate(ports, engine_names=None):
         if not isinstance(S, list) or not 1 <= len(S) <= MAX_STRATEGIES:
             errs.append(f"{lab}: 전략은 1~{MAX_STRATEGIES}개")
             continue
-        seen, tot = set(), 0
+        seen = set()
         for s in S:
             e = s.get("engine")
             if not isinstance(e, str) or not e:
@@ -204,10 +209,8 @@ def validate(ports, engine_names=None):
                 errs.append(f"{lab}: {e} 가 두 번 들어 있습니다")
             seen.add(e)
             n = s.get("slots")
-            if not isinstance(n, int) or isinstance(n, bool) or n < 1:
-                errs.append(f"{lab}: {e} 슬롯은 1 이상의 정수")
-            else:
-                tot += n
+            if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= SLOT_MAX:
+                errs.append(f"{lab}: {e} 칸은 1~{SLOT_MAX} 정수")
             st, tk = s.get("stop"), s.get("take")
             if st is not None and (not isinstance(st, (int, float)) or not -50 <= st <= -1):
                 errs.append(f"{lab}: {e} 손절은 -1 ~ -50(%) 또는 비움")
@@ -223,8 +226,6 @@ def validate(ports, engine_names=None):
                 errs.append(f"{lab}: {e} 전략별 기준은 0~{hi} 또는 비움")
             if "skip_limitup" in s and not isinstance(s.get("skip_limitup"), bool):
                 errs.append(f"{lab}: {e} 상한가 마감 신호 제외 값 오류")
-        if tot != SLOTS_TOTAL and P.get("slot_mode", "slots") == "slots":   # [§75] 칸 없음이면 전략별 칸 수는 안 씀
-            errs.append(f"{lab}: 슬롯 합이 {tot} — {SLOTS_TOTAL} 이어야 합니다")
     return errs
 
 

@@ -3684,6 +3684,7 @@ def api_virtual_config():
                     "live_names": sorted(_vc_live_names()), "aliases": LC.ALIAS, "v2_models": v2,
                     "ai_engines": ai_eng, "ai_trained": ai_tr,
                     "effective": VC.effective_date(), "slots_total": VC.SLOTS_TOTAL,
+                    "default_slots": VC.DEFAULT_SLOTS, "slot_max": VC.SLOT_MAX,
                     "max_strategies": VC.MAX_STRATEGIES, "labels": VC.LABEL, "history": hist_v,
                     "legacy_now": VC.describe_legacy(VC.legacy_snapshot()) if not hist else ""})
 
@@ -4735,7 +4736,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   </div>
   <div class="section">
     <h2>가상매매 실행 — AI vs 강도 포트폴리오 <span id="ap-ts" style="color:#8b949e;font-size:12px;font-weight:400"></span></h2>
-    <div style="color:#8b949e;font-size:12px;margin-bottom:8px">순수 장부 시뮬(브로커 미사용) &middot; 각 10슬롯 &middot; 시작 1,000만 &middot; 06-30~ &middot; 매일 18:31 재계산 &middot; 진입=신호일 종가 / 청산=만기 종가(익절·손절 없음 — 선별 효과만 분리)</div>
+    <div style="color:#8b949e;font-size:12px;margin-bottom:8px">순수 장부 시뮬(브로커 미사용) &middot; 칸 = 설정의 전략 칸 합(전략마다 기본 4칸, 종전 규칙 구간은 10칸) &middot; 시작 1,000만(남은 현금 ÷ 남은 빈 칸) &middot; 06-30~ &middot; 매일 18:31 재계산 &middot; 진입=신호일 종가 / 청산=만기 종가(익절·손절 없음 — 선별 효과만 분리)</div>
     <div class="stats-row" id="ap-stats"><div style="color:#8b949e;font-size:13px">로딩중...</div></div>
     <div style="color:#c9d1d9;font-size:13px;margin:12px 0 4px">보유 중</div>
     <table style="margin-top:2px"><thead><tr>
@@ -5697,12 +5698,12 @@ function fillAiPaper(ap){
     const nm=k==='ai'?'🤖 AI(11-02부터 개선 AI 점수 순 · 그 전은 옛 AI 확률 순)':'💪 강도(설정 기준 — 라이브 룰 쌍둥이)';
     return `<div class="stat" style="min-width:260px">
       <div class="v ${clr(p.ret_pct)}" style="display:flex;align-items:baseline;gap:8px">${fmt(p.equity)}원 <span style="font-size:14px;font-weight:600">(${pct(p.ret_pct)})</span></div>
-      <div class="l" style="margin-top:8px">${nm}<br><span style="color:#64748b;font-size:11px;text-transform:none">보유 ${p.n_pos} · 완료 ${p.n_trades}건${p.win_pct!=null?' · 승률 '+p.win_pct+'%':''}${p.avg_net!=null?' · 평균 '+pct(p.avg_net):''}</span></div>
+      <div class="l" style="margin-top:8px">${nm}<br><span style="color:#64748b;font-size:11px;text-transform:none">보유 ${p.n_pos}${((ap.config||{}).slots||{})[k]?'/'+ap.config.slots[k]+'칸':''} · 완료 ${p.n_trades}건${p.win_pct!=null?' · 승률 '+p.win_pct+'%':''}${p.avg_net!=null?' · 평균 '+pct(p.avg_net):''}</span></div>
     </div>`;
   }).join('');
   const rows=[];
   ['ai','strength'].forEach(k=>{
-    (P[k]&&P[k].positions||[]).slice(0,10).forEach(r=>rows.push({k,...r}));
+    (P[k]&&P[k].positions||[]).slice(0,60).forEach(r=>rows.push({k,...r}));   // [§139] 칸이 10개보다 많을 수 있음
   });
   setHtml('ap-pos', rows.length?rows.map(r=>`<tr>
     <td style="font-weight:600;color:${r.k==='ai'?'#a78bfa':'#f87171'}">${r.k==='ai'?'🤖 AI':'💪 강도'}</td>
@@ -7489,7 +7490,7 @@ function vcRender(){
             :'<div style="color:#fbbf24;font-size:11px">AI 모델에 없음 — 저장하면 AI 재학습(수 분), 그 전엔 점수 없음(면제가 아니면 안 삼)</div>'):''}
           ${(!isAI&&(P.strength_version||'v2')==='v2')?((V.v2_models||{})[s.engine]?`<div style="color:#64748b;font-size:11px">v2 모델: ${_lcEsc(V.v2_models[s.engine].trained)} · 학습 ${V.v2_models[s.engine].n}건</div>`
             :'<div style="color:#fbbf24;font-size:11px">v2 모델 없음 — 저장하면 학습(1~3분), 그 전엔 v1 점수로 대체</div>'):''}</td>
-        <td>${P.slot_mode==='pool'?'<span style="color:#64748b;font-size:11px" title="칸 없음 모드 — 전략별 칸 수는 쓰지 않음">공유</span>':`<input type="number" min="1" max="10" step="1" value="${s.slots}" style="${inp};width:52px" onchange="vcSet('${p}',${i},'slots',this.value)">`}</td>
+        <td>${P.slot_mode==='pool'?'<span style="color:#64748b;font-size:11px" title="칸 없음 모드 — 전략별 칸 수는 쓰지 않음">공유</span>':`<input type="number" min="1" max="${V.slot_max||10}" step="1" value="${s.slots}" style="${inp};width:52px" onchange="vcSet('${p}',${i},'slots',this.value)">`}</td>
         <td style="text-align:center"><input type="checkbox" ${s.exempt?'checked':''} onchange="vcSet('${p}',${i},'exempt',this.checked)" title="체크하면 기준과 상관없이 후보(후보가 많으면 순위 높은 순)"></td>
         <td>${s.exempt?'<span style="color:#64748b;font-size:11px">면제</span>':`<input type="number" min="0" max="10" step="0.1" placeholder="${P.min_score==null?'기본 없음':'기본 '+P.min_score}" value="${s.min_score==null?'':s.min_score}" style="${inp};width:70px${s.min_score!=null?';border-color:#38bdf8':''}" title="이 전략만의 기준 — 비우면 위의 기본 기준" onchange="vcSet('${p}',${i},'min_score',this.value)">`}</td>
         <td><input type="number" step="1" min="-50" max="-1" placeholder="없음" value="${s.stop==null?'':s.stop}" style="${inp};width:64px" onchange="vcSet('${p}',${i},'stop',this.value)"></td>
@@ -7512,7 +7513,9 @@ function vcRender(){
         <select style="${inp};font-size:12px" title="전략별 칸 / 칸 없음(조건 넘은 신호를 전체 10종목까지, 같은 날 후보는 ${isAI?'AI 점수(전략마다 0~10 으로 맞춘 값)':'전략 안 순위(강도 백분위)'} 높은 순)" onchange="vcSetP('${p}','slot_mode',this.value)">
           <option value="slots"${(P.slot_mode||'slots')==='slots'?' selected':''}>전략별 칸</option>
           <option value="pool"${P.slot_mode==='pool'?' selected':''}>칸 없음(전체 10종목)</option></select>
-        ${P.slot_mode==='pool'?`<span style="font-size:12px;color:#38bdf8">칸 없음 · 전체 ${V.slots_total}종목</span>`:`<span style="font-size:12px;color:${tot===V.slots_total?'#10b981':'#ef4444'}">슬롯 합 ${tot}/${V.slots_total}</span>`}</div>
+        ${P.slot_mode==='pool'?`<span style="font-size:12px;color:#38bdf8">칸 없음 · 전체 ${V.slots_total}종목</span>`
+          :`<span style="font-size:12px;color:#10b981" title="[§139] 전략마다 칸을 따로 줌 — 전체 칸 = 칸 합. 돈은 1,000만 하나를 남은 빈 칸으로 나눔(칸이 많을수록 한 종목 금액이 작아짐)">전체 ${tot}칸 (≈${Math.round(1000/Math.max(1,tot))}만 원/칸)</span>
+           ${P.strategies.some(s=>Number(s.slots)!==(V.default_slots||4))?`<button class="runbtn" style="padding:0 6px;font-size:11px" onclick="vcAllSlots('${p}')">모두 ${V.default_slots||4}칸</button>`:''}`}</div>
       <table style="font-size:12px;margin-top:6px;width:100%"><thead><tr><th>순서</th><th>전략</th><th>슬롯</th>
         <th title="기준과 상관없이 후보">${isAI?'AI 기준 면제':'강도 면제'}</th><th title="전략마다 다른 기준 — 비우면 위의 기본 기준">${isAI?'AI 기준':'강도 기준'}</th><th title="매일 종가로 판정 → 그 종가에 청산">손절 %</th><th title="매일 종가로 판정 → 그 종가에 청산">익절 %</th><th title="신호일에 상한가로 마감(등락률 ≥ +29.5%)한 종목의 이 전략 신호는 사지 않음 — 전략마다 효과가 갈려(§91 검증 — 좋아짐: 52주 신고가·외국인 계열·MACD / 나빠짐: 500일 신고가·신용·스토캐스틱) 전략별로 고름. 토요일 탐색이 해마다 검증해 권장/유지를 알려 줌(§91)">상한가 제외</th><th>보유</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table>
@@ -7650,8 +7653,8 @@ function vcAddReco(p,engine,pre){
   const e=_vcEng(engine), P=_recoPre(pre);
   const want=p==='ai'?'ai':(Pf.strength_version||'v2');
   const th=P.sv===want?(P.th!=null?P.th:(('th' in P)?0:null)):null;
-  S.push({engine:engine,slots:1,exempt:false,stop:P.stop??null,take:P.take??null,min_score:th,holding:e.holding,skip_limitup:!!P.lu});
-  vcRender(); setHtml('vc-msg',`<span style="color:#38bdf8">${_lcEsc(engine)} 를 초안에 넣었습니다 — 슬롯 수를 맞추고 '변경 확인 후 저장'</span>`);
+  S.push({engine:engine,slots:V.default_slots||4,exempt:false,stop:P.stop??null,take:P.take??null,min_score:th,holding:e.holding,skip_limitup:!!P.lu});
+  vcRender(); setHtml('vc-msg',`<span style="color:#38bdf8">${_lcEsc(engine)} 를 초안에 넣었습니다(${V.default_slots||4}칸) — '변경 확인 후 저장'</span>`);
 }
 function ovRefresh(){ clearTimeout(_ovT); _ovT=setTimeout(_ovRun,250); }
 async function _ovRun(){
@@ -7682,13 +7685,14 @@ function vcSet(p,i,k,v){
   else if(k==='engine'){ s.engine=v; const e=_vcEng(v); s.holding=e.holding; }
   vcRender();
 }
+function vcAllSlots(p){ const n=_vc.default_slots||4; _vcDraft[p].strategies.forEach(s=>{ s.slots=n; }); vcRender(); }   // [§139]
 function vcSetP(p,k,v){ _vcDraft[p][k]=(k==='min_score')?((v===''||v==null)?null:Number(v)):v; vcRender(); }
 function vcMove(p,i,d){ const S=_vcDraft[p].strategies, j=i+d; if(j<0||j>=S.length) return; [S[i],S[j]]=[S[j],S[i]]; vcRender(); }
 function vcDel(p,i){ const S=_vcDraft[p].strategies; if(S.length<=1){ alert('전략은 최소 1개'); return; } S.splice(i,1); vcRender(); }
 function vcAdd(p){
   const S=_vcDraft[p].strategies, used=new Set(S.map(s=>s.engine));
   const e=_vcSorted().find(x=>!used.has(x.engine)); if(!e) return;
-  S.push({engine:e.engine,slots:1,exempt:false,stop:null,take:null,min_score:null,holding:e.holding}); vcRender();
+  S.push({engine:e.engine,slots:_vc.default_slots||4,exempt:false,stop:null,take:null,min_score:null,holding:e.holding}); vcRender();   // [§139] 기본 4칸
 }
 async function vcSave(){
   const post=async(url,extra)=>{ const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Action':'1'},
