@@ -189,3 +189,66 @@ def test_dashboard_pairs_buy_cancel_out_of_open_positions():
         {"date": "20261218", "time": "09:30", "side": "buy_cancel", "code": "111111", "name": "가", "qty": 10, "price": 0, "ok": True},
     ])
     assert srv._round_trip_trades(df, None) == [], "다 취소된 매수는 '보유중'으로 남지 않는다"
+
+
+# ── [§140] 수정 ──────────────────────────────────────────────────────────
+def test_update_rewrites_record_and_order_row(rm):
+    _ledger(rm, [["222222", 5000, "rsi_vol", "20261210", 2, 3]])
+    RM.record({"kind": "sell", "date": "20261218", "code": "222222", "qty": 3, "price": 5100, "source": "manual"})
+    k = RM.load()[0]["key"]
+    ok, msg = RM.update(k, {"qty": 2, "price": 5200, "note": "일부만"})
+    assert ok, msg
+    rows = RM.load()
+    assert len(rows) == 1 and rows[0]["qty"] == "2" and rows[0]["price"] == "5200" and rows[0]["source"] == "manual"
+    o = pd.read_csv(rm / "orders_20261218.csv", dtype=str)
+    assert len(o) == 1 and o.iloc[0]["qty"] == "2" and o.iloc[0]["price"] == "5200", "주문 기록 줄도 새 값 하나만"
+    assert RM.update(rows[0]["key"], {"qty": 2})[0] is False, "바뀐 것 없으면 안 고침"
+    assert RM.update(rows[0]["key"], {"qty": 0})[0] is False, "잘못된 값이면 옛 기록 그대로"
+    assert RM.load()[0]["qty"] == "2"
+
+
+def test_update_auto_keeps_order_no_so_reconcile_does_not_readd(rm):
+    ev = {"kind": "sell", "date": "20261218", "time": "10:15:00", "code": "222222", "name": "나", "qty": 3,
+          "price": 5100, "order_no": "200", "source": "auto"}
+    RM.record(ev)
+    ok, _ = RM.update("sell#200", {"price": 5050})
+    assert ok
+    r = RM.load()[0]
+    assert r["key"] == "sell#200" and r["source"] == "edited" and r["time"] == "10:15:00" and r["name"] == "나"
+    assert RM.record(dict(ev))[0] is False, "자동 대조가 같은 체결을 또 넣지 않음"
+    assert RM.load()[0]["price"] == "5050"
+
+
+def test_deleted_auto_record_is_not_readded(rm):
+    ev = {"kind": "sell", "date": "20261218", "code": "222222", "qty": 3, "price": 5100, "order_no": "200", "source": "auto"}
+    RM.record(ev)
+    RM.delete("sell#200")
+    assert RM.record(dict(ev)) == (False, "지운 자동 기록 — 다시 넣지 않음")
+    m = {"kind": "sell", "date": "20261218", "code": "222222", "qty": 3, "price": 5100, "source": "manual"}
+    assert RM.record(m)[0], "수동으로 다시 넣는 건 됨"
+
+
+def test_update_cancel_filled_frees_held_buy(rm):
+    _ledger(rm, [["111111", 1000, "gc_for3d", "20261217", 0, 10]])
+    RM.record({"kind": "buy_cancel", "date": "20261218", "code": "111111", "qty": 10, "filled": 0,
+               "orig_no": "101", "order_no": "105", "source": "auto"})
+    assert "101" in RM.canceled_buy_orders()[1]
+    ok, _ = RM.update("buy_cancel#105", {"qty": 6, "filled": 4})
+    assert ok and RM.canceled_buy_orders() == (set(), set()), "일부 체결로 고치면 성공 매수로 다시 봄"
+    o = pd.read_csv(rm / "orders_20261218.csv", dtype=str)
+    assert list(o["qty"]) == ["6"]
+
+
+def test_dashboard_manual_update_api(tmp_path, monkeypatch):
+    sys.argv = [sys.argv[0]]
+    import integrated_dashboard_server as srv
+    monkeypatch.setattr(RM, "DIR", str(tmp_path))
+    c = srv.app.test_client()
+    H, L = {"X-Dashboard-Action": "1"}, {"REMOTE_ADDR": "127.0.0.1"}
+    RM.record({"kind": "sell", "date": "20261218", "code": "222222", "qty": 2, "price": 5100})
+    k = RM.load()[0]["key"]
+    r = c.post("/api/real/manual", json={"action": "update", "key": k, "ev": {"qty": 1, "price": 5100}}, headers=H, environ_base=L)
+    assert r.status_code == 200 and RM.load()[0]["qty"] == "1"
+    assert c.post("/api/real/manual", json={"action": "update", "key": "x", "ev": {}}, headers=H, environ_base=L).status_code == 400
+    src = srv.HTML
+    assert "function rmEdit(" in src and "action:'update'" in src

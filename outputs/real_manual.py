@@ -16,7 +16,10 @@ real_manual.py — [§138 2026-12-18] 본계좌 '직접 매매' 기록 — 사�
   buy_cancel → 그 날짜 주문 기록에 'buy_cancel' 한 줄 + 원장: 한 주도 안 샀으면 그 종목 줄을 지움, 일부만 샀으면 산 수량으로.
          kiwoom_trader._held_buy_map 이 취소된 매수를 '성공 매수'로 보지 않는다(복구 빈틈 막음).
          같은 날 같은 종목 재매수는 그대로 막는다(취소한 데는 이유가 있다고 봄 — 칸만 비워 다른 신호가 들어오게).
-  삭제(대시보드 '수정'): 그 사건과 그것이 더한 주문 기록 줄을 지운다(원장은 잔고 정리가 다시 맞춤).
+  삭제(대시보드 '지우기'): 그 사건과 그것이 더한 주문 기록 줄을 지운다(원장은 잔고 정리가 다시 맞춤).
+         키움 주문번호가 있는 기록(자동 대조)을 지우면 그 key 를 manual_ignored.json 에 남겨 다음 자동 대조가 다시 넣지 않는다.
+  수정(대시보드 '수정', [§140 2026-12-19]): update(key, 새 값) — 지우고 새 값으로 다시 기록(주문 기록 줄도 새 값으로).
+         키움 주문번호·원주문번호·시각은 그대로 둬서 key 가 같으면 자동 대조가 같은 체결을 또 넣지 않는다. 출처는 '수정됨'(edited).
 """
 import csv
 import json
@@ -59,6 +62,25 @@ def _write_all(rows):
         for r in rows:
             w.writerow(r)
     os.replace(p + ".tmp", p)
+
+
+IGNORED = "manual_ignored.json"       # 지운 자동 기록 key — 자동 대조가 다시 넣지 않게
+
+
+def _ignored():
+    try:
+        with open(_p(IGNORED), encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+
+def _ignore(key):
+    s = _ignored() | {key}
+    os.makedirs(DIR, exist_ok=True)
+    with open(_p(IGNORED) + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(sorted(s), f, ensure_ascii=False)
+    os.replace(_p(IGNORED) + ".tmp", _p(IGNORED))
 
 
 def make_key(ev):
@@ -155,7 +177,8 @@ def validate(ev):
     out = {"kind": kind, "date": date, "time": t, "code": code,
            "name": str(ev.get("name") or "")[:40], "qty": qty, "price": price, "filled": filled,
            "order_no": re.sub(r"\D", "", str(ev.get("order_no") or "")), "orig_no": re.sub(r"\D", "", str(ev.get("orig_no") or "")),
-           "source": "auto" if ev.get("source") == "auto" else "manual", "note": str(ev.get("note") or "")[:200]}
+           "source": ev.get("source") if ev.get("source") in ("auto", "edited") else "manual",
+           "note": str(ev.get("note") or "")[:200]}
     out["key"] = make_key(out)
     return out, ""
 
@@ -168,9 +191,11 @@ def record(ev):
     rows = load()
     if any(r.get("key") == e["key"] for r in rows):
         return False, "이미 기록됨"
+    if e["source"] == "auto" and e["key"] in _ignored():
+        return False, "지운 자동 기록 — 다시 넣지 않음"
     e["recorded"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     strat = _strategy_of(e["code"], e["date"])
-    src = "자동 대조" if e["source"] == "auto" else "수동 입력"
+    src = {"auto": "자동 대조", "edited": "수정"}.get(e["source"], "수동 입력")
     if e["kind"] == "sell":
         _append_order(e["date"], {"time": e["time"] or "23:59:00", "side": "sell", "code": e["code"], "name": e["name"],
                                   "strategy": strat, "qty": e["qty"], "price": e["price"], "order_type": "직접 매도",
@@ -186,8 +211,9 @@ def record(ev):
     return True, f"{KINDS[e['kind']]} 기록: {e['code']} {e['name']} {e['qty']}주" + (f" @ {e['price']:,}" if e["price"] else "")
 
 
-def delete(key):
-    """사건과 그것이 더한 주문 기록 줄 삭제 → (지움?, 문구). 원장은 다음 잔고 정리가 잔고에 다시 맞춘다."""
+def delete(key, _for_update=False):
+    """사건과 그것이 더한 주문 기록 줄 삭제 → (지움?, 문구). 원장은 다음 잔고 정리가 잔고에 다시 맞춘다.
+    키움 주문번호가 있는 기록이면 key 를 무시 목록에 남겨 자동 대조가 다시 넣지 않게 한다(수정 중엔 안 남김)."""
     rows = load()
     hit = [r for r in rows if r.get("key") == key]
     if not hit:
@@ -209,7 +235,37 @@ def delete(key):
         except Exception:
             pass
     _write_all([r for r in rows if r.get("key") != key])
+    if not _for_update and (e.get("order_no") or e.get("source") in ("auto", "edited")):
+        _ignore(key)
     return True, f"삭제: {KINDS.get(e['kind'], e['kind'])} {e['code']} {e.get('name', '')}"
+
+
+def update(key, ev):
+    """[§140] 기록 수정 → (고침?, 문구). 새 값을 먼저 검사하고, 통과하면 옛 기록(주문 기록 줄 포함)을 지우고 새 값으로 다시 기록.
+    키움 주문번호·원주문번호·시각은 옛 값을 유지(자동 대조가 같은 체결을 또 넣지 않게). 종목이 그대로면 종목명도 유지."""
+    rows = load()
+    hit = [r for r in rows if r.get("key") == key]
+    if not hit:
+        return False, "그런 기록이 없습니다"
+    old = hit[0]
+    new = {k: ev.get(k, old.get(k)) for k in ("kind", "date", "code", "qty", "price", "filled", "note")}
+    new.update({"time": old.get("time", ""), "order_no": old.get("order_no", ""), "orig_no": old.get("orig_no", ""),
+                "source": "edited" if old.get("source") in ("auto", "edited") else "manual"})
+    new["name"] = old.get("name", "") if str(new["code"]).strip().zfill(6) == str(old.get("code", "")).zfill(6) else ""
+    e, err = validate(new)
+    if err:
+        return False, err
+    if e["key"] != key and any(r.get("key") == e["key"] for r in rows):
+        return False, "같은 기록이 이미 있습니다"
+    same = all(str(e[k]) == str(old.get(k, "")) for k in ("kind", "date", "code", "qty", "price", "filled", "note"))
+    if same:
+        return False, "바뀐 내용이 없습니다"
+    delete(key, _for_update=True)
+    ok, msg = record(new)
+    if not ok:                                   # 드문 실패 — 옛 기록을 되돌린다
+        record({**old, "source": old.get("source")})
+        return False, msg
+    return True, "수정 — " + msg
 
 
 def canceled_buy_orders():

@@ -3610,7 +3610,10 @@ def api_real_manual():
     if act == "delete":
         ok, msg = RM.delete(str(b.get("key", "")))
         return jsonify({"ok": ok, "msg": msg}), (200 if ok else 404)
-    return jsonify({"ok": False, "msg": "action 은 add / delete"}), 400
+    if act == "update":                                                  # [§140] 기록 수정
+        ok, msg = RM.update(str(b.get("key", "")), dict(b.get("ev") or {}))
+        return jsonify({"ok": ok, "msg": msg}), (200 if ok else 400)
+    return jsonify({"ok": False, "msg": "action 은 add / delete / update"}), 400
 
 
 @app.route("/api/real/halt", methods=["POST"])
@@ -4675,7 +4678,8 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <input id="rm-price" placeholder="매도 가격" style="width:90px">
       <input id="rm-filled" placeholder="체결된 수량" style="width:90px;display:none" title="취소 전에 일부라도 체결됐으면 그 수량(없으면 0)">
       <input id="rm-note" placeholder="메모(선택)" style="width:160px">
-      <button class="runbtn" style="border-color:#f59e0b;color:#fcd34d" onclick="rmAdd()">기록</button>
+      <button id="rm-btn" class="runbtn" style="border-color:#f59e0b;color:#fcd34d" onclick="rmAdd()">기록</button>
+      <button id="rm-cancel" class="runbtn" style="display:none" onclick="rmEditCancel()">수정 취소</button>
       <span id="rm-msg"></span>
     </div>
     <table><thead><tr>
@@ -4683,7 +4687,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </tr></thead>
     <tbody id="real-manual"><tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음</td></tr></tbody>
     </table>
-    <div style="color:#64748b;font-size:11px;margin-top:4px">직접 매도 → 매매 내역·성과에 들어가고, 같은 종목을 나중에 직접 다시 사도 자동매매가 자기 종목으로 착각하지 않습니다 · 매수 취소 → 그 매수는 없던 것으로(칸이 비어 다른 신호가 들어갈 수 있음, 같은 종목은 오늘 다시 사지 않음) · 지우면 그 기록과 매매 내역 줄만 지워지고 보유 목록은 다음 잔고 조회 때 잔고에 맞춰집니다</div>
+    <div style="color:#64748b;font-size:11px;margin-top:4px">[수정] = 그 기록을 위 칸에 불러와 고친 뒤 [수정 저장](매매 내역 줄도 새 값으로) · 지운 자동 기록은 다음 자동 대조가 다시 넣지 않음 · 직접 매도 → 매매 내역·성과에 들어가고, 같은 종목을 나중에 직접 다시 사도 자동매매가 자기 종목으로 착각하지 않습니다 · 매수 취소 → 그 매수는 없던 것으로(칸이 비어 다른 신호가 들어갈 수 있음, 같은 종목은 오늘 다시 사지 않음) · 지우면 그 기록과 매매 내역 줄만 지워지고 보유 목록은 다음 잔고 조회 때 잔고에 맞춰집니다</div>
   </div>
   <div class="section">
     <h2>드라이런 기록 <span style="color:#8b949e;font-size:11px;font-weight:400">— 실주문이었다면 냈을 주문(최근 5거래일). 실제로는 아무 주문도 나가지 않았습니다</span></h2>
@@ -7288,32 +7292,52 @@ function rmKind(){
   const pr=document.getElementById('rm-price'), fl=document.getElementById('rm-filled');
   if(pr) pr.style.display=k==='sell'?'':'none'; if(fl) fl.style.display=k==='buy_cancel'?'':'none';
 }
+let _rmRows=[], _rmEditKey=null;        // [§140] 수정 중인 기록 key
+function _rmClear(){ ['rm-date','rm-code','rm-qty','rm-price','rm-filled','rm-note'].forEach(id=>{const e=document.getElementById(id); if(e) e.value='';}); }
+function _rmMode(){
+  const b=document.getElementById('rm-btn'), c=document.getElementById('rm-cancel');
+  if(b){ b.textContent=_rmEditKey?'수정 저장':'기록'; b.style.borderColor=_rmEditKey?'#38bdf8':'#f59e0b'; b.style.color=_rmEditKey?'#7dd3fc':'#fcd34d'; }
+  if(c) c.style.display=_rmEditKey?'':'none';
+}
+function rmEdit(key){
+  const r=_rmRows.find(x=>x.key===key); if(!r) return;
+  const set=(id,v)=>{const e=document.getElementById(id); if(e) e.value=(v==null?'':String(v));};
+  set('rm-kind',r.kind); set('rm-date',r.date); set('rm-code',r.code); set('rm-qty',Number(r.qty)||'');
+  set('rm-price',Number(r.price)||''); set('rm-filled',Number(r.filled)||0); set('rm-note',r.note||'');
+  _rmEditKey=key; rmKind(); _rmMode();
+  setHtml('rm-msg',`<span style="color:#38bdf8">✏️ ${_lcEsc(r.name||r.code)} 기록을 고치는 중 — 값을 바꾸고 [수정 저장]</span>`);
+  const e=document.getElementById('rm-qty'); if(e) e.focus();
+}
+function rmEditCancel(){ _rmEditKey=null; _rmClear(); _rmMode(); setHtml('rm-msg',''); }
 async function rmAdd(){
   const v=id=>((document.getElementById(id)||{}).value||'').trim();
   const kind=v('rm-kind'), ev={kind, date:v('rm-date')||new Date().toISOString().slice(0,10).replace(/-/g,''), code:v('rm-code'),
     qty:v('rm-qty'), price:kind==='sell'?v('rm-price'):0, filled:kind==='buy_cancel'?(v('rm-filled')||0):0, note:v('rm-note')};
   const what=kind==='sell'?`직접 매도 ${ev.code} ${ev.qty}주 @ ${ev.price}`:`매수 주문 취소 ${ev.code} ${ev.qty}주(체결 ${ev.filled}주)`;
-  if(!window.confirm(`${ev.date} ${what} 을(를) 기록할까요?`)) return;
-  const d=await _realPost('/api/real/manual',{action:'add',ev});
+  const editing=_rmEditKey;
+  if(!window.confirm(editing?`이 기록을 ${ev.date} ${what} 으로 고칠까요?`:`${ev.date} ${what} 을(를) 기록할까요?`)) return;
+  const d=await _realPost('/api/real/manual',editing?{action:'update',key:editing,ev}:{action:'add',ev});
   setHtml('rm-msg', d.ok?`<span style="color:#10b981">✓ ${_lcEsc(d.msg)}</span>`:`<span style="color:#ef4444">${_lcEsc(d.msg||'실패')}</span>`);
-  if(d.ok){ ['rm-code','rm-qty','rm-price','rm-filled','rm-note'].forEach(id=>{const e=document.getElementById(id); if(e) e.value='';}); realLoad(); }
+  if(d.ok){ _rmEditKey=null; _rmClear(); _rmMode(); realLoad(); }
 }
 async function rmDel(key){
   if(!window.confirm('이 기록을 지울까요? (매매 내역의 그 줄도 지워집니다)')) return;
+  if(_rmEditKey===key) rmEditCancel();
   const d=await _realPost('/api/real/manual',{action:'delete',key});
   setHtml('rm-msg', d.ok?`<span style="color:#10b981">✓ ${_lcEsc(d.msg)}</span>`:`<span style="color:#ef4444">${_lcEsc(d.msg||'실패')}</span>`);
   if(d.ok) realLoad();
 }
 function rmRender(M){
-  const rows=(M&&M.rows)||[], d8=x=>x&&x.length===8?x.slice(0,4)+'-'+x.slice(4,6)+'-'+x.slice(6,8):(x||'');
+  const rows=(M&&M.rows)||[]; _rmRows=rows; const d8=x=>x&&x.length===8?x.slice(0,4)+'-'+x.slice(4,6)+'-'+x.slice(6,8):(x||'');
   setHtml('real-manual', rows.length?rows.map(r=>`<tr><td>${d8(String(r.date||''))} <span style="color:#64748b">${_lcEsc(String(r.time||'').slice(0,5))}</span></td>
     <td>${r.kind==='sell'?'<b style="color:#ef4444">직접 매도</b>':'<span style="color:#94a3b8">매수 주문 취소</span>'}</td>
     <td>${_lcEsc(r.name||'')} <span style="color:#64748b">${_lcEsc(r.code||'')}</span></td>
     <td class="r">${fmt(Number(r.qty)||0)}${r.kind==='buy_cancel'&&Number(r.filled)>0?` <span style="color:#64748b">(체결 ${fmt(Number(r.filled))})</span>`:''}</td>
     <td class="r">${Number(r.price)?fmt(Number(r.price)):'-'}</td>
-    <td style="font-size:12px;color:${r.source==='auto'?'#38bdf8':'#fbbf24'}">${r.source==='auto'?'자동 대조':'수동 입력'}</td>
+    <td style="font-size:12px;color:${r.source==='auto'?'#38bdf8':r.source==='edited'?'#a78bfa':'#fbbf24'}">${r.source==='auto'?'자동 대조':r.source==='edited'?'자동 → 수정':'수동 입력'}</td>
     <td style="font-size:12px;color:#94a3b8">${_lcEsc(r.note||'')}</td>
-    <td><button class="runbtn" style="font-size:11px;padding:1px 6px" data-k="${_lcEsc(r.key||'')}" onclick="rmDel(this.dataset.k)">지우기</button></td></tr>`).join('')
+    <td style="white-space:nowrap"><button class="runbtn" style="font-size:11px;padding:1px 6px${_rmEditKey===r.key?';border-color:#38bdf8;color:#7dd3fc':''}" data-k="${_lcEsc(r.key||'')}" onclick="rmEdit(this.dataset.k)">수정</button>
+      <button class="runbtn" style="font-size:11px;padding:1px 6px" data-k="${_lcEsc(r.key||'')}" onclick="rmDel(this.dataset.k)">지우기</button></td></tr>`).join('')
     :`<tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음${M&&M.error?' — '+_lcEsc(M.error):''}</td></tr>`);
 }
 function _realMsg(d){ setHtml('real-msg', d.ok?`<span style="color:#10b981">✓ ${_lcEsc(d.msg||'완료')}</span>`:`<span style="color:#ef4444">${_lcEsc(d.msg||'실패')}</span>`); }
