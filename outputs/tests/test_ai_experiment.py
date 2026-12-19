@@ -204,9 +204,10 @@ def test_load_tables_day_rank(monkeypatch, tmp_path):
     assert L.loc[L["date"] == "20300101", "y_day"].iloc[0] == 0.0
 
 
-def test_specs_follow_target(monkeypatch):
+def test_specs_follow_target(monkeypatch, tmp_path):
     import ai_experiment as X
     import ai_model as AIM
+    monkeypatch.setattr(X, "SWEEP_RECO", str(tmp_path / "none.json"))   # [§141] 실제 PC 의 탐색 결과(db/combo_exit_reco.json) 유무와 무관하게
     monkeypatch.setattr(AIM, "TARGET", "day")
     sp = X.specs()
     assert sp["recent"] == ("y_day", "net_pct", True, ()) and sp["live"][0] == "y_live_day" and sp["month"][0] == "y_rank"
