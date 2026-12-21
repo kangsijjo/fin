@@ -16,7 +16,7 @@ def test_usage_includes_real_account_and_strength_version(tmp_path, monkeypatch)
     monkeypatch.setenv("LIVE_CONFIG_PATH", str(tmp_path / "lc.json"))
     monkeypatch.setenv("VIRTUAL_CONFIG_PATH", str(tmp_path / "vc.json"))
     LC.save(LC.default_config())
-    rows = [{"engine": "star_high_500d_20", "slots": 10, "exempt": False, "stop": None, "take": None, "holding": 20}]
+    rows = [{"engine": "star_high_500d_20", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 20}]
     VC.save({p: {"min_score": None, "strength_version": "v2", "strategies": rows} for p in VC.PORTFOLIOS},
             now=datetime(2026, 10, 27, 10, 0))
     monkeypatch.setattr(RA, "get_mode", lambda: "dryrun")
@@ -24,7 +24,7 @@ def test_usage_includes_real_account_and_strength_version(tmp_path, monkeypatch)
     monkeypatch.setattr(RT, "RETIRED", {})                      # [§148] 사용처 계산 자체를 시험
     u = VC.strategy_usage("20261027")["star_high_500d_20"]
     assert [x["place"] for x in u] == ["kiwoom", "kiwoom_real", "ai", "strength"]
-    assert VC.usage_text(u) == "키움 6칸 · 본계좌(드라이런) 6칸 · AI 가상매매 10칸 · 강도 가상매매(v2) 10칸"
+    assert VC.usage_text(u) == "키움 6칸 · 본계좌(드라이런) 6칸 · AI 가상매매 3칸 · 강도 가상매매(v2) 3칸"
     assert u[1]["mirror"], "본계좌를 따로 저장 안 했으면 키움 모의 설정을 따른다"
     monkeypatch.setattr(RA, "get_mode", lambda: "live")
     assert VC.strategy_usage("20261027")["star_high_500d_20"][1]["label"] == "본계좌"

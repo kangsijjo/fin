@@ -49,9 +49,9 @@ def test_virtual_per_strategy_threshold():
     import ai_paper_trader as ap
     hist = [{"effective": "20260105", "portfolios": {
         p: {"min_score": 6.0 if p == "strength" else None, "strength_version": "v1", "strategies": [
-            {"engine": "gc_for3d", "slots": 5, "exempt": False, "stop": None, "take": None, "holding": 2,
+            {"engine": "gc_for3d", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 2,
              "min_score": 3.0 if p == "strength" else 0.3},
-            {"engine": "bo_60d_mkt", "slots": 5, "exempt": False, "stop": None, "take": None, "holding": 2, "min_score": None}]}
+            {"engine": "bo_60d_mkt", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 2, "min_score": None}]}
         for p in VC.PORTFOLIOS}}]
     assert VC.validate(hist[0]["portfolios"]) == []
     cal = ["20260105", "20260106", "20260107", "20260108"]

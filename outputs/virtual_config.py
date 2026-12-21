@@ -24,6 +24,8 @@ virtual_config.py — AI·강도 '가상매매'(ai_paper_trader) 전략 설정. 
 [§139 2026-12-19] 칸 = 전략마다 따로(기본 4칸, 1~10 으로 바꿀 수 있음). 예전의 '칸 합 = 10' 규칙은 없앴다 —
     전체 칸 = 전략 칸의 합(total_slots), 돈은 그대로 1,000만 하나를 남은 빈 칸으로 나눠 씀(사용자 선택).
     예전 설정(합 10)은 그대로 유효 → 과거 장부는 안 바뀐다. 칸 없음(pool)은 종전대로 전체 10종목.
+[§149 2026-12-21] 전략 최대 10개 · 전략 하나의 칸 최대 3(기본 3) · 시작 돈 2,000만(ai_paper_trader.CAPITAL0, 06-30부터 다시 계산).
+    새로 저장할 때만 이 한도를 검사한다 — 이미 저장된 이력(칸 4·10 등)은 그 기간 장부에 그대로 쓴다(HIST_SLOT_MAX).
 """
 import copy
 import json
@@ -34,9 +36,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PORTFOLIOS = ("ai", "strength")
 LABEL = {"ai": "AI 가상매매", "strength": "강도 가상매매"}
 SLOTS_TOTAL = 10           # 칸 없음(pool) 모드의 전체 종목 수 · 종전 규칙 구간의 칸 수
-DEFAULT_SLOTS = 4          # [§139] 전략을 넣으면 기본 칸 수
-SLOT_MAX = 10              # [§139] 전략 하나의 칸 상한
-MAX_STRATEGIES = 6
+DEFAULT_SLOTS = 3          # [§139→§149] 전략을 넣으면 기본 칸 수(4 → 3)
+SLOT_MAX = 3               # [§139→§149] 새로 저장하는 설정의 전략 하나 칸 상한(10 → 3)
+HIST_SLOT_MAX = 10         # [§149] 이미 저장된 이력 검사용(그 전 한도) — 옛 설정이 '깨진 파일'로 취급되지 않게
+MAX_STRATEGIES = 10        # [§149] 6 → 10
 CUTOFF = "1825"            # 거래일 이 시각 전 저장 → 오늘 신호부터 적용
 LEGACY_DATE = "00000000"
 
@@ -75,7 +78,7 @@ def load():
         h = cfg.get("history")
         if not isinstance(h, list):
             raise ValueError("history 없음")
-        bad = [e for e in h if not e.get("legacy") and validate(e.get("portfolios"))]
+        bad = [e for e in h if not e.get("legacy") and validate(e.get("portfolios"), slot_max=HIST_SLOT_MAX)]
         if bad:
             raise ValueError("검증 실패 항목 있음")
         return cfg
@@ -176,7 +179,7 @@ def default_portfolios():
             "strength": {"min_score": ms, "strength_version": "v2", "strategies": copy.deepcopy(rows)}}
 
 
-def validate(ports, engine_names=None):
+def validate(ports, engine_names=None, slot_max=None):
     errs = []
     if not isinstance(ports, dict):
         return ["portfolios 가 없습니다"]
@@ -209,8 +212,9 @@ def validate(ports, engine_names=None):
                 errs.append(f"{lab}: {e} 가 두 번 들어 있습니다")
             seen.add(e)
             n = s.get("slots")
-            if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= SLOT_MAX:
-                errs.append(f"{lab}: {e} 칸은 1~{SLOT_MAX} 정수")
+            smax = slot_max or SLOT_MAX
+            if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= smax:
+                errs.append(f"{lab}: {e} 칸은 1~{smax} 정수")
             st, tk = s.get("stop"), s.get("take")
             if st is not None and (not isinstance(st, (int, float)) or not -50 <= st <= -1):
                 errs.append(f"{lab}: {e} 손절은 -1 ~ -50(%) 또는 비움")

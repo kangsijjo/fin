@@ -18,7 +18,7 @@ def test_usage_lists_every_place_and_live_map_follows_config(tmp_path, monkeypat
     cfg["accounts"]["kis"]["strategies"][2] = {"engine": "star_high_500d_20", "slots": 2, "exempt": True,
                                                "stop": None, "take": None, "holding": 20}   # 두 계좌 모두
     LC.save(cfg)
-    rows = [{"engine": "bo_60d_mkt", "slots": 10, "exempt": False, "stop": None, "take": None, "holding": 20}]
+    rows = [{"engine": "bo_60d_mkt", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 20}]
     VC.save({p: {"min_score": None, "strength_version": "v1", "strategies": rows} for p in VC.PORTFOLIOS},
             now=datetime(2026, 10, 27, 10, 0))
     u = VC.strategy_usage("20261027")

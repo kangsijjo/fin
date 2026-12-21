@@ -3855,11 +3855,21 @@ def api_virtual_config():
                     "effective": VC.effective_date(), "slots_total": VC.SLOTS_TOTAL,
                     "default_slots": VC.DEFAULT_SLOTS, "slot_max": VC.SLOT_MAX,
                     "max_strategies": VC.MAX_STRATEGIES, "labels": VC.LABEL, "history": hist_v,
+                    "capital0": _ap_capital0(),                                                         # [§149]
                     "legacy_now": VC.describe_legacy(VC.legacy_snapshot()) if not hist else ""})
 
 
 def _vc_effective_msg(eff):
     return f"{eff[:4]}-{eff[4:6]}-{eff[6:]} 신호부터 새 설정 (그 전 기록·이미 산 종목은 종전 규칙 그대로)"
+
+
+def _ap_capital0():
+    """[§149] 강도·AI 가상매매 시작 돈(ai_paper_trader.CAPITAL0)."""
+    try:
+        import ai_paper_trader as AP
+        return AP.CAPITAL0
+    except Exception:
+        return None
 
 
 @app.route("/api/virtual_config/preview", methods=["POST"])
@@ -4817,7 +4827,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   </div>
   <div class="section">
     <h2>가상매매 실행 — AI vs 강도 포트폴리오 <span id="ap-ts" style="color:#8b949e;font-size:12px;font-weight:400"></span></h2>
-    <div style="color:#8b949e;font-size:12px;margin-bottom:8px">순수 장부 시뮬(브로커 미사용) &middot; 칸 = 설정의 전략 칸 합(전략마다 기본 4칸, 종전 규칙 구간은 10칸) &middot; 시작 1,000만(남은 현금 ÷ 남은 빈 칸) &middot; 06-30~ &middot; 매일 18:31 재계산 &middot; 진입=신호일 종가 / 청산=만기 종가(익절·손절 없음 — 선별 효과만 분리)</div>
+    <div style="color:#8b949e;font-size:12px;margin-bottom:8px">순수 장부 시뮬(브로커 미사용) &middot; 칸 = 설정의 전략 칸 합(전략마다 기본·최대 3칸, 전략 최대 10개 · 종전 규칙 구간은 10칸) &middot; 시작 2,000만(남은 현금 ÷ 남은 빈 칸) &middot; 06-30~ &middot; 매일 18:31 재계산 &middot; 진입=신호일 종가 / 청산=만기 종가(익절·손절 없음 — 선별 효과만 분리)</div>
     <div class="stats-row" id="ap-stats"><div style="color:#8b949e;font-size:13px">로딩중...</div></div>
     <div style="color:#c9d1d9;font-size:13px;margin:12px 0 4px">보유 중</div>
     <table style="margin-top:2px"><thead><tr>
@@ -7738,7 +7748,7 @@ function vcRender(){
           <option value="slots"${(P.slot_mode||'slots')==='slots'?' selected':''}>전략별 칸</option>
           <option value="pool"${P.slot_mode==='pool'?' selected':''}>칸 없음(전체 10종목)</option></select>
         ${P.slot_mode==='pool'?`<span style="font-size:12px;color:#38bdf8">칸 없음 · 전체 ${V.slots_total}종목</span>`
-          :`<span style="font-size:12px;color:#10b981" title="[§139] 전략마다 칸을 따로 줌 — 전체 칸 = 칸 합. 돈은 1,000만 하나를 남은 빈 칸으로 나눔(칸이 많을수록 한 종목 금액이 작아짐)">전체 ${tot}칸 (≈${Math.round(1000/Math.max(1,tot))}만 원/칸)</span>
+          :`<span style="font-size:12px;color:#10b981" title="[§139] 전략마다 칸을 따로 줌 — 전체 칸 = 칸 합. 돈은 ${Math.round((V.capital0||20000000)/1e4).toLocaleString()}만 하나를 남은 빈 칸으로 나눔(칸이 많을수록 한 종목 금액이 작아짐)">전체 ${tot}칸 (≈${Math.round((V.capital0||20000000)/1e4/Math.max(1,tot))}만 원/칸)</span>
            ${P.strategies.some(s=>Number(s.slots)!==(V.default_slots||4))?`<button class="runbtn" style="padding:0 6px;font-size:11px" onclick="vcAllSlots('${p}')">모두 ${V.default_slots||4}칸</button>`:''}`}</div>
       <table style="font-size:12px;margin-top:6px;width:100%"><thead><tr><th>순서</th><th>전략</th><th>슬롯</th>
         <th title="기준과 상관없이 후보">${isAI?'AI 기준 면제':'강도 면제'}</th><th title="전략마다 다른 기준 — 비우면 위의 기본 기준">${isAI?'AI 기준':'강도 기준'}</th><th title="매일 종가로 판정 → 그 종가에 청산">손절 %</th><th title="매일 종가로 판정 → 그 종가에 청산">익절 %</th><th title="신호일에 상한가로 마감(등락률 ≥ +29.5%)한 종목의 이 전략 신호는 사지 않음 — 전략마다 효과가 갈려(§91 검증 — 좋아짐: 52주 신고가·외국인 계열·MACD / 나빠짐: 500일 신고가·신용·스토캐스틱) 전략별로 고름. 토요일 탐색이 해마다 검증해 권장/유지를 알려 줌(§91)">상한가 제외</th><th>보유</th><th></th></tr></thead>

@@ -18,7 +18,7 @@ def vpath(tmp_path, monkeypatch):
 
 
 def _ports(ai_rows=None, st_rows=None, ai_min=None, st_min=5.0):
-    r = ai_rows or [{"engine": "gc_for3d", "slots": 10, "exempt": False, "stop": None, "take": None, "holding": 15}]
+    r = ai_rows or [{"engine": "gc_for3d", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 15}]
     return {"ai": {"min_score": ai_min, "strength_version": "v1", "strategies": r},
             "strength": {"min_score": st_min, "strength_version": "v1", "strategies": st_rows or r}}
 
@@ -34,18 +34,24 @@ def test_validate():
     assert VC.validate(_ports(ai_min=5.5)) == [], "[§85] AI 기준도 0~10(개선 AI 점수)"
     bad = _ports(ai_min=10.5)
     assert any("0~10" in e for e in VC.validate(bad))
-    rows = [{"engine": "gc_for3d", "slots": 4, "exempt": False, "stop": None, "take": None, "holding": 15}]
+    rows = [{"engine": "gc_for3d", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 15}]
     assert VC.validate(_ports(ai_rows=rows)) == [], "[§139] 칸 합 10 규칙 없음 — 전략마다 칸"
-    rows[0]["slots"] = 11
-    assert any("칸은 1~10" in e for e in VC.validate(_ports(ai_rows=rows)))
+    rows[0]["slots"] = 4
+    assert any("칸은 1~3" in e for e in VC.validate(_ports(ai_rows=rows))), "[§149] 새 설정은 전략당 최대 3칸"
+    assert VC.validate(_ports(ai_rows=rows), slot_max=VC.HIST_SLOT_MAX) == [], "이미 저장된 이력(4칸)은 그대로 유효"
+    many = [{"engine": e, "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 15}
+            for e in ("gc_for3d", "bo_60d_mkt", "rsi_reversal", "rsi_vol", "macd_zx", "supply_abc", "for_high20_mkt",
+                      "h52w_for3d_mkt", "star_high_500d_40", "gc_20_60")]
+    assert VC.MAX_STRATEGIES == 10 and VC.validate(_ports(ai_rows=many)) == [], "[§149] 전략 10개까지"
+    assert any("1~10개" in e for e in VC.validate(_ports(ai_rows=many + [dict(many[0], engine="x")])))
     assert any("알 수 없는" in e for e in VC.validate(_ports(), engine_names={"x"}))
 
 
 def test_default_portfolios_four_slots_each():
     d = VC.default_portfolios()
     for p in VC.PORTFOLIOS:
-        assert all(s["slots"] == VC.DEFAULT_SLOTS == 4 for s in d[p]["strategies"]), "[§139] 전략마다 기본 4칸"
-        assert VC.total_slots(d[p]) == 4 * len(d[p]["strategies"])
+        assert all(s["slots"] == VC.DEFAULT_SLOTS == 3 for s in d[p]["strategies"]), "[§149] 전략마다 기본 3칸"
+        assert VC.total_slots(d[p]) == 3 * len(d[p]["strategies"])
         assert 1 <= len(d[p]["strategies"]) <= VC.MAX_STRATEGIES
     assert VC.validate(d) == []
 
@@ -115,8 +121,8 @@ def test_virtual_signal_targets_skip_live_strategies(vpath):
     import live_config as LC
     import virtual_signal as VS
     live_eng = LC.load()["accounts"]["kis"]["strategies"][0]["engine"]
-    rows = [{"engine": live_eng, "slots": 5, "exempt": False, "stop": None, "take": None, "holding": 20},
-            {"engine": "bo_60d_mkt", "slots": 5, "exempt": False, "stop": None, "take": None, "holding": 20}]
+    rows = [{"engine": live_eng, "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 20},
+            {"engine": "bo_60d_mkt", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 20}]
     VC.save(_ports(ai_rows=rows), now=datetime(2026, 10, 22, 10, 0))
     assert [t[0] for t in VS.targets("20261022")] == ["bo_60d_mkt"]
 
@@ -163,3 +169,20 @@ def test_four_slots_per_strategy_total_is_sum():
     by = pd.Series([p["strategy"] for p in r["positions"]]).value_counts().to_dict()
     assert by == {"gc_for3d": 4, "bo_60d_mkt": 4, "rsi_reversal": 2}, by
     assert r["n_pos"] == 10 and r["cash"] > 0, "빈 칸(rsi_reversal 2칸) 몫은 현금으로 남음"
+
+
+def test_old_saved_history_with_4_slots_still_loads(tmp_path, monkeypatch):
+    """[§149] 한도를 3칸으로 줄여도 이미 저장된 4칸 설정 파일이 '깨진 파일'로 취급되지 않는다(과거 장부 유지)."""
+    import json
+    p = tmp_path / "vc.json"
+    monkeypatch.setenv("VIRTUAL_CONFIG_PATH", str(p))
+    rows = [{"engine": "gc_for3d", "slots": 4, "exempt": False, "stop": None, "take": None, "holding": 15}]
+    json.dump({"version": 1, "history": [{"effective": "20261221", "portfolios": _ports(ai_rows=rows)}]},
+              open(p, "w", encoding="utf-8"))
+    cfg = VC.load()
+    assert "_fallback" not in cfg and cfg["history"][0]["portfolios"]["ai"]["strategies"][0]["slots"] == 4
+
+
+def test_capital_20m():
+    import ai_paper_trader as ap
+    assert ap.CAPITAL0 == 20_000_000, "[§149] 강도·AI 가상매매 시작 돈 2,000만"
