@@ -19,6 +19,9 @@ def test_classify_cashflow():
     assert f({"io_tp_nm": "입금", "rmrk_nm": "배당금입금", "trde_amt": "3000"}) is None
     assert f({"io_tp_nm": "", "rmrk_nm": "무엇", "trde_amt": "100"}) is None
     assert f({"io_tp_nm": "입금", "trde_amt": "", "exct_amt": "2657"}) == 2657, "거래금액이 비면 정산금액"
+    assert f({"io_tp_nm": "입금", "rmrk_nm": "대체입금", "trde_kind_nm": "입출금", "trde_amt": "000000000002657"}) == 2657, \
+        "[§144] 거래종류 '입출금'의 '출금' 글자에 속지 않음(12-21 확인한 실제 응답)"
+    assert f({"io_tp_nm": "출금", "rmrk_nm": "이체출금", "trde_kind_nm": "입출금", "trde_amt": "552006"}) == -552006
 
 
 def test_real_cashflow_writes(tmp_path, monkeypatch):

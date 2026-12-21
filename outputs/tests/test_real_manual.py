@@ -271,3 +271,127 @@ def test_classify_expired_program_buy_after_close():
     rows.append({"ord_no": "0000740", "stk_cd": "381970", "io_tp_nm": "현금매수", "mdfy_cncl": "취소", "ori_ord": "0000700"})
     ev = RM.classify(rows, prog, set(), set(), "20261221", day_over=True)
     assert [e["order_no"] for e in ev if e["code"] == "381970"] == ["740"], "사용자가 취소했으면 취소 줄 하나만"
+
+
+# ── [§144] 실제 체결가 · 매수 금액 조정 · 중복 매도 막기 ─────────────────────
+PROBE = [
+    {"ord_no": "0409176", "stk_cd": "A373200", "io_tp_nm": "현금매도 K", "mdfy_cncl": "", "cntr_qty": "0000001524", "cntr_uv": "0000001179"},
+    {"ord_no": "0409265", "stk_cd": "A115450", "io_tp_nm": "현금매수 K", "mdfy_cncl": "", "cntr_qty": "0000000120", "cntr_uv": "0000000895"},
+    {"ord_no": "0445739", "stk_cd": "A279570", "io_tp_nm": "현금매수", "mdfy_cncl": "취소확인", "cntr_qty": "0", "cntr_uv": "0",
+     "ori_ord": "0445003"},
+    {"ord_no": "0152695", "stk_cd": "A476830", "io_tp_nm": "현금매도 K", "cntr_qty": "55", "cntr_uv": "36450"},   # 사용자 주문
+]
+
+
+def test_save_fills_keeps_program_fills_only(rm):
+    RM.save_fills("20261217", PROBE, {"409176", "409265", "445003"})
+    f = RM.load_fills()
+    assert f["dates"] == ["20261217"]
+    assert f["orders"] == {"409176": {"date": "20261217", "side": "sell", "code": "373200", "qty": 1524, "price": 1179},
+                           "409265": {"date": "20261217", "side": "buy", "code": "115450", "qty": 120, "price": 895}}
+
+
+def test_adjust_set_and_clear(rm):
+    assert RM.set_adjust("20261221#52333", "1,609,920")[0]
+    assert RM.load_adjust()["20261221#52333"]["amount"] == 1_609_920
+    assert RM.set_adjust("20261221#52333", 0)[0] is False and RM.set_adjust("", 1)[0] is False
+    assert RM.clear_adjust("20261221#52333")[0] and RM.load_adjust() == {}
+    assert RM.clear_adjust("x")[0] is False
+
+
+def test_manual_sell_blocked_when_program_sold_same_day(rm):
+    _orders(rm, "20261217", [["15:21:07", "sell", "373200", "엑스플러스", "rsi_vol", 1524, 0, "3", True, "0409176", ""]])
+    ok, msg = RM.record({"kind": "sell", "date": "20261217", "code": "373200", "qty": 1524, "price": 1179})
+    assert not ok and "프로그램" in msg, "12-17 엑스플러스처럼 같은 매도를 두 번 세지 않게"
+
+
+def test_auto_sell_skipped_when_same_manual_sell_exists(rm):
+    assert RM.record({"kind": "sell", "date": "20261221", "code": "115450", "qty": 120, "price": 953})[0]
+    ok, msg = RM.record({"kind": "sell", "date": "20261221", "code": "115450", "qty": 120, "price": 953,
+                         "order_no": "777", "source": "auto"})
+    assert not ok and "수동" in msg and len(RM.load()) == 1
+
+
+def test_dashboard_real_prices_fill_slip_adjust(tmp_path, monkeypatch):
+    import integrated_dashboard_server as srv
+    d = tmp_path
+    monkeypatch.setattr(RM, "DIR", str(d))
+    _orders(d, "20261217", [["15:21:07", "sell", "373200", "엑스플러스", "rsi_vol", 1524, 0, "3", True, "0409176", ""],
+                            ["15:21:12", "buy", "115450", "HLB", "rsi_vol", 120, 923, "0", True, "0409265", ""]])
+    _orders(d, "20261209", [["12:04:31", "buy", "373200", "엑스플러스", "rsi_vol", 1524, 1053, "0", True, "0331767", ""]])
+    _orders(d, "20261221", [["09:00:05", "buy", "381970", "케이카", "rsi_reversal", 344, 4605, "0", True, "0052333", ""]])
+    pd.DataFrame([{"code": "373200", "name": "", "strategy": "", "buy_date": "20261209", "signal_close": 1053, "fill_avg": 1074,
+                   "slip_pct": 2}]).to_csv(d / "slippage_log.csv", index=False)
+    RM.save_fills("20261217", PROBE, {"409176", "409265", "331767", "52333"})
+    RM.set_adjust("20261221#52333", 1_609_920, note="영수증 확인")
+    frames = []
+    for f in sorted(d.glob("orders_*.csv")):
+        x = pd.read_csv(f, dtype={"code": str}).fillna("")
+        x["date"] = f.stem[7:]
+        frames.append(x)
+    c = srv._real_fix_prices(pd.concat(frames, ignore_index=True), d)
+    by = {(r["date"], r["side"], r["code"]): r for _, r in c.iterrows()}
+    assert by[("20261209", "buy", "373200")]["price"] == 1074 and by[("20261209", "buy", "373200")]["_src"] == "잔고 평균"
+    assert by[("20261217", "sell", "373200")]["price"] == 1179 and by[("20261217", "sell", "373200")]["_src"] == "체결"
+    assert by[("20261217", "buy", "115450")]["price"] == 895
+    k = by[("20261221", "buy", "381970")]
+    assert k["_src"] == "조정" and abs(k["price"] - 4680) < 1e-6 and "영수증 확인" in k["_adj"] and "4,605원×344주" in k["_adj"]
+    tr = srv._round_trip_trades(srv._attach_realized_pnl(c), None)
+    x = next(t for t in tr if t["code"] == "373200")
+    assert x["buy_price"] == 1074 and x["sell_price"] == 1179 and x["pnl"] == round((1179 - 1074) * 1524) and x["sell_src"] == "체결"
+    kc = next(t for t in tr if t["code"] == "381970")
+    assert kc["open"] and kc["buy_src"] == "조정" and kc["buy_key"] == "20261221#52333" and kc["buy_order_qty"] == 344
+
+
+def test_dashboard_adjust_api(tmp_path, monkeypatch):
+    import sys as _s
+    _s.argv = [_s.argv[0]]
+    import integrated_dashboard_server as srv
+    monkeypatch.setattr(RM, "DIR", str(tmp_path))
+    c = srv.app.test_client()
+    H, L = {"X-Dashboard-Action": "1"}, {"REMOTE_ADDR": "127.0.0.1"}
+    assert c.post("/api/real/adjust", json={"key": "k", "amount": 100}, environ_base=L).status_code == 403
+    assert c.post("/api/real/adjust", json={"key": "k", "amount": 100, "qty": 2}, headers=H, environ_base=L).get_json()["ok"]
+    assert RM.load_adjust()["k"]["qty"] == 2
+    assert c.post("/api/real/adjust", json={"key": "k", "clear": True}, headers=H, environ_base=L).get_json()["ok"]
+    assert c.post("/api/real/adjust", json={"key": "k", "amount": "x"}, headers=H, environ_base=L).status_code == 400
+    assert "function rtAdjust(" in srv.HTML and "{adjust:true}" in srv.HTML
+
+
+def test_reconcile_backfills_fill_prices_for_old_order_dates(tmp_path, monkeypatch):
+    """[§144] 체결가 기록이 없는 옛 주문 날짜도 한 번 조회해 체결가만 저장(직접 매매 대조는 최근 3거래일만)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KIWOOM_PROFILE", "real")
+    d = tmp_path / "db" / "kiwoom_real"
+    d.mkdir(parents=True)
+    import real_account as RA
+    monkeypatch.setattr(RA, "REAL_DIR", str(d))
+    monkeypatch.setattr(RM, "DIR", str(d))
+    import kill_switch as KS
+    monkeypatch.setattr(KS, "status", lambda *a, **k: (False, None, None))
+    import kiwoom_trader as kt
+    kt = importlib.reload(kt)
+    try:
+        _orders(d, "20261201", [["09:00:01", "buy", "373200", "엑", "rsi_vol", 1524, 1053, "0", True, "0331767", "ok"]])
+        asked = []
+
+        class Acct:
+            def account_order_execution_detail_request_kt00007(self, **k):
+                asked.append(k["ord_dt"])
+                rows = [{"ord_no": "0331767", "stk_cd": "A373200", "io_tp_nm": "현금매수", "ord_qty": "1524", "cntr_qty": "1524",
+                         "cntr_uv": "1074"}] if k["ord_dt"] == "20261201" else []
+                return {"acnt_ord_cntr_prps_dtl": rows, "cont_yn": "N"}
+
+        class Api:
+            acct = Acct()
+        monkeypatch.setattr(kt, "datetime", type("D", (), {"today": staticmethod(lambda: pd.Timestamp("2026-12-18").to_pydatetime()),
+                                                            "now": staticmethod(lambda: pd.Timestamp("2026-12-18 15:40").to_pydatetime())}))
+        kt._real_reconcile_fills(Api())
+        assert "20261201" in asked and RM.load_fills()["orders"]["331767"]["price"] == 1074
+        assert RM.load() == [], "옛 날짜는 직접 매매 대조 안 함"
+        asked.clear()
+        kt._real_reconcile_fills(Api())
+        assert "20261201" not in asked, "한 번 확인한 날짜는 다시 조회 안 함"
+    finally:
+        monkeypatch.delenv("KIWOOM_PROFILE", raising=False)
+        importlib.reload(kt)

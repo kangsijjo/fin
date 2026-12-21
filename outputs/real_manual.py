@@ -83,6 +83,105 @@ def _ignore(key):
     os.replace(_p(IGNORED) + ".tmp", _p(IGNORED))
 
 
+def _program_sold(date, code):
+    """[§144] 그날 주문 기록에 이 프로그램의 매도(직접 기록 줄 제외)가 있나."""
+    p = _orders_path(date)
+    if not os.path.exists(p):
+        return False
+    try:
+        df = pd.read_csv(p, dtype=str).fillna("")
+    except Exception:
+        return False
+    df = df[(df.get("side", "") == "sell") & ~df.get("msg", pd.Series("", index=df.index)).astype(str).str.startswith(MARK)]
+    return bool((df["code"].astype(str).str.zfill(6) == str(code).zfill(6)).any())
+
+
+# ── [§144] 실제 체결가 · 금액 수동 조정 ────────────────────────────────────────
+FILLS = "fills.json"              # 이 프로그램 주문의 키움 체결(주문체결내역 kt00007) {orders: {주문번호: {...}}, dates: [...]}
+ADJUST = "price_adjust.json"      # 사용자가 조정한 매수 금액 {주문 key: {amount, qty, note, at, orig_price, orig_qty}}
+
+
+def _norm_no(v):
+    return str(v or "").replace(".0", "").strip().lstrip("0")
+
+
+def order_key(date, row):
+    """주문 기록 한 줄의 key — 주문번호가 있으면 '날짜#번호', 없으면 '날짜#시각#종목#구분'."""
+    no = _norm_no(row.get("order_no"))
+    if no:
+        return f"{date}#{no}"
+    return f"{date}#{row.get('time', '')}#{str(row.get('code', '')).zfill(6)}#{row.get('side', '')}"
+
+
+def _read_json(name, default):
+    try:
+        with open(_p(name), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _write_json(name, obj):
+    os.makedirs(DIR, exist_ok=True)
+    with open(_p(name) + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(_p(name) + ".tmp", _p(name))
+
+
+def load_fills():
+    d = _read_json(FILLS, {})
+    return {"orders": d.get("orders") or {}, "dates": d.get("dates") or []}
+
+
+def save_fills(day, rows, program_nos):
+    """한 날짜의 주문체결내역 → 이 프로그램 주문의 체결(수량·평균가)을 저장. 그 날짜는 '확인함'으로 남긴다."""
+    d = load_fills()
+    for r in rows:
+        no = _norm_no(r.get("ord_no"))
+        nm = f"{r.get('io_tp_nm', '')} {r.get('mdfy_cncl', '')}"
+        if not no or no not in program_nos or "취소" in nm or "정정" in nm:
+            continue
+        q, px = _num(r.get("cntr_qty")), _num(r.get("cntr_uv"))
+        if q > 0 and px > 0:
+            d["orders"][no] = {"date": day, "side": "sell" if "매도" in nm else "buy",
+                               "code": re.sub(r"\D", "", str(r.get("stk_cd", "")))[-6:].zfill(6), "qty": q, "price": px}
+    d["dates"] = sorted(set(d["dates"]) | {day})
+    _write_json(FILLS, d)
+
+
+def load_adjust():
+    return _read_json(ADJUST, {})
+
+
+def set_adjust(key, amount, qty=None, note="", orig_price=None, orig_qty=None):
+    """매수 금액 조정 저장 → (됨?, 문구). amount = 그 매수 주문 전체 금액(원), qty = 바꿀 수량(없으면 그대로)."""
+    key = str(key or "").strip()
+    if not key:
+        return False, "어떤 매수인지 모릅니다"
+    try:
+        amount = int(float(str(amount).replace(",", "")))
+        qty = None if qty in (None, "") else int(float(str(qty).replace(",", "")))
+    except Exception:
+        return False, "금액·수량은 숫자"
+    if amount <= 0 or (qty is not None and qty <= 0):
+        return False, "금액·수량은 0보다 커야 합니다"
+    a = load_adjust()
+    old = a.get(key) or {}
+    a[key] = {"amount": amount, "qty": qty, "note": str(note or "")[:200], "at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+              "orig_price": old.get("orig_price", orig_price), "orig_qty": old.get("orig_qty", orig_qty)}
+    _write_json(ADJUST, a)
+    return True, f"매수 금액 조정 {amount:,}원" + (f" · {qty}주" if qty else "")
+
+
+def clear_adjust(key):
+    a = load_adjust()
+    if key not in a:
+        return False, "조정한 적 없는 매수입니다"
+    a.pop(key)
+    _write_json(ADJUST, a)
+    return True, "조정 해제 — 원래 금액으로"
+
+
 def make_key(ev):
     if ev.get("order_no"):
         return f"{ev['kind']}#{ev['order_no']}"
@@ -193,6 +292,13 @@ def record(ev):
         return False, "이미 기록됨"
     if e["source"] == "auto" and e["key"] in _ignored():
         return False, "지운 자동 기록 — 다시 넣지 않음"
+    if e["kind"] == "sell":                                      # [§144] 같은 매도를 두 번 세지 않게
+        if e["source"] != "auto" and _program_sold(e["date"], e["code"]):
+            return False, ("이 날 프로그램이 이 종목을 판 기록이 이미 있습니다 — 금액이 틀리면 매매 내역에서 [조정]하거나, "
+                           "잔고 조회 때 키움 체결가로 자동으로 맞춰집니다")
+        if e["source"] == "auto" and any(r.get("kind") == "sell" and r.get("date") == e["date"] and r.get("code") == e["code"]
+                                         and str(r.get("qty")) == str(e["qty"]) and not r.get("order_no") for r in rows):
+            return False, "같은 매도를 이미 수동으로 기록함 — 건너뜀"
     e["recorded"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     strat = _strategy_of(e["code"], e["date"])
     src = {"auto": "자동 대조", "edited": "수정"}.get(e["source"], "수동 입력")

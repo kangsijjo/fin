@@ -874,6 +874,59 @@ def _pick_strength(idx, code, strategy, ref_date):
     return picked if picked is not None else lst[-1][1]
 
 
+def _real_fix_prices(combined, bd):
+    """[§144] 본계좌 주문 기록의 price 는 '신호 종가'(매수)·0(시장가 매도)이라 실제와 다르다 → 표시용으로 바로잡는다.
+    우선순위: 사용자 조정(매수, price_adjust.json) > 키움 체결가(fills.json, 주문번호) > 매수일 잔고 평균(slippage_log.csv) > 기록값.
+    수량은 바꾸지 않는다(덜 채워진 몫은 '미체결 만료' 매수 취소 줄이 뺀다) — 조정에서 수량을 넣은 경우만 바꾼다.
+    붙이는 열: _key(주문 key) · _src(체결/잔고 평균/조정/기록) · _orig(원래 기록 단가) · _adj(조정 메모·시각)."""
+    try:
+        import real_manual as RM
+        fills = RM.load_fills()["orders"]
+        adj = RM.load_adjust()
+    except Exception:
+        return combined
+    slip = {}
+    try:
+        sl = pd.read_csv(Path(bd) / "slippage_log.csv", dtype=str).fillna("")
+        for _, r in sl.iterrows():
+            v = float(r.get("fill_avg") or 0)
+            if v > 0:
+                slip[(str(r.get("code", "")).zfill(6), str(r.get("buy_date", "")))] = v
+    except Exception:
+        pass
+    df = combined.copy()
+    for c in ("_key", "_src", "_orig", "_adj"):
+        df[c] = ""
+    for i, r in df.iterrows():
+        side = str(r.get("side", "")).lower()
+        if side not in ("buy", "sell"):
+            continue
+        d, code = str(r.get("date", "")), str(r.get("code", "")).zfill(6)
+        key = RM.order_key(d, r)
+        try:
+            px = float(r.get("price") or 0)
+        except (TypeError, ValueError):
+            px = 0.0
+        src, new = "기록", px
+        f = fills.get(RM._norm_no(r.get("order_no")))
+        if f and f.get("side") == side and float(f.get("price") or 0) > 0 and str(f.get("code", "")).zfill(6) == code:
+            new, src = float(f["price"]), "체결"
+        elif side == "buy" and slip.get((code, d)):
+            new, src = slip[(code, d)], "잔고 평균"
+        a = adj.get(key) if side == "buy" else None
+        if a:
+            q0 = int(float(r.get("qty") or 0) or 0)
+            q = int(a.get("qty") or 0) or q0
+            if q > 0:
+                df.at[i, "qty"] = q
+                df.at[i, "_adj"] = (f"{a.get('at', '')} 조정 · 조정 전 {src} {int(round(new)):,}원×{q0:,}주 = {int(round(new * q0)):,}원"
+                                    + (f" · {a['note']}" if a.get("note") else ""))
+                new, src = float(a["amount"]) / q, "조정"
+        df.at[i, "price"] = new
+        df.at[i, "_key"], df.at[i, "_src"], df.at[i, "_orig"] = key, src, int(round(px))
+    return df
+
+
 def _round_trip_trades(combined, strength_idx):
     """주문로그를 라운드트립(매수→매도)으로 묶어 한 종목 진입·청산을 한 줄로(2026-07-13).
 
@@ -909,7 +962,9 @@ def _round_trip_trades(combined, strength_idx):
                     "code": code, "name": str(r.get("name", "") or ""),
                     "strategy": str(r.get("strategy", "") or ""), "score_ic": sc,
                     "buy_date": str(r.get("date", "")), "buy_time": str(r.get("time", "")),
-                    "buy_price": int(round(price)), "qty": qty})
+                    "buy_price": int(round(price)), "qty": qty,
+                    "buy_key": str(r.get("_key", "") or ""), "buy_src": str(r.get("_src", "") or ""),   # [§144] 본계좌 금액 출처·조정
+                    "buy_adj": str(r.get("_adj", "") or ""), "buy_order_qty": qty, "buy_exact": price})
             elif side == "buy_cancel":     # [§138] 취소된 매수 → 그 수량만큼 최근 매수 로트를 줄임(다 취소면 '보유중'에서 사라짐)
                 rem, q = qty, lots.get(code)
                 while rem > 0 and q:
@@ -925,14 +980,16 @@ def _round_trip_trades(combined, strength_idx):
                     lot = q[0]
                     take = min(rem, lot["qty"])
                     bp, sp = lot["buy_price"], int(round(price))
+                    bx = float(lot.get("buy_exact") or bp)      # [§144] 조정 금액 ÷ 수량은 소수 — 손익은 정확한 값으로
                     out.append({
                         "code": code, "name": lot["name"], "strategy": lot["strategy"],
-                        "score_ic": lot["score_ic"],
+                        "score_ic": lot["score_ic"], **{k: lot[k] for k in ("buy_key", "buy_src", "buy_adj", "buy_order_qty", "buy_exact")},
+                        "sell_src": str(r.get("_src", "") or ""),
                         "buy_date": lot["buy_date"], "buy_time": lot["buy_time"], "buy_price": bp,
                         "sell_date": str(r.get("date", "")), "sell_time": str(r.get("time", "")),
                         "sell_price": sp, "qty": take,
-                        "pnl": int(round((sp - bp) * take)) if (bp > 0 and sp > 0) else "",
-                        "pnl_pct": round((sp / bp - 1) * 100, 2) if bp > 0 else "",
+                        "pnl": int(round((sp - bx) * take)) if (bx > 0 and sp > 0) else "",
+                        "pnl_pct": round((sp / bx - 1) * 100, 2) if bx > 0 else "",
                         "reason": str(r.get("reason", "") or r.get("msg", "") or ""),
                         "open": False})
                     lot["qty"] -= take; rem -= take
@@ -943,7 +1000,7 @@ def _round_trip_trades(combined, strength_idx):
             for lot in q:
                 out.append({
                     "code": code, "name": lot["name"], "strategy": lot["strategy"],
-                    "score_ic": lot["score_ic"],
+                    "score_ic": lot["score_ic"], **{k: lot[k] for k in ("buy_key", "buy_src", "buy_adj", "buy_order_qty", "buy_exact")},
                     "buy_date": lot["buy_date"], "buy_time": lot["buy_time"], "buy_price": lot["buy_price"],
                     "sell_date": "", "sell_time": "", "sell_price": "", "qty": lot["qty"],
                     "pnl": "", "pnl_pct": "", "reason": "보유중", "open": True})
@@ -1103,6 +1160,8 @@ def get_kiwoom_mock(date_from="", date_to="", base_dir=None, acct="kiwoom", sidx
                 pass
         if frames:
             combined = pd.concat(frames, ignore_index=True).fillna("")
+            if acct == "kiwoom_real":                   # [§144] 주문 기록의 가격 → 실제 체결가 · 사용자 조정 금액
+                combined = _real_fix_prices(combined, bd)
             combined = _attach_realized_pnl(combined)   # 매도행 실현손익(금액·%) 부여
             out["order_total"] = int(len(combined))
             out["orders"] = combined.tail(500).to_dict("records")
@@ -3627,6 +3686,22 @@ def api_real_mode():
                     "changed_at": rec.get("changed_at")})
 
 
+@app.route("/api/real/adjust", methods=["POST"])
+def api_real_adjust():
+    """[§144] 본계좌 매수 금액 수동 조정 — {key, amount, qty?, note?} 또는 {key, clear: true}. 표시·성과 계산용(주문·원장 안 바꿈)."""
+    g = _real_guard(request)
+    if g:
+        return g
+    import real_manual as RM
+    b = request.get_json(silent=True) or {}
+    key = str(b.get("key", ""))
+    if b.get("clear"):
+        ok, msg = RM.clear_adjust(key)
+    else:
+        ok, msg = RM.set_adjust(key, b.get("amount"), b.get("qty"), b.get("note", ""), b.get("orig_price"), b.get("orig_qty"))
+    return jsonify({"ok": ok, "msg": msg}), (200 if ok else 400)
+
+
 @app.route("/api/real/manual", methods=["POST"])
 def api_real_manual():
     """[§138] 본계좌 직접 매매 기록 — action=add(직접 매도·매수 주문 취소 입력) / delete(자동 대조가 틀렸을 때 지움)."""
@@ -5478,7 +5553,7 @@ function fillBal(elId, snap){
   el.innerHTML=h;
 }
 
-function fillOrders(elId, cntId, trades, total){
+function fillOrders(elId, cntId, trades, total, opt){
   const tb=document.getElementById(elId); if(!tb) return;
   const rows=(trades||[]).slice(0,80);
   const cnt=document.getElementById(cntId);
@@ -5499,14 +5574,41 @@ function fillOrders(elId, cntId, trades, total){
       <td style="color:#94a3b8;font-size:12px">${t.strategy||''}</td>
       <td class="r">${sc!=null?(sc>=5.7?'<b style="color:#10b981">'+sc+'</b>':sc):''}</td>
       <td class="r">${fmt(t.qty)}</td>
-      <td class="r">${fmt(t.buy_price)}</td>
-      <td class="r">${t.open?'':fmt(t.sell_price)}</td>
+      <td class="r">${(opt&&opt.adjust)?_rtBuyCell(t):fmt(t.buy_price)}</td>
+      <td class="r"${(opt&&opt.adjust)&&t.sell_src?` title="매도가 출처: ${_lcEsc(t.sell_src==='체결'?'키움 체결가':t.sell_src==='기록'?'주문 기록(시장가 매도는 그날 종가로 대신)':t.sell_src)}"`:''}>${t.open?'':fmt(t.sell_price)}</td>
       <td class="r">${pnlAmt}</td>
       <td class="r">${pnlPct}</td>
       <td style="font-size:12px;color:#94a3b8">${t.reason||''}</td></tr>`;
   }).join('') : '<tr><td colspan="11" style="color:#9ca3af;text-align:center">매매내역 없음</td></tr>';
 }
 
+// [§144] 본계좌 매매 내역 — 매수 단가 칸: 금액(단가×수량)·출처, [조정] 으로 매수 금액 직접 고침(조정 표시)
+const _RT_SRC={'체결':'키움 체결가(주문체결내역)','잔고 평균':'매수일 잔고 평균가(체결가 조회 전 임시)','기록':'주문 기록 값(신호 종가 — 실제와 다를 수 있음)','조정':'직접 조정한 금액'};
+function _rtBuyCell(t){
+  const amt=Math.round((Number(t.buy_exact)||Number(t.buy_price)||0)*(Number(t.buy_order_qty)||Number(t.qty)||0));
+  const adj=t.buy_src==='조정', warn=t.buy_src==='기록';
+  const tip=`매수 금액 ${fmt(amt)}원 (${fmt(t.buy_order_qty||t.qty)}주) · 출처: ${_RT_SRC[t.buy_src]||t.buy_src||'-'}${adj&&t.buy_adj?' · '+t.buy_adj:''}`;
+  return `<span title="${_lcEsc(tip)}" style="cursor:help${warn?';color:#fbbf24':''}">${fmt(t.buy_price)}</span>`
+    +(adj?` <span title="${_lcEsc(t.buy_adj||'')}" style="font-size:10px;color:#0f172a;background:#fbbf24;border-radius:4px;padding:0 4px;font-weight:700;cursor:help">조정</span>`:'')
+    +`<div style="font-size:11px;color:#64748b">${fmt(amt)}원${t.buy_key?` <button class="runbtn" style="font-size:10px;padding:0 5px" data-k="${_lcEsc(t.buy_key)}" data-a="${amt}" data-q="${t.buy_order_qty||t.qty}" data-n="${_lcEsc(t.name||t.code||'')}" data-j="${adj?1:0}" onclick="rtAdjust(this.dataset)">조정</button>`:''}</div>`;
+}
+async function rtAdjust(D){
+  const cur=Number(D.a)||0, q=Number(D.q)||0;
+  const v=window.prompt(`${D.n} 매수 금액(원)을 입력하세요 — 지금 ${fmt(cur)}원 (${fmt(q)}주)\n· 수량도 바꾸려면 '금액/수량' (예: 1609920/344)\n· 메모는 뒤에 '#메모'${D.j==='1'?'\\n· 비우고 확인하면 조정 해제(원래 금액으로)':''}`, D.j==='1'?'':String(cur));
+  if(v===null) return;
+  const t=v.trim();
+  let body;
+  if(!t){ if(D.j!=='1') return; body={key:D.k, clear:true}; }
+  else {
+    const [main,note]=t.split('#'); const [am,qq]=main.split('/');
+    const amount=Number(String(am||'').replace(/[^0-9.]/g,'')), qty=qq?Number(String(qq).replace(/[^0-9]/g,'')):null;
+    if(!(amount>0)||(qq&&!(qty>0))){ alert('금액(과 수량)은 0보다 큰 숫자로'); return; }
+    body={key:D.k, amount, qty, note:(note||'').trim(), orig_price:q?Math.round(cur/q):null, orig_qty:q};
+  }
+  const d=await _realPost('/api/real/adjust', body);
+  if(!d.ok){ alert(d.msg||'실패'); return; }
+  realLoad();
+}
 function fillStopMonitor(elId, tsId, mon){
   const tb=document.getElementById(elId); if(!tb) return;
   const items=(mon&&mon.items)||[];
@@ -7495,7 +7597,7 @@ function realRender(){
       <td>${_lcEsc(r.name)} <span style="color:#94a3b8;font-size:12px">${_lcEsc(r.code)}</span></td><td style="color:#94a3b8;font-size:12px">${_lcEsc(r.strategy)}</td>
       <td class="r">${fmt(r.qty)}</td><td class="r">${fmt(r.price)}</td><td style="font-size:12px;color:#94a3b8">${_lcEsc(r.msg)}</td></tr>`).join('')
     :'<tr><td colspan="8" style="color:#9ca3af;text-align:center">드라이런 기록 없음</td></tr>');
-  fillOrders('real-orders','real-ord-cnt', R.trades, R.trade_total);
+  fillOrders('real-orders','real-ord-cnt', R.trades, R.trade_total, {adjust:true});   // [§144] 매수 금액 출처·조정
   const lg=document.getElementById('real-log');
   if(lg) lg.textContent=(R.log||'(오늘 본계좌 실행 기록 없음)')+(R.status_log?'\\n\\n[잔고 조회 버튼 기록]\\n'+R.status_log:'');
 }

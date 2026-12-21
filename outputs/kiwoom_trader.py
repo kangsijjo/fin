@@ -848,10 +848,13 @@ def _classify_cashflow(r):
     amt = abs(_to_int(r.get("trde_amt") or 0)) or abs(_to_int(r.get("exct_amt") or 0))
     if not amt:
         return None
-    if "출금" in name:
-        return -amt
-    if "입금" in name:
-        return amt
+    # [§144] 방향은 입출금 구분(io_tp_nm) → 적요(rmrk_nm) 순으로만 본다. 거래종류 '입출금'(trde_kind_nm)에도 '출금'이 들어 있어
+    #   예전엔 모든 입금이 출금으로 잡혔다(11-03 대체입금 2,657원이 −2,657).
+    for d in (str(r.get("io_tp_nm", "") or ""), str(r.get("rmrk_nm", "") or "")):
+        if "출금" in d:
+            return -amt
+        if "입금" in d:
+            return amt
     return None
 
 
@@ -922,6 +925,11 @@ def _real_reconcile_fills(api, n_days=3):
         days.append(d.strftime("%Y%m%d"))
     files = sorted(_glob.glob(f"{ORDERS_DIR}/orders_*.csv"))[-40:]
     pnos, psells = _program_orders(files)
+    # [§144] 체결가 기록이 아직 없는 주문 기록 날짜도 한 번 조회(실제 체결가를 대시보드 매수·매도 금액에 쓰려고) — 한 번에 10일까지
+    _done = set(RM.load_fills()["dates"])
+    _old = [os.path.basename(f)[7:15] for f in files]
+    recent = set(days)                                      # 직접 매매 대조는 최근 n_days 만(옛 날짜는 체결가만)
+    days += [x for x in reversed(_old) if x not in _done and x not in days][:10]
     led = load_kiwoom_positions()
     sold = _real_sold_dates()
     cutoff = (datetime.today() - timedelta(days=60)).strftime("%Y%m%d")
@@ -929,16 +937,28 @@ def _real_reconcile_fills(api, n_days=3):
     n_new, raw_all = [], []
     for day in days:
         rows, nk, cont = [], "", "N"
-        for _ in range(5):                                  # 연속 조회(한 날 주문이 많을 때)
-            r = _read_with_retry(lambda: api.acct.account_order_execution_detail_request_kt00007(
-                qry_tp="1", stk_bond_tp="1", sell_tp="0", dmst_stex_tp="%", ord_dt=day, cont_yn=cont, next_key=nk),
-                "주문체결내역 조회")
-            rows += (r or {}).get("acnt_ord_cntr_prps_dtl") or []
-            nk = str((r or {}).get("next_key", "") or (r or {}).get("next-key", "") or "")
-            if str((r or {}).get("cont_yn", "") or (r or {}).get("cont-yn", "")).upper() != "Y" or not nk:
-                break
-            cont = "Y"
-        raw_all += rows
+        try:
+            for _ in range(5):                              # 연속 조회(한 날 주문이 많을 때)
+                r = _read_with_retry(lambda: api.acct.account_order_execution_detail_request_kt00007(
+                    qry_tp="1", stk_bond_tp="1", sell_tp="0", dmst_stex_tp="%", ord_dt=day, cont_yn=cont, next_key=nk),
+                    "주문체결내역 조회")
+                rows += (r or {}).get("acnt_ord_cntr_prps_dtl") or []
+                nk = str((r or {}).get("next_key", "") or (r or {}).get("next-key", "") or "")
+                if str((r or {}).get("cont_yn", "") or (r or {}).get("cont-yn", "")).upper() != "Y" or not nk:
+                    break
+                cont = "Y"
+        except Exception as e:
+            if day in recent:
+                raise
+            print(f"[warn] {day} 체결내역 조회 실패(옛 날짜 — 체결가는 잔고 평균으로 대신): {str(e)[:120]}")
+        if day in recent:
+            raw_all += rows
+        try:
+            RM.save_fills(day, rows, pnos)                  # [§144] 이 프로그램 주문의 실제 체결가
+        except Exception as e:
+            print(f"[warn] 체결가 저장 실패 {day}: {str(e)[:120]}")
+        if day not in recent:
+            continue
         over = day < datetime.today().strftime("%Y%m%d") or datetime.now().strftime("%H%M") >= "1530"   # [§143] 그날 장 마감 뒤면 미체결 만료도
         for ev in RM.classify(rows, pnos, psells.get(day, set()), ours, day, day_over=over):
             ok, msg = RM.record(ev)
