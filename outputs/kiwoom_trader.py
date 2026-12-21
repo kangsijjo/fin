@@ -723,8 +723,20 @@ def get_deposit(api):
         v = _pick(r, key)
         if v is not None:
             return _to_int(v)
-    print(f"[warn] 예수금 필드 식별 실패 — raw keys: {list(r.keys())[:25]}")
+    _LAST_READ_ERR["deposit"] = _broker_msg(r)   # [§147] 증권사가 보낸 오류 문구를 남겨 알림·로그에 보이게
+    print(f"[warn] 예수금 필드 식별 실패 — {_LAST_READ_ERR['deposit']} · raw keys: {list(r.keys())[:25]}")
     return 0
+
+
+_LAST_READ_ERR = {}     # [§147] 이번 실행에서 잔고·예수금 응답을 못 읽었을 때 증권사 문구 {"balance"|"deposit": "..."}
+
+
+def _broker_msg(r):
+    """응답의 return_code/return_msg → 한 줄(없으면 '오류 문구 없음')."""
+    if not isinstance(r, dict):
+        return f"응답 형식 {type(r).__name__}"
+    c, m = r.get("return_code"), str(r.get("return_msg", "") or "").strip()
+    return f"return_code={c} {m[:120]}".strip() if (c is not None or m) else "오류 문구 없음"
 
 
 _REAL_CASH = {"uncl": 0, "basis": ""}     # [§96] 마지막 예수금 조회의 미수금·기준(대시보드·매수 차단용)
@@ -767,7 +779,8 @@ def get_positions(api):
             if page or REAL:   # [§96] 본계좌는 잔고를 모르면 진행하지 않는다(빈 잔고로 착각하면 직접 산 종목을 또 사거나 칸을 잘못 셈)
                 raise RuntimeError(f"잔고 조회 {page + 1}쪽 응답 이상(return_code={r.get('return_code')} "
                                    f"{str(r.get('return_msg', ''))[:80]}) — 부분·빈 목록으로 판단하지 않음")
-            print(f"[warn] 잔고 리스트 식별 실패 — raw keys: {list(r.keys())[:20]}")
+            _LAST_READ_ERR["balance"] = _broker_msg(r)
+            print(f"[warn] 잔고 리스트 식별 실패 — {_LAST_READ_ERR['balance']} · raw keys: {list(r.keys())[:20]}")
             return {}
         for it in items:
             code = _norm_stk_code(_pick(it, "stk_cd", "stock_code", default=""))
@@ -1000,6 +1013,9 @@ def cmd_status(light=False):
         print(f"  {c} {p['name']}: {p['qty']:,}주  현재 {p.get('price',0):,}  손익 {p.get('pnl',0):+,}({p.get('pnl_pct',0):+.2f}%)")
 
     # 대시보드용 스냅샷 저장
+    if _LAST_READ_ERR.get("balance") and not pos:   # [§147] 잔고를 못 읽었으면 '0원·보유 0' 으로 덮어쓰지 않는다
+        print(f"[스냅샷] 잔고 응답 이상({_LAST_READ_ERR['balance']}) — 지난 스냅샷 유지")
+        return pos
     try:
         import json
         os.makedirs(ORDERS_DIR, exist_ok=True)
@@ -1496,7 +1512,9 @@ def cmd_buy():
         print("[buy] 잔고 응답 의심(브로커 0 / 스냅샷 또는 원장엔 보유 있음) — 오주문 방지 위해 매수 중단")
         try:
             import notifier
-            notifier.safe_send(f"⛔ [{TAG} buy 중단] 잔고 응답이 비어 있음(스냅샷은 보유). API 누락 의심 → 매수 스킵.")
+            _why = _LAST_READ_ERR.get("balance")
+            notifier.safe_send(f"⛔ [{TAG} buy 중단] 잔고 응답이 비어 있음(스냅샷은 보유). API 누락 의심 → 매수 스킵."
+                               + (f"\n  증권사 응답: {_why}" if _why else ""))
         except Exception:
             pass
         return
@@ -2872,6 +2890,14 @@ def cmd_daily(mode=None):
 # ── 진입점 ────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+
+    try:                                     # [§148] 키움 모의(안C) 종료 — 모의 프로필이면 아무것도 안 하고 끝(본계좌는 그대로)
+        import retired as _RT
+        if not REAL and _RT.is_retired("kiwoom"):
+            print(f"[키움 모의] {_RT.note('kiwoom')} — 자동매매를 그만둔 계좌라 아무것도 하지 않음(§148)")
+            sys.exit(0)
+    except ImportError:
+        pass
 
     # 크래시 텔레그램(2026-07-17) — KIS 쪽 '무경보 사망' 실사례(모의서버 장애로 PM
     # ReadTimeout 즉사, 스케줄러 이력에만 흔적)와 동일 클래스 방지. 미처리 예외를

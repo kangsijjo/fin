@@ -103,8 +103,8 @@ def test_api_run_flow(monkeypatch):
     assert d["ok"] and calls[0][0][-1] == "buy" and calls[0][1]["env"]["KIWOOM_PROFILE"] == "real"
     d = c.post("/api/run/real_sell", headers=h).get_json()
     assert not d["ok"] and "본계좌 real_buy 실행 중" in d["msg"], "본계좌 작업끼리 동시 실행 금지"
-    d = c.post("/api/run/kiwoom_buy", headers=h).get_json()
-    assert d["ok"] and "KIWOOM_PROFILE" not in calls[-1][1]["env"], "모의 매수는 본계좌 프로필 없이"
+    r = c.post("/api/run/kiwoom_buy", headers=h)
+    assert r.status_code == 410 and "그만뒀" in r.get_json()["msg"], "[§148] 모의 매수는 막힘(모의계좌 종료)"
 
 
 def test_trader_manual_buy_checks_loss_first():

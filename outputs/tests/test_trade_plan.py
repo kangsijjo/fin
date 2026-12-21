@@ -195,8 +195,15 @@ def _fake_runner(tmp, plans):
     return run
 
 
+_ALL_ACCOUNTS = [
+    ("kiwoom_real", "💰 키움 본계좌", "kiwoom_trader.py", {"KIWOOM_PROFILE": "real"}, os.path.join("db", "kiwoom_real")),
+    ("kiwoom", "🧪 키움 모의(안C)", "kiwoom_trader.py", {}, os.path.join("db", "kiwoom")),
+    ("kis", "🧪 KIS 모의(안D)", "kis_trader.py", {}, os.path.join("db", "kis"))]
+
+
 def test_trade_plan_evening_message(tmp_path, monkeypatch):
     import trade_plan as TP
+    monkeypatch.setattr(TP, "ACCOUNTS", _ALL_ACCOUNTS)          # [§148] 여러 계좌 예고 로직 자체를 시험(모의 종료와 무관하게)
     monkeypatch.setattr(TP, "HERE", str(tmp_path))
     monkeypatch.setattr(TP, "OUT_DIR", str(tmp_path / "db" / "trade_plan"))
     monkeypatch.setattr(TP, "LOG_DIR", str(tmp_path / "logs"))
@@ -224,6 +231,8 @@ def test_trade_plan_evening_message(tmp_path, monkeypatch):
 
 def test_trade_plan_preclose_two_messages(tmp_path, monkeypatch):
     import trade_plan as TP
+    monkeypatch.setattr(TP, "ACCOUNTS", _ALL_ACCOUNTS)
+    monkeypatch.setattr(TP, "ACCT_LABEL", {k: lab for k, lab, *_ in _ALL_ACCOUNTS})
     monkeypatch.setattr(TP, "HERE", str(tmp_path))
     monkeypatch.setattr(TP, "OUT_DIR", str(tmp_path / "db" / "trade_plan"))
     monkeypatch.setattr(TP, "LOG_DIR", str(tmp_path / "logs"))

@@ -120,8 +120,9 @@ def _blocked_accounts():
             return []
         with open(pp.RESULT_PATH, encoding="utf-8") as f:
             res = json.load(f)
+        import retired as _RT
         label = {"kiwoom": "키움 안C", "kis": "KIS 안D"}
-        return [label[k] for k in ("kiwoom", "kis")
+        return [label[k] for k in ("kiwoom", "kis") if not _RT.is_retired(k)
                 if res.get(k, {}).get("fatal")
                 or pp._is_fatal(k, res.get(k, {}).get("msg", ""))]
     except Exception:
@@ -132,6 +133,12 @@ def main():
     which = (sys.argv[1].lower() if len(sys.argv) > 1 else "both")
     print(f"=== 매매 사전 예열 {datetime.now():%Y-%m-%d %H:%M:%S} ({which}) ===")
     problems = []
+    import retired as _RT                    # [§148] 끝낸 모의계좌는 예열·탐침 안 함(둘 다 끝났으면 바로 종료)
+    live = [k for k in ("kiwoom", "kis") if not _RT.is_retired(k) and which in ("both", k)]
+    if not live:
+        print("[warmup] 모의계좌 자동매매를 그만둬(§148) 예열·장전 탐침할 계좌 없음 — 종료")
+        return
+    which = live[0] if len(live) == 1 else which
 
     if which in ("both", "kiwoom"):
         try:
@@ -156,7 +163,7 @@ def main():
     # 예열 성패와 무관하게 독립 실행 — 실패해도 매매에 영향 없음.
     try:
         import preopen_probe
-        preopen_probe.main()
+        preopen_probe.main()                 # 탐침도 끝낸 계좌는 건너뜀(preopen_probe 안에서)
     except Exception as e:
         print(f"[warmup] 장전 탐침 생략({type(e).__name__}: {e})")
 

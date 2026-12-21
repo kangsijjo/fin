@@ -62,6 +62,13 @@ except Exception:
     _HOLIDAYS = set()
 IS_TRADING_DAY = IS_WEEKDAY and TODAY_STR not in _HOLIDAYS
 
+# [§148 2026-12-21] 끝낸 모의계좌(retired.py) — 매매·잔고·계좌 거부·만료 점검에서 뺀다(신호 생성 점검은 그대로).
+try:
+    import retired as _retired
+    _RETIRED = set(_retired.RETIRED)
+except Exception:
+    _RETIRED = set()
+
 
 # ── 유틸 ──────────────────────────────────────────────────────────────────────
 def _after(hhmm: str) -> bool:
@@ -376,9 +383,14 @@ def _recent_trading_dates(days):
     주문 CSV 는 '주문이 있는 날'에만 생기므로 그것으로 달력을 잡으면 창이 실제보다
     길어져 둔감해진다. 트레이더 로그는 매 거래일 생성되므로 이쪽이 정확하다.
     """
-    logs = sorted(glob.glob(os.path.join(_HERE, "logs", "kiwoom_*.log")))[-days:]
-    return [os.path.basename(f)[7:15] for f in logs
-            if os.path.basename(f)[7:15].isdigit()]
+    # [§148] 키움 모의 트레이더가 멈춘 뒤에도 달력이 이어지게 본계좌 트레이더 로그(real_kiwoom_YYYYMMDD.log)도 함께 본다.
+    ds = set()
+    for f in glob.glob(os.path.join(_HERE, "logs", "kiwoom_*.log")) + glob.glob(os.path.join(_HERE, "logs", "real_kiwoom_*.log")):
+        b = os.path.basename(f)
+        d = b[7:15] if b.startswith("kiwoom_") else b[12:20]
+        if d.isdigit():
+            ds.add(d)
+    return sorted(ds)[-days:]
 
 
 def check_idle_buying(days=5):
@@ -393,7 +405,7 @@ def check_idle_buying(days=5):
     주문 CSV 는 주문이 있는 날에만 생기므로 그것만 세면 창이 실제보다 길어져 둔감해진다.
     """
     out = []
-    if not (IS_TRADING_DAY and _after("09:30")):
+    if not (IS_TRADING_DAY and _after("09:30")) or "kiwoom" in _RETIRED:   # [§148] 키움 모의 주문 기록 기준 점검
         return out
     try:
         # 최근 N 거래일(트레이더가 실제로 돈 날)
@@ -484,6 +496,8 @@ def check_account_blocked(days=3):
             pr = json.load(f)
         probed = str(pr.get("probed_at", ""))[:10].replace("-", "")
         for k in ("kiwoom", "kis"):
+            if k in _RETIRED:
+                continue                     # [§148] 끝낸 계좌
             sk = _since(k)
             if pr.get(k, {}).get("fatal") and not (sk and probed and probed < sk):
                 blocked[k] = (f"{k} 계좌가 주문을 거부 ({pr.get('probed_at','?')} 장전 탐침 실측) — "
@@ -501,7 +515,7 @@ def check_account_blocked(days=3):
     for label, acct, folder, pat in (("키움", "kiwoom", _KIWOOM_DIR, "orders_{d}.csv"),
                                      ("KIS", "kis", _KIWOOM_DIR, "kis_orders_{d}.csv"),
                                      ("본계좌", "real", os.path.join(_HERE, "db", "kiwoom_real"), "orders_{d}.csv")):
-        if acct in blocked:
+        if acct in blocked or acct in _RETIRED:
             continue
         since = _since(acct)
         ok_n, bad, unreadable = 0, [], False
@@ -547,6 +561,8 @@ def check_account_blocked(days=3):
                 b = os.path.basename(p)
                 hits.setdefault("kis" if b.startswith("kis_") else "kiwoom", []).append(b)
         for acct, fs in hits.items():
+            if acct in _RETIRED:
+                continue
             blocked[acct] = (f"주문 거부(계좌 단위) 로그 {len(fs)}건: {', '.join(fs[:3])} — "
                              f"모의투자 계좌 기간만료/재발급 확인 필요. 매수·매도·만기청산 전부 불가")
 
@@ -826,11 +842,13 @@ def check_trading():
     죽어도 못 잡았음. 키움 로그는 outputs\\logs\\kiwoom_YYYYMMDD.log."""
     out = []
     if IS_TRADING_DAY and _after("09:10"):
-        out.append(("trade_kis", "KIS 매매(09:01)", _ran_today("kis_trader_*.log"),
-                    "오늘 kis_trader 미실행"))
-        out.append(("trade_kiwoom", "키움 매매(09:03)", _ran_today(f"kiwoom_{TODAY_STR}.log"),
-                    "오늘 kiwoom_trader 미실행"))
-    if IS_TRADING_DAY and _after("15:35"):
+        if "kis" not in _RETIRED:                   # [§148] 끝낸 모의계좌는 실행 점검 안 함
+            out.append(("trade_kis", "KIS 매매(09:01)", _ran_today("kis_trader_*.log"),
+                        "오늘 kis_trader 미실행"))
+        if "kiwoom" not in _RETIRED:
+            out.append(("trade_kiwoom", "키움 매매(09:03)", _ran_today(f"kiwoom_{TODAY_STR}.log"),
+                        "오늘 kiwoom_trader 미실행"))
+    if IS_TRADING_DAY and _after("15:35") and "kiwoom" not in _RETIRED:
         # [2026-07-12] 로그 '파일 존재'는 09:03 매수 실행이 이미 만족시킴 — 15:21 매도
         # (만기+서킷브레이커, 키움의 유일한 청산 경로)가 죽어도 무경보이던 사각지대.
         # 오후 실행이 남기는 '오후 모드' 마커로 실행 여부를 직접 확인.
@@ -843,6 +861,7 @@ def check_trading():
         # [2026-07-17] KIS 만기매도 PM 트리거 감시 — KisTraderPM(15:21, daily-pm) 재등록
         # 확인 후 활성화(재등록 전에 넣으면 매일 오탐이라 보류했던 항목).
         # KIS 로그는 실행별 파일(kis_trader_YYYYMMDD_HHMM.log)이라 글롭 검색.
+    if IS_TRADING_DAY and _after("15:35") and "kis" not in _RETIRED:
         out.append(("trade_kis_pm", "KIS 만기매도(15:21)",
                     _any_log_contains_today("kis_trader_*.log", "[daily-pm] 완료"),
                     "오늘 15:21 만기매도(daily-pm) 완주 흔적 없음(미실행 또는 도중 크래시)"))
@@ -879,10 +898,12 @@ def check_snapshots():
     함께 갱신하므로 같은 시각 기준으로 점검(기존엔 KIS 만 감시)."""
     out = []
     if IS_TRADING_DAY and _after("15:45"):
-        out.append(("snap_kis", "KIS 잔고 스냅샷(15:40)", _snap_date("kis_snapshot.json") == TODAY_STR,
-                    f"오늘 미갱신(최신 {_snap_date('kis_snapshot.json') or '없음'})"))
-        out.append(("snap_kiwoom", "키움 잔고 스냅샷(15:40)", _snap_date("snapshot.json") == TODAY_STR,
-                    f"오늘 미갱신(최신 {_snap_date('snapshot.json') or '없음'})"))
+        if "kis" not in _RETIRED:                   # [§148]
+            out.append(("snap_kis", "KIS 잔고 스냅샷(15:40)", _snap_date("kis_snapshot.json") == TODAY_STR,
+                        f"오늘 미갱신(최신 {_snap_date('kis_snapshot.json') or '없음'})"))
+        if "kiwoom" not in _RETIRED:
+            out.append(("snap_kiwoom", "키움 잔고 스냅샷(15:40)", _snap_date("snapshot.json") == TODAY_STR,
+                        f"오늘 미갱신(최신 {_snap_date('snapshot.json') or '없음'})"))
     return out
 
 
@@ -1066,6 +1087,8 @@ def check_kis_account_expiry():
     키에 단계와 만료일이 들어 있어 같은 단계는 하루 한 번만 나간다(watchdog_state).
     상태 파일이 없으면 점검 자체를 생략 — 정지 스위치 판정 대상도 아니다.
     """
+    if "kis" in _RETIRED:                          # [§148] KIS 모의를 그만둬 만료 예고도 안 함
+        return []
     try:
         import kis_account as _KA
         hit = _KA.expiry_alert()

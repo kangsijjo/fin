@@ -20,6 +20,8 @@ def test_usage_includes_real_account_and_strength_version(tmp_path, monkeypatch)
     VC.save({p: {"min_score": None, "strength_version": "v2", "strategies": rows} for p in VC.PORTFOLIOS},
             now=datetime(2026, 10, 27, 10, 0))
     monkeypatch.setattr(RA, "get_mode", lambda: "dryrun")
+    import retired as RT
+    monkeypatch.setattr(RT, "RETIRED", {})                      # [§148] 사용처 계산 자체를 시험
     u = VC.strategy_usage("20261027")["star_high_500d_20"]
     assert [x["place"] for x in u] == ["kiwoom", "kiwoom_real", "ai", "strength"]
     assert VC.usage_text(u) == "키움 6칸 · 본계좌(드라이런) 6칸 · AI 가상매매 10칸 · 강도 가상매매(v2) 10칸"

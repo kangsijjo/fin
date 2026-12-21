@@ -150,6 +150,53 @@ def _is_local(req):
     return (req.remote_addr in _LOCAL_ADDRS) and not _via_proxy(req)
 
 
+# [§146 2026-12-21] 폰(Tailscale)에서 조작 허용 — 사용자 선택: 추가 비밀번호 없이, 로그인한 Tailscale 기기면 PC 와 똑같이.
+#   종전: 원격은 '보기만'(설정 저장·버튼 실행·본계좌 조작은 같은 PC 에서만).
+#   허용 조건(전부): ① Tailscale 주소(100.64.0.0/10 · fd7a:115c:a1e0::/48 — 내 tailnet 기기만 오는 대역)
+#   ② 대시보드 비밀번호로 로그인한 세션 ③ 프록시 헤더 없음(터널의 '가짜 주소' 차단) ④ CSRF 겹(커스텀 헤더 등)은 그대로.
+#   끄려면 .env 에 DASH_REMOTE_ACT=0. 폰에서 본계좌 돈이 움직이는 작업을 하면 텔레그램으로 알린다(내가 한 게 맞는지 확인용).
+import ipaddress as _ipaddress
+_TAILNET_NETS = (_ipaddress.ip_network("100.64.0.0/10"), _ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+
+
+def _is_tailnet(addr):
+    try:
+        ip = _ipaddress.ip_address(str(addr or "").split("%")[0])
+    except ValueError:
+        return False
+    return any(ip.version == n.version and ip in n for n in _TAILNET_NETS)
+
+
+def _remote_act_on():
+    return os.environ.get("DASH_REMOTE_ACT", "1").strip() != "0"
+
+
+def _pw_tag():
+    """지금 비밀번호의 짧은 지문(세션에 저장) — .env 의 DASH_PASSWORD 를 바꾸면 옛 로그인은 조작 불가(보기는 그대로)."""
+    import hashlib
+    return hashlib.sha256(("dash:" + DASH_PASSWORD).encode("utf-8")).hexdigest()[:16]
+
+
+def _can_act(req):
+    """조작(설정 저장·버튼 실행·본계좌) 허용 — 같은 PC, 또는 로그인한 Tailscale 기기(§146).
+    로그인 때의 비밀번호 지문이 지금 비밀번호와 같아야 한다(비밀번호를 바꾸면 기존 폰 로그인으로는 조작 못 함)."""
+    if _is_local(req):
+        return True
+    return (_remote_act_on() and bool(DASH_PASSWORD) and not _via_proxy(req)
+            and _is_tailnet(req.remote_addr) and session.get("ok") is True and session.get("pwh") == _pw_tag())
+
+
+def _remote_notice(req, what):
+    """§146 폰에서 본계좌 작업을 했을 때 텔레그램 한 줄(같은 PC 면 안 보냄). 실패해도 작업은 그대로."""
+    if _is_local(req):
+        return
+    try:
+        import notifier
+        notifier.safe_send(f"📱 폰(원격 {req.remote_addr})에서 본계좌 작업: {what} — 직접 하신 게 아니면 .env 의 DASH_PASSWORD 를 바꾸고 대시보드를 재시작하세요")
+    except Exception:
+        pass
+
+
 # 상태를 바꾸는 POST 가 '대시보드 페이지 자신'에서 왔는지 확인한다.
 _ACTION_HEADER = "X-Dashboard-Action"
 
@@ -236,6 +283,7 @@ def dash_login():
         # compare_digest — 맞는 글자 수에 따라 응답시간이 달라지지 않게 한다
         if _hmac.compare_digest(request.form.get("pw") or "", DASH_PASSWORD):
             session["ok"] = True
+            session["pwh"] = _pw_tag()          # [§146] 비밀번호를 바꾸면 폰의 '조작' 권한이 끊기게
             session.permanent = True
             _LOGIN_FAILS["n"] = 0
             return redirect("/")
@@ -2812,9 +2860,13 @@ def _security_headers(resp):
     return resp
 
 
+# [§148] 끝낸 모의계좌의 매매·잔고 작업 — 버튼은 없앴고, 직접 호출해도 막는다(신호 생성 kis_signal 은 그대로)
+_RETIRED_TASKS = {"kiwoom_buy", "kiwoom_sell", "kiwoom_status", "kis_daily", "kis_status", "kis_stopcheck"}
+
+
 @app.route("/api/run/<task>", methods=["POST", "OPTIONS"])
 def api_run(task):
-    """수동 실행 엔드포인트 — 로컬 접속만 허용."""
+    """수동 실행 엔드포인트 — 이 PC 또는 로그인한 Tailscale 기기(§146)."""
     if request.method == "OPTIONS":
         return "", 204
     # 타 사이트 페이지가 내 브라우저를 통해 보내는 요청 차단 — _same_origin_action 주석 참고.
@@ -2822,9 +2874,13 @@ def api_run(task):
         return jsonify({"ok": False,
                         "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
     # 프록시 경유면 remote_addr 을 믿을 수 없다 — _via_proxy 주석 참고.
-    # 원격에서 스케줄러 재시작/AI 파이프라인을 돌릴 수 있으면 안 된다.
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용(원격 실행 불가)"}), 403
+    # [§146] 원격은 로그인한 Tailscale 기기만(그 밖의 원격·터널 경유는 여전히 막음).
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
+    if task in _RETIRED_TASKS:                        # [§148] 끝낸 모의계좌의 매매·잔고 작업
+        return jsonify({"ok": False, "msg": "모의계좌(키움 안C·KIS 안D) 자동매매는 2026-12-21 에 그만뒀습니다(§148)"}), 410
+    if task.startswith("real"):                       # [§146] 폰에서 본계좌 버튼(매수·신호 재검증 등) → 텔레그램 한 줄
+        _remote_notice(request, f"버튼 {task}")
 
     # 스케줄러 재시작
     if task == "scheduler_restart":
@@ -3181,8 +3237,8 @@ def api_strategy_info():
 def api_pbt_check():
     if not _same_origin_action(request):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
     parsed, err = _pbt_parse(request)
     if err:
         return jsonify({"ok": False, "msg": err}), 400
@@ -3210,8 +3266,8 @@ def api_pbt_check():
 def api_pbt_run():
     if not _same_origin_action(request):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용(원격 실행 불가)"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
     parsed, err = _pbt_parse(request)
     if err:
         return jsonify({"ok": False, "msg": err}), 400
@@ -3414,8 +3470,8 @@ def _lc_from_request(b):
 def api_live_config_preview():
     if not _same_origin_action(request):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
     import live_config as LC
     try:
         new = _lc_from_request(request.get_json(silent=True))
@@ -3440,8 +3496,8 @@ def api_live_config_preview():
 def api_live_config_save():
     if not _same_origin_action(request):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용(원격 변경 불가)"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
     import live_config as LC
     b = request.get_json(silent=True) or {}
     if b.get("confirm") != 2:
@@ -3655,8 +3711,9 @@ def api_real():
 def _real_guard(req):
     if not _same_origin_action(req):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(req):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용(원격 변경 불가)"}), 403
+    if not _can_act(req):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
+    _remote_notice(req, req.path)
     return None
 
 
@@ -3809,8 +3866,8 @@ def _vc_effective_msg(eff):
 def api_virtual_config_preview():
     if not _same_origin_action(request):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
     import virtual_config as VC
     hold = {e["engine"]: e["holding"] for e in _lc_engine_list()}
     try:
@@ -3835,8 +3892,8 @@ def api_virtual_config_preview():
 def api_virtual_config_save():
     if not _same_origin_action(request):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용(원격 변경 불가)"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
     import virtual_config as VC
     b = request.get_json(silent=True) or {}
     if b.get("confirm") != 2:
@@ -4001,7 +4058,7 @@ def _sweep_advice(sw, engine, place, fam):
             "updated": E_.get("updated")}
 
 
-_PERF_PLACES = (("kiwoom", "키움 모의"), ("kis", "KIS 모의"), ("kiwoom_real", "본계좌"),
+_PERF_PLACES = (("kiwoom", "키움 모의(종료)"), ("kis", "KIS 모의(종료)"), ("kiwoom_real", "본계좌"),
                 ("ai", "AI 가상"), ("strength", "강도 가상"),
                 ("replay_v2", "재현·강도 v2"), ("replay_ai", "재현·개선 AI"))
 # [2026-12-08] 재현(universe_replay, 국내 전체)은 선정 방식별로 칸을 나눈다 — 강도 v2 순 / 개선 AI 순.
@@ -4404,8 +4461,8 @@ def api_pbt_collect_status():
 def api_pbt_collect():
     if not _same_origin_action(request):
         return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
-    if not _is_local(request):
-        return jsonify({"ok": False, "msg": "로컬에서만 허용(원격 실행 불가)"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
     import collect_aux as C
     b = request.get_json(silent=True) or {}
     kind, start, end = str(b.get("kind", "")), str(b.get("start", "")), str(b.get("end", ""))
@@ -4565,7 +4622,6 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
 <div class="tabs">
   <div class="tab active"  onclick="showTab('overview')">&#x1F4CA; &#xAC1C;&#xC694;</div>
   <div class="tab"         onclick="showTab('cheonok')">&#x1F4CC; &#xCC9C;&#xC5B5;&#xC774;</div>
-  <div class="tab"         onclick="showTab('mock')">&#x1F3E6; &#xBAA8;&#xC758;&#xACC4;&#xC88C;</div>
   <div class="tab"         onclick="showTab('real')">&#x1F4B0; &#xBCF8;&#xACC4;&#xC88C;</div>
   <div class="tab"         onclick="showTab('strength')">&#x1F4AA; &#xAC15;&#xB3C4;&#xB9E4;&#xB9E4;</div>
   <div class="tab"         onclick="showTab('cutmon')">&#x1F9EA; &#xC784;&#xACC4;&#xBAA8;&#xB2C8;&#xD130;</div>
@@ -4655,94 +4711,6 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
 </div>
 
 <!-- ===== 모의계좌 ===== -->
-<div id="tab-mock" class="tab-content">
-  <div class="section" id="lc-mock-sec">
-    <h2>🛠 모의매매 전략 설정 <span style="color:#8b949e;font-size:11px;font-weight:400">— 전략·슬롯·강도·손절·익절을 골라 다음 거래일부터 이 방식으로 매매 (두 번 확인)</span></h2>
-    <div id="lc-mock"><span style="color:#64748b;font-size:12px">불러오는 중…</span></div>
-  </div>
-  <!-- [2026-10-30 §83] 두 계좌 같은 순서: 잔고 → 슬롯 → 보유 포지션 (→ KIS 손절 모니터) → 매매내역 → 전략별 성과 -->
-  <!-- Kiwoom -->
-  <div style="margin:18px 0 6px;padding:6px 12px;border-left:4px solid #38bdf8;background:rgba(56,189,248,.06);color:#e2e8f0;font-weight:700;font-size:15px">🏦 키움 안C</div>
-  <div class="section">
-    <h2>키움 잔고</h2>
-    <div class="stats-row" id="mock-bal"></div>
-  </div>
-  <div class="section">
-    <h2>키움 슬롯</h2>
-    <div class="stats-row" id="mock-slots"></div>
-  </div>
-  <div class="section">
-    <h2>키움 보유 포지션</h2>
-    <table><thead><tr>
-      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th><th class="r">&#xC218;&#xB7C9;</th>
-      <th class="r">&#xD3C9;&#xADE0;&#xB2E8;&#xAC00;</th><th class="r">&#xD604;&#xC7AC;&#xAC00;</th><th class="r">&#xD3C9;&#xAC00;&#xAE08;&#xC561;</th><th class="r" title="수익금(손해금) − 매매비용(매수·매도 수수료 + 거래세)">손익(원·비용 차감)</th><th class="r">손익률</th><th class="r">진입일</th>
-    </tr></thead>
-    <tbody id="mock-pos"><tr><td colspan="10" style="color:#8b949e;text-align:center">&#xBCF4;&#xC720; &#xD3EC;&#xC9C0;&#xC158; &#xC5C6;&#xC74C;</td></tr></tbody>
-    </table>
-  </div>
-  <div class="section">
-    <h2>키움 매매내역 <span id="mock-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
-    <table><thead><tr>
-      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
-      <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
-    </tr></thead>
-    <tbody id="mock-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
-    </table>
-  </div>
-  <div class="section">
-    <h2>키움 전략별 성과 <span style="color:#8b949e;font-size:11px;font-weight:400">&mdash; 실현(청산·FIFO 추정) + 미실현(보유) 분리 · 표본 작아 건수 병기</span></h2>
-    <table><thead><tr>
-      <th>전략</th><th class="r">청산</th><th class="r">승률</th><th class="r">평균%</th><th class="r">실현손익</th><th class="r">보유</th><th class="r">미실현손익</th>
-    </tr></thead>
-    <tbody id="mock-stratperf"><tr><td colspan="7" style="color:#8b949e;text-align:center">데이터 없음</td></tr></tbody>
-    </table>
-  </div>
-  <!-- KIS -->
-  <div style="margin:18px 0 6px;padding:6px 12px;border-left:4px solid #38bdf8;background:rgba(56,189,248,.06);color:#e2e8f0;font-weight:700;font-size:15px">🏦 KIS 안D</div>
-  <div class="section">
-    <h2>KIS 잔고</h2>
-    <div class="stats-row" id="kis-bal"></div>
-  </div>
-  <div class="section">
-    <h2>KIS 슬롯</h2>
-    <div class="stats-row" id="kis-slots"></div>
-  </div>
-  <div class="section">
-    <h2>KIS 보유 포지션</h2>
-    <table><thead><tr>
-      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th><th class="r">&#xC218;&#xB7C9;</th>
-      <th class="r">&#xD3C9;&#xADE0;&#xB2E8;&#xAC00;</th><th class="r">&#xD604;&#xC7AC;&#xAC00;</th><th class="r">&#xD3C9;&#xAC00;&#xAE08;&#xC561;</th><th class="r" title="수익금(손해금) − 매매비용(매수·매도 수수료 + 거래세)">손익(원·비용 차감)</th><th class="r">손익률</th><th class="r">진입일</th>
-    </tr></thead>
-    <tbody id="kis-pos"><tr><td colspan="10" style="color:#8b949e;text-align:center">&#xBCF4;&#xC720; &#xD3EC;&#xC9C0;&#xC158; &#xC5C6;&#xC74C;</td></tr></tbody>
-    </table>
-  </div>
-  <div class="section">
-    <h2>KIS 손절 모니터 <span id="kis-stop-ts" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
-    <table><thead><tr>
-      <th>종목</th><th class="r">현재손익</th><th class="r">손절선</th><th class="r">여유(%p)</th><th>상태</th>
-    </tr></thead>
-    <tbody id="kis-stop-rows"><tr><td colspan="5" style="color:#8b949e;text-align:center">장중 15분마다 갱신 (보유 없음/장외)</td></tr></tbody>
-    </table>
-  </div>
-  <div class="section">
-    <h2>KIS 매매내역 <span id="kis-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
-    <table><thead><tr>
-      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
-      <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
-    </tr></thead>
-    <tbody id="kis-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
-    </table>
-  </div>
-  <div class="section">
-    <h2>KIS 전략별 성과 <span style="color:#8b949e;font-size:11px;font-weight:400">&mdash; 실현(청산·FIFO 추정) + 미실현(보유) 분리 · 표본 작아 건수 병기</span></h2>
-    <table><thead><tr>
-      <th>전략</th><th class="r">청산</th><th class="r">승률</th><th class="r">평균%</th><th class="r">실현손익</th><th class="r">보유</th><th class="r">미실현손익</th>
-    </tr></thead>
-    <tbody id="kis-stratperf"><tr><td colspan="7" style="color:#8b949e;text-align:center">데이터 없음</td></tr></tbody>
-    </table>
-  </div>
-</div>
-
 <!-- ===== 💰 본계좌 (2026-11-02 §96) — 실제 돈. 실주문은 아래 스위치를 사용자가 직접 켤 때만 ===== -->
 <div id="tab-real" class="tab-content">
   <div class="section">
@@ -4872,6 +4840,78 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     <tbody id="st-rows"><tr><td colspan="10" style="color:#8b949e;text-align:center">강도 기록 없음 &mdash; 다음 신호생성(18:30) 때 첫 데이터 누적</td></tr></tbody>
     </table>
   </div>
+  <!-- [§148 2026-12-21] 모의계좌(키움 안C · KIS 안D) 자동매매 종료 — 옛 '모의계좌' 탭 내용을 읽기 전용 기록으로 옮김 -->
+  <details class="section" id="mock-archive">
+    <summary style="cursor:pointer;font-size:15px;font-weight:700;color:#e2e8f0">🗄 지난 모의계좌 기록(종료 2026-12-21) <span style="color:#8b949e;font-size:11px;font-weight:400">— 키움 안C(모의투자 기간 만료)·KIS 안D 자동매매를 그만둠. 매매 내역·전략별 성과는 그대로 남겨 둔 읽기 전용 기록 · 눌러서 펼치기</span></summary>
+    <div style="color:#94a3b8;font-size:12px;margin:8px 0">이제 운영: 💰 본계좌 · 💪 강도매매 · 🤖 AI매매(위 가상매매). 모의계좌 매매·잔고 작업은 멈췄고(§148), 증권사 쪽 모의 보유 종목은 따로 정리되지 않은 채 남아 있을 수 있습니다.</div>
+
+
+  <!-- 두 계좌 같은 순서: 잔고 → 보유 포지션 → 매매내역 → 전략별 성과(§83, §148) -->
+  <!-- Kiwoom -->
+  <div style="margin:18px 0 6px;padding:6px 12px;border-left:4px solid #38bdf8;background:rgba(56,189,248,.06);color:#e2e8f0;font-weight:700;font-size:15px">🏦 키움 안C</div>
+  <div class="section">
+    <h2>키움 잔고 <span style="color:#8b949e;font-size:11px;font-weight:400">— 마지막으로 읽은 값</span></h2>
+    <div class="stats-row" id="mock-bal"></div>
+  </div>
+  <div class="section">
+    <h2>키움 보유 포지션(종료 시점)</h2>
+    <table><thead><tr>
+      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th><th class="r">&#xC218;&#xB7C9;</th>
+      <th class="r">&#xD3C9;&#xADE0;&#xB2E8;&#xAC00;</th><th class="r">&#xD604;&#xC7AC;&#xAC00;</th><th class="r">&#xD3C9;&#xAC00;&#xAE08;&#xC561;</th><th class="r" title="수익금(손해금) − 매매비용(매수·매도 수수료 + 거래세)">손익(원·비용 차감)</th><th class="r">손익률</th><th class="r">진입일</th>
+    </tr></thead>
+    <tbody id="mock-pos"><tr><td colspan="10" style="color:#8b949e;text-align:center">&#xBCF4;&#xC720; &#xD3EC;&#xC9C0;&#xC158; &#xC5C6;&#xC74C;</td></tr></tbody>
+    </table>
+  </div>
+  <div class="section">
+    <h2>키움 매매내역 <span id="mock-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
+    <table><thead><tr>
+      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
+      <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
+    </tr></thead>
+    <tbody id="mock-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
+    </table>
+  </div>
+  <div class="section">
+    <h2>키움 전략별 성과 <span style="color:#8b949e;font-size:11px;font-weight:400">&mdash; 실현(청산·FIFO 추정) + 미실현(보유) 분리 · 표본 작아 건수 병기</span></h2>
+    <table><thead><tr>
+      <th>전략</th><th class="r">청산</th><th class="r">승률</th><th class="r">평균%</th><th class="r">실현손익</th><th class="r">보유</th><th class="r">미실현손익</th>
+    </tr></thead>
+    <tbody id="mock-stratperf"><tr><td colspan="7" style="color:#8b949e;text-align:center">데이터 없음</td></tr></tbody>
+    </table>
+  </div>
+  <!-- KIS -->
+  <div style="margin:18px 0 6px;padding:6px 12px;border-left:4px solid #38bdf8;background:rgba(56,189,248,.06);color:#e2e8f0;font-weight:700;font-size:15px">🏦 KIS 안D</div>
+  <div class="section">
+    <h2>KIS 잔고 <span style="color:#8b949e;font-size:11px;font-weight:400">— 마지막으로 읽은 값</span></h2>
+    <div class="stats-row" id="kis-bal"></div>
+  </div>
+  <div class="section">
+    <h2>KIS 보유 포지션(종료 시점)</h2>
+    <table><thead><tr>
+      <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th><th class="r">&#xC218;&#xB7C9;</th>
+      <th class="r">&#xD3C9;&#xADE0;&#xB2E8;&#xAC00;</th><th class="r">&#xD604;&#xC7AC;&#xAC00;</th><th class="r">&#xD3C9;&#xAC00;&#xAE08;&#xC561;</th><th class="r" title="수익금(손해금) − 매매비용(매수·매도 수수료 + 거래세)">손익(원·비용 차감)</th><th class="r">손익률</th><th class="r">진입일</th>
+    </tr></thead>
+    <tbody id="kis-pos"><tr><td colspan="10" style="color:#8b949e;text-align:center">&#xBCF4;&#xC720; &#xD3EC;&#xC9C0;&#xC158; &#xC5C6;&#xC74C;</td></tr></tbody>
+    </table>
+  </div>
+  <div class="section">
+    <h2>KIS 매매내역 <span id="kis-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
+    <table><thead><tr>
+      <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
+      <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
+    </tr></thead>
+    <tbody id="kis-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
+    </table>
+  </div>
+  <div class="section">
+    <h2>KIS 전략별 성과 <span style="color:#8b949e;font-size:11px;font-weight:400">&mdash; 실현(청산·FIFO 추정) + 미실현(보유) 분리 · 표본 작아 건수 병기</span></h2>
+    <table><thead><tr>
+      <th>전략</th><th class="r">청산</th><th class="r">승률</th><th class="r">평균%</th><th class="r">실현손익</th><th class="r">보유</th><th class="r">미실현손익</th>
+    </tr></thead>
+    <tbody id="kis-stratperf"><tr><td colspan="7" style="color:#8b949e;text-align:center">데이터 없음</td></tr></tbody>
+    </table>
+  </div>
+  </details>
 </div>
 
 <!-- ===== 임계 모니터 (Phase 1, 모니터 전용) ===== -->
@@ -5205,12 +5245,6 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <span style="color:#8b949e;font-size:12px;min-width:72px">신호·매매</span>
         <button class="runbtn" data-sig="1" onclick="runTask('live_signal','키움 신호감지')">키움 신호</button>
         <button class="runbtn" data-sig="1" onclick="runTask('kis_signal','KIS 신호감지')">KIS 신호</button>
-        <button class="runbtn" onclick="runTask('kiwoom_buy','키움 매수')">키움 매수</button>
-        <button class="runbtn" onclick="runTask('kiwoom_sell','키움 매도')">키움 매도</button>
-        <button class="runbtn" onclick="runTask('kis_daily','KIS 매매(daily)')">KIS 매매</button>
-        <button class="runbtn" onclick="runTask('kis_stopcheck','KIS 손절체크')">KIS 손절체크</button>
-        <button class="runbtn" onclick="runTask('kiwoom_status','키움 잔고 새로고침',5000)">키움 잔고</button>
-        <button class="runbtn" onclick="runTask('kis_status','KIS 잔고 새로고침',5000)">KIS 잔고</button>
         <span style="color:#fca5a5;font-size:12px;margin-left:8px">본계좌</span>
         <button class="runbtn" style="border-color:#f59e0b;color:#fcd34d" title="[§132] 본계좌 신호 재검증(주문 없음) — 장중에 본계좌 전략 설정을 바꿨을 때 먼저 누르세요. ① 지금 본계좌 설정으로 오늘 신호(전 거래일 종가 기준)를 다시 만들고(이미 있는 신호는 그대로, 새 전략·빠진 신호만 추가 · 모의계좌 신호는 안 건드림) ② 지금 [본계좌 매수]를 누르면 살 종목·수량·금액을 계산해 텔레그램과 로그로 보여 줍니다(1~3분). 확인 뒤 [본계좌 매수]. 거래일 09:25~15:00" onclick="realRunTask('real_signal_check','본계좌 신호 재검증')">본계좌 신호 재검증</button>
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 지정가 = 전일 종가 +6호가(그보다 오른 종목은 미체결로 남음, §143). 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
@@ -5290,7 +5324,7 @@ function safe(v,fallback='-'){return (v===null||v===undefined||v==='')?fallback:
 function fmtB(n){const v=Number(n||0);if(v>=1e8)return (v/1e8).toFixed(1)+'억';if(v>=1e4)return (v/1e4).toFixed(0)+'만';return fmt(v)}
 
 function showTab(id){
-  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','mock','real','strength','cutmon','backtest','stratcurve','aimodel','datalogs'][i]===id));
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','real','strength','cutmon','backtest','stratcurve','aimodel','datalogs'][i]===id));
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.toggle('active',t.id==='tab-'+id));
   if(id==='backtest' && typeof pbtInit==='function') pbtInit();   // 기간 백테스트 테스트기(2026-10-18) — 처음 열 때 1회 로드
   if(id==='backtest' && typeof uniLoad==='function') uniLoad();   // [2026-12-07] 국내 전체 확장 검증 — 열 때마다 새로
@@ -5410,7 +5444,7 @@ function _chpRender(tr, eng, place){
 //   재현은 이미 받은 재현 결과에서. 5분마다 표를 다시 그려도 펼친 줄은 다시 펼친다(_sdRestore).
 const _sdOpen={};    // 상자 id -> Set(줄 키)
 const _sdCache={};   // 전략 -> {at, trades}
-const _SD_PLACE={kiwoom:'키움 모의',kis:'KIS 모의',kiwoom_real:'본계좌',ai:'AI 가상',strength:'강도 가상',
+const _SD_PLACE={kiwoom:'키움 모의(종료)',kis:'KIS 모의(종료)',kiwoom_real:'본계좌',ai:'AI 가상',strength:'강도 가상',
   replay:'재현',replay_v2:'재현·강도 v2',replay_ai:'재현·개선 AI',replay_ens:'재현·v2+AI 평균',replay_acct:'재현·계좌 설정'};   // 서버 _PERF_PLACES 와 같은 이름
 const _sdEsc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function _sdCell(box, key, eng, place, inner, style){

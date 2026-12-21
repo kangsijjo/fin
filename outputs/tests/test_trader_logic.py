@@ -2017,6 +2017,7 @@ def _wd_env(tmp_path, monkeypatch, dates, ledgers):
     monkeypatch.setattr(w, "_HERE", str(tmp_path))
     monkeypatch.setattr(w, "_LOGS", str(tmp_path / "logs"))
     monkeypatch.setattr(w, "_KIWOOM_DIR", str(tmp_path / "db" / "kiwoom"))
+    monkeypatch.setattr(w, "_RETIRED", set())         # [§148] 이 판정 로직 자체를 시험(모의계좌 종료와 무관하게)
     return w
 
 
@@ -2251,6 +2252,7 @@ def _acct_env(tmp_path, monkeypatch, dates, ledgers=None, probe=None):
     monkeypatch.setattr(w, "_HERE", str(tmp_path))
     monkeypatch.setattr(w, "_LOGS", str(tmp_path / "logs"))
     monkeypatch.setattr(w, "_KIWOOM_DIR", str(tmp_path / "db" / "kiwoom"))
+    monkeypatch.setattr(w, "_RETIRED", set())         # [§148] 이 판정 로직 자체를 시험(모의계좌 종료와 무관하게)
     return w
 
 

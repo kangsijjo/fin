@@ -37,11 +37,13 @@ def test_apply_net_pnl_keeps_broker_value_and_sums(dash):
 
 
 def test_mock_tab_same_order_for_both_accounts(dash):
+    """[§148] 모의계좌 탭 → 강도매매 탭 아래 '지난 모의계좌 기록(종료)' — 두 계좌 같은 순서(슬롯·손절 모니터는 뺌)."""
     html = dash.HTML
-    seg = html[html.index('<div id="tab-mock"'):html.index("<!-- ===== 강도매매 ===== -->")]
-    order = lambda acct: [seg.index(f"<h2>{acct} {t}") for t in ("잔고", "슬롯", "보유 포지션", "매매내역", "전략별 성과")]
+    seg = html[html.index('<details class="section" id="mock-archive">'):html.index("<!-- ===== 임계 모니터")]
+    order = lambda acct: [seg.index(f"<h2>{acct} {t}") for t in ("잔고", "보유 포지션", "매매내역", "전략별 성과")]
     for acct in ("키움", "KIS"):
         o = order(acct)
         assert o == sorted(o), acct
-    assert seg.index("<h2>KIS 보유 포지션") < seg.index("<h2>KIS 손절 모니터") < seg.index("<h2>KIS 매매내역")
-    assert seg.count("<div") == seg.count("</div>")
+    assert "손절 모니터" not in seg and "슬롯</h2>" not in seg
+    a = seg[:seg.index("</details>")]
+    assert a.count("<div") == a.count("</div>")

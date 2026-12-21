@@ -399,6 +399,11 @@ def main():
         print(f"[probe] 잔재 정리 완료 — {n}건 취소")
         return
 
+    import retired as _RT                    # [§148] 끝낸 모의계좌는 탐침 주문을 내지 않는다(둘 다 끝났으면 아무것도 안 함)
+    if all(_RT.is_retired(k) for k in ("kiwoom", "kis")):
+        print("[probe] 모의계좌 자동매매를 그만둬(§148) 장전 탐침 생략")
+        return
+
     # 매 실행 첫 순서로 지난 탐침의 잔재부터 회수한다(예수금 묶임 방지).
     try:
         cleanup_leftover_probe_orders(verbose=False)
@@ -459,6 +464,8 @@ def main():
     fatal = []
     for label, fn, canceller in (("kiwoom", probe_kiwoom, _cancel_kiwoom),
                                  ("kis", probe_kis, _cancel_kis)):
+        if _RT.is_retired(label):
+            continue                         # [§148] 끝낸 계좌
         if label not in targets:
             # 이번엔 찌르지 않는다 — 직전 실측을 그대로 승계(주문을 아끼는 것이 목적)
             keep = prev_res.get(label)

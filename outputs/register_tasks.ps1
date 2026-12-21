@@ -371,6 +371,16 @@ try {
         -Action $a21 -Trigger $t21 -Settings $s21 -Principal $principal -Force | Out-Null
     Write-Host "[OK] StockAI\KiwoomRealWatch (weekdays 09:05-15:35 every 5 min, read-only)" -ForegroundColor Green
 
+    # 22. Retired mock accounts (2026-12-21, system doc 148): Kiwoom mock (an-C) expired, KIS mock (an-D) stopped too.
+    #     Their trading / balance / stop-check / pre-open warmup tasks are removed. Signal tasks (LiveSignal 18:30,
+    #     KisSignal 18:31) stay: strength logs (AI data) and the strength/AI virtual books run inside them.
+    #     The traders also exit by themselves (retired.py), so a task left over does nothing.
+    Write-Host "[22/22] Removing retired mock-account tasks (system doc 148)..."
+    foreach ($t in @("KisTraderAM", "KisTraderPM", "KisBalance", "KisStopCheck", "KiwoomTraderAM", "KiwoomTraderPM", "PretradeWarmup")) {
+        Unregister-ScheduledTask -TaskName $t -TaskPath "\StockAI\" -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    Write-Host "[OK] removed: KisTraderAM/PM, KisBalance, KisStopCheck, KiwoomTraderAM/PM, PretradeWarmup" -ForegroundColor Green
+
     Write-Host ""
     Write-Host "=== Registered Tasks ===" -ForegroundColor Cyan
     Get-ScheduledTask -TaskPath "\StockAI\" | Format-Table TaskName, State -AutoSize

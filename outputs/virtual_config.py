@@ -348,7 +348,13 @@ def strategy_usage(today=None):
     import live_config as LC
     out = {}
     cfg = LC.load()
+    try:
+        import retired as _RT
+    except ImportError:
+        _RT = None
     for a, lab in (("kiwoom", "키움"), ("kis", "KIS")):
+        if _RT and _RT.is_retired(a):
+            continue                                 # [§148] 끝낸 모의계좌는 '쓰이는 곳'에서 뺀다
         A = cfg["accounts"][a]
         pool = A.get("slot_mode") == "pool"
         for s in A["strategies"]:

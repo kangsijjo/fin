@@ -87,6 +87,44 @@ def test_save_backup_history_and_exit_rules(cfgpath):
     assert LC.account("kiwoom")["stop"]["gc_20_60"] == -0.08, "두 번 바꿔도 옛 규칙 누적"
 
 
+def test_removed_strategy_keeps_its_own_account_exit_rules(cfgpath):
+    """[§133] 빠진 전략의 보유분 손절·익절은 '그 계좌에서 쓰던 값' — 같은 전략을 다른 계좌가 다른 값으로 써도 섞이지 않는다."""
+    import live_config as LC
+    real_rows = [{"engine": "gc_for3d", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 15},
+                 {"engine": "rsi_vol", "slots": 1, "exempt": False, "stop": None, "take": 12, "holding": 9}]
+    kis_rows = [{"engine": "gc_for3d", "slots": 10, "exempt": True, "stop": -26, "take": None, "holding": 15}]
+    kw = [{"engine": "star_high_500d_20", "slots": 10, "exempt": True, "stop": None, "take": None, "holding": 20}]
+    c = _cfg_with(kw, kis_rows)
+    c["accounts"]["kiwoom_real"] = {"min_strength": 5.0, "strategies": real_rows}
+    LC.save(c)
+    assert "gc_for3d" not in LC.account("kiwoom_real")["stop"]
+    c2 = _cfg_with(kw, kis_rows)                                      # 본계좌에서 gc_for3d 를 뺌(KIS 모의는 −26% 그대로)
+    c2["accounts"]["kiwoom_real"] = {"min_strength": 5.0, "strategies": real_rows[1:]}
+    LC.save(c2)
+    LC.save(_cfg_with(kw, kis_rows))                                  # 이후 다른 저장이 또 있어도(본계좌 칸은 저장값 유지)
+    R = LC.account("kiwoom_real")
+    assert "gc_for3d" not in R["stop"], "본계좌 보유분엔 KIS 모의의 −26% 가 걸리면 안 된다(본계좌는 손절 없음이었음)"
+    assert R["holding"]["gc_for3d"] == 15 and "gc_for3d" not in R["slots"]
+    assert LC.account("kis")["stop"]["gc_for3d"] == -0.26, "KIS 모의는 자기 값 그대로"
+    c3 = _cfg_with(kw, [])                                            # KIS 에서도 빼도
+    c3["accounts"]["kis"]["strategies"] = [{"engine": "for_high20_mkt", "slots": 10, "exempt": False, "stop": -10,
+                                            "take": None, "holding": 20}]
+    LC.save(c3)
+    assert LC.account("kis")["stop"]["gc_for3d"] == -0.26 and "gc_for3d" not in LC.account("kiwoom_real")["stop"]
+    cfg = json.loads(cfgpath.read_text(encoding="utf-8"))
+    assert cfg["exit_rules_by"]["kiwoom_real"]["gc_for3d"]["stop"] is None
+    assert cfg["exit_rules_by"]["kis"]["gc_for3d"]["stop"] == -26
+
+
+def test_mirror_real_account_records_mock_rules_as_its_own(cfgpath):
+    """[§133] 본계좌를 아직 저장 안 해 키움 모의를 따르는 중이면, 그 모의 규칙이 본계좌 보유분 규칙으로 남는다."""
+    import live_config as LC
+    LC.save(_cfg_with([{"engine": "gc_20_60", "slots": 10, "exempt": True, "stop": -8, "take": None, "holding": 15}]))
+    cfg = json.loads(cfgpath.read_text(encoding="utf-8"))
+    assert "kiwoom_real" not in cfg["accounts"], "본계좌 칸은 여전히 저장 안 함(모의 따라가기)"
+    assert cfg["exit_rules_by"]["kiwoom_real"]["gc_20_60"]["stop"] == -8
+
+
 def test_broken_config_falls_back_to_default(cfgpath):
     import live_config as LC
     cfgpath.write_text("{", encoding="utf-8")
@@ -281,7 +319,8 @@ def test_live_config_save_guards(dash, cfgpath, monkeypatch):
 def test_dashboard_has_config_panels_and_two_confirms():
     src = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
     # [2026-10-22 §68] 강도매매 탭은 AI·강도 가상매매 설정(vc-strength) — 모의계좌 설정은 모의계좌 탭에만
-    assert 'id="lc-mock"' in src and 'id="vc-strength"' in src and 'id="lc-strength"' not in src
+    # [§148] 모의계좌 탭·설정 칸은 없앴다(모의계좌 종료) — 본계좌 설정(lc-real)과 가상매매 설정(vc-strength)만
+    assert 'id="lc-mock"' not in src and 'id="lc-real"' in src and 'id="vc-strength"' in src and 'id="lc-strength"' not in src
     assert "confirm('[1/2]" in src and "confirm('[2/2]" in src and "{confirm:2}" in src
     assert "lcLoad(); }catch(e){}" in src and "vcLoad(); }catch(e){}" in src
     assert src.count("{confirm:2}") >= 2, "가상매매 설정도 두 번 확인"

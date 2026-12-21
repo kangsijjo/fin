@@ -185,7 +185,10 @@ def main():
     except Exception as e:
         parts.append(f"• 신호 집계 실패: {str(e)[:40]}")
 
+    import retired as _RT                    # [§148] 끝낸 모의계좌(안C·안D)는 하루 요약에서 뺀다
     for pre, lab in [("kis_orders", "KIS"), ("orders", "키움")]:
+        if _RT.is_retired("kis" if pre == "kis_orders" else "kiwoom"):
+            continue
         line = _today_fills(pre, lab)
         if line:
             parts.append(line)
@@ -194,7 +197,9 @@ def main():
 
     # ── KIS 모의 (총평가/예수금/평가손익/보유) ──
     ksnap = _read_json(os.path.join(BASE, "db", "kiwoom", "kis_snapshot.json"))
-    if ksnap:
+    if _RT.is_retired("kis"):
+        pass
+    elif ksnap:
         pos = ksnap.get("positions", []) or []
         names = ", ".join(str(x.get("name", x.get("code", "?"))) for x in pos[:5])
         teval = ksnap.get("total_eval")
@@ -210,7 +215,9 @@ def main():
 
     # ── 키움 모의 (예수금/보유) ──
     snap = _read_json(os.path.join(BASE, "db", "kiwoom", "snapshot.json"))
-    if snap:
+    if _RT.is_retired("kiwoom"):
+        pass
+    elif snap:
         pos = snap.get("positions", []) or []
         parts.append(f"• 키움: 예수금 {_won(snap.get('deposit', '?'))}원 / 보유 {len(pos)}종목")
     else:
@@ -219,7 +226,7 @@ def main():
 
     # ── 손절 모니터 (임박/도달) ──
     mon = _read_json(os.path.join(BASE, "db", "kiwoom", "kis_stop_monitor.json"))
-    if mon and mon.get("items"):
+    if mon and mon.get("items") and not _RT.is_retired("kis"):
         fired = [m for m in mon["items"] if m.get("room_pp", 99) <= 0]
         imm = [m for m in mon["items"] if 0 < m.get("room_pp", 99) <= 3]
         if fired or imm:

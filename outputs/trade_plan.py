@@ -35,6 +35,11 @@ ACCOUNTS = [
     ("kiwoom", "🧪 키움 모의(안C)", "kiwoom_trader.py", {}, os.path.join("db", "kiwoom")),
     ("kis", "🧪 KIS 모의(안D)", "kis_trader.py", {}, os.path.join("db", "kis")),
 ]
+try:                                         # [§148] 끝낸 모의계좌는 예고에서 뺀다
+    import retired as _RT
+    ACCOUNTS = [a for a in ACCOUNTS if not _RT.is_retired(a[0])]
+except ImportError:
+    pass
 PLAN_TIMEOUT = 240                         # 계좌당(잔고·시세 조회 + 강도 재확인)
 PREVIEW_TIMEOUT = 600
 EVENING_FROM = "1600"                      # 저녁 예고: 오늘 신호가 있어야 — 16:00 뒤만
@@ -88,8 +93,9 @@ def guard(kind, now=None):
     return ""
 
 
-def run_plans(kind, accounts=ACCOUNTS, runner=None):
+def run_plans(kind, accounts=None, runner=None):
     """계좌마다 plan 명령 실행 → {계좌키: plan dict}. runner(cmd, env) 는 테스트용."""
+    accounts = ACCOUNTS if accounts is None else accounts
     arg = "plan-next" if kind == "evening" else "plan-close"
     out = {}
     for key, label, script, extra, folder in accounts:
@@ -215,7 +221,7 @@ def preview_text(pv, top=8, now=None):
            "※ 외국인·기관 수급을 쓰는 전략은 장중엔 오늘 수급이 없어 거의 안 잡혀요."]
     for key in ("kiwoom_real", "kiwoom", "kis"):
         a = (pv.get("accounts") or {}).get(key)
-        if a is None:
+        if a is None or key not in ACCT_LABEL:      # [§148] 끝낸 모의계좌는 빼고
             continue
         lines = [ACCT_LABEL.get(key, key)]
         if a.get("error"):

@@ -1904,6 +1904,14 @@ def _wait_balance_settle(max_wait=20, interval=4):
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
 
+    try:                                     # [§148] KIS 모의(안D) 종료 — 아무것도 안 하고 끝
+        import retired as _RT
+        if _RT.is_retired("kis"):
+            print(f"[KIS 모의] {_RT.note('kis')} — 자동매매를 그만둔 계좌라 아무것도 하지 않음(§148)")
+            sys.exit(0)
+    except ImportError:
+        pass
+
     # 크래시 텔레그램(2026-07-17) — KIS 모의서버 장애(ReadTimeout/500)로 PM 만기매도가
     # '무경보 사망'한 실사례(15:21 ExitCode=1, 스케줄러 이력에만 남음). 어떤 미처리
     # 예외든 즉시 텔레그램으로 격상하고 원래 traceback/종료코드는 그대로 유지.
