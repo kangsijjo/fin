@@ -288,8 +288,10 @@ def _num(x):
         return 0
 
 
-def classify(rows, program_nos, program_sell_codes, ours, date):
+def classify(rows, program_nos, program_sell_codes, ours, date, day_over=False):
     """한 날짜의 주문체결내역 → 기록할 사건 목록.
+    day_over: 그날 장이 끝났으면 True — [§143] 이 프로그램 매수 지정가가 다 안 채워지고 장 마감으로 사라진 몫을
+              '매수 취소(미체결 만료)'로 기록(전일 종가+6호가 상한 때문에 생김). 사용자가 취소·정정한 주문은 그쪽 줄로 처리.
     program_nos: 이 프로그램이 낸 주문번호(앞 0 뺀 문자열) · program_sell_codes: 그날 프로그램이 판 종목(주문번호가 비었을 때 대비)
     ours: 자동매매 종목(원장 · 프로그램 매수 기록) — 직접만 산 종목의 매매는 기록하지 않는다."""
     by_no = {str(r.get("ord_no", "")).lstrip("0"): r for r in rows}
@@ -308,6 +310,13 @@ def classify(rows, program_nos, program_sell_codes, ours, date):
                         "name": str(r.get("stk_nm", "") or ""), "qty": _num(r.get("cnfm_qty") or r.get("ord_qty")),
                         "price": 0, "filled": _num(orig.get("cntr_qty")), "order_no": no, "orig_no": ori, "source": "auto",
                         "note": "키움 주문체결내역"})
+        elif (day_over and is_buy and not is_cancel and "정정" not in nm and no and no in program_nos
+              and _num(r.get("ord_qty")) > _num(r.get("cntr_qty"))
+              and not any(str(x.get("ori_ord", "")).lstrip("0") == no for x in rows)):
+            out.append({"kind": "buy_cancel", "date": date, "time": str(r.get("ord_tm", "") or "")[:8], "code": code,
+                        "name": str(r.get("stk_nm", "") or ""), "qty": _num(r.get("ord_qty")) - _num(r.get("cntr_qty")),
+                        "price": 0, "filled": _num(r.get("cntr_qty")), "order_no": no, "orig_no": no, "source": "auto",
+                        "note": "미체결 만료(지정가 상한 위에서 장 마감)"})
         elif (is_sell and not is_cancel and "정정" not in nm and _num(r.get("cntr_qty")) > 0 and no
               and no not in program_nos and code not in program_sell_codes and code in ours):
             out.append({"kind": "sell", "date": date, "time": str(r.get("ord_tm", "") or "")[:8], "code": code,

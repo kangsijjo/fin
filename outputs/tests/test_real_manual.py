@@ -252,3 +252,22 @@ def test_dashboard_manual_update_api(tmp_path, monkeypatch):
     assert c.post("/api/real/manual", json={"action": "update", "key": "x", "ev": {}}, headers=H, environ_base=L).status_code == 400
     src = srv.HTML
     assert "function rmEdit(" in src and "action:'update'" in src
+
+
+def test_classify_expired_program_buy_after_close():
+    """[§143] 전일 종가+6호가 지정가가 장 마감까지 다 안 채워진 몫 → 매수 취소(미체결 만료). 장중엔 아직 기록 안 함."""
+    rows = [{"ord_no": "0000700", "stk_cd": "381970", "stk_nm": "케이카", "io_tp_nm": "현금매수", "ord_qty": "344",
+             "cntr_qty": "0", "ord_tm": "090005"},
+            {"ord_no": "0000710", "stk_cd": "111111", "io_tp_nm": "현금매수", "ord_qty": "10", "cntr_qty": "4"},
+            {"ord_no": "0000720", "stk_cd": "222222", "io_tp_nm": "현금매수", "ord_qty": "10", "cntr_qty": "10"},
+            {"ord_no": "0000730", "stk_cd": "333333", "io_tp_nm": "현금매수", "ord_qty": "10", "cntr_qty": "0"}]   # 직접 낸 주문
+    prog = {"700", "710", "720"}
+    assert RM.classify(rows, prog, set(), set(), "20261221") == [], "장중(day_over=False)엔 기록 안 함"
+    ev = {e["code"]: e for e in RM.classify(rows, prog, set(), set(), "20261221", day_over=True)}
+    assert set(ev) == {"381970", "111111"}
+    assert ev["381970"]["kind"] == "buy_cancel" and ev["381970"]["qty"] == 344 and ev["381970"]["filled"] == 0
+    assert ev["381970"]["orig_no"] == "700" and "미체결 만료" in ev["381970"]["note"]
+    assert ev["111111"]["qty"] == 6 and ev["111111"]["filled"] == 4
+    rows.append({"ord_no": "0000740", "stk_cd": "381970", "io_tp_nm": "현금매수", "mdfy_cncl": "취소", "ori_ord": "0000700"})
+    ev = RM.classify(rows, prog, set(), set(), "20261221", day_over=True)
+    assert [e["order_no"] for e in ev if e["code"] == "381970"] == ["740"], "사용자가 취소했으면 취소 줄 하나만"

@@ -162,8 +162,8 @@ def account_block(d, kind):
             lines.append(f"   · {r.get('name')}({r.get('code')}) {r.get('qty', 0):,}주 — {r.get('why')}{_pct(r.get('pnl_pct'))}")
     buys = d.get("buys") or []
     if buys:
-        when = ("09:00 현재가+2% 지정가" if d.get("real") else "09:00~09:03 시장가") if kind == "evening" \
-            else "지금 [본계좌 매수]를 누르면 · 현재가+2% 지정가" if kind == "now" else "15:21 빈 칸 보조 매수"
+        when = ("09:00 지정가 · 전일 종가+6호가까지만" if d.get("real") else "09:00~09:03 시장가") if kind == "evening" \
+            else "지금 [본계좌 매수]를 누르면 · 지정가 · 전일 종가+6호가까지만" if kind == "now" else "15:21 빈 칸 보조 매수"
         tot = sum(float(b.get("amount") or 0) for b in buys)
         lines.append(f"  🟢 매수 {len(buys)}건 ({when}) · 합계 약 {_won(tot)}")
         for n, b in enumerate(buys, 1):

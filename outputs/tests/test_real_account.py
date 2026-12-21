@@ -3,7 +3,7 @@
 
   · 기본은 드라이런: 주문·원장 변경 없이 '냈을 주문'만 기록. 실주문은 모드 live(사람이 켬)일 때만
   · 사용자가 직접 산 종목은 절대 안 건드림: 칸 계산·만기·손절·서킷브레이커·익절 모두 프로그램 몫(원장 수량)만
-  · 매수는 현재가 +2% 지정가(호가 올림, 상한가 이하), 주문가능금액은 100% 현금 기준, 미수금 있으면 매수 중단
+  · 매수는 지정가 = 전일 종가 +6호가(§143, 상한가 이하), 주문가능금액은 100% 현금 기준, 미수금 있으면 매수 중단
   · 전송 직전 기록(inflight) — 로그를 못 쓰고 죽어도 재시도가 같은 종목을 또 주문하지 않음
   · 일일 손실 한도 → 신규 매수 정지(매도는 계속), '그날만'은 다음 거래일 자동 해제
   · 모의 프로필은 그대로(회귀 없음)
@@ -72,7 +72,8 @@ class FakeApi:
         class Info:
             def basic_stock_information_request_ka10001(self, stock_code, **kw):
                 q = outer.quotes.get(stock_code)
-                return ({"cur_prc": f"+{q[0]}", "upl_pric": str(q[1]), "return_code": 0} if q
+                return ({"cur_prc": f"+{q[0]}", "upl_pric": str(q[1]), "return_code": 0,
+                         **({"base_pric": str(q[2])} if len(q) > 2 else {})} if q
                         else {"return_code": 1, "return_msg": "조회 실패"})
 
         self.acct, self.order, self.info = Acct(), Order(), Info()
@@ -113,8 +114,11 @@ def test_tick_ceil_and_limit_price():
     import kiwoom_trader as kt
     assert kt._tick_ceil(1999.2) == 2000 and kt._tick_ceil(4996) == 5000 and kt._tick_ceil(10001) == 10010
     assert kt._tick_ceil(52_340) == 52_400 and kt._tick_ceil(10_000) == 10_000
-    assert kt._real_limit_price(10_000) == 10_200, "현재가 +2% 를 호가 단위로 올림"
-    assert kt._real_limit_price(10_000, upper=10_100) == 10_100, "상한가를 넘지 않는다"
+    assert kt._real_limit_price(10_000) == 10_060, "[§143] 전일 종가 +6호가"
+    assert kt._real_limit_price(10_000, upper=10_030) == 10_030, "상한가를 넘지 않는다"
+    assert kt._real_limit_price(4_605) == 4_635, "12-21 케이카: 4,605 + 6×5원"
+    assert kt._ticks_up(4_990, 6) == 5_040 and kt._ticks_up(1_998, 6) == 2_020, "가격대 경계를 넘으면 위 호가 단위"
+    assert kt._ticks_up(4_993, 0) == 4_995, "호가 단위가 아닌 값은 먼저 올림"
 
 
 def test_day_pnl_and_loss_limit():
@@ -185,7 +189,7 @@ def test_dryrun_buy_sends_nothing(real_kt):
     assert not list(d.glob("orders_*.csv")) and not (d / "kiwoom_positions.csv").exists(), "주문로그·원장 변경 없음"
     dr = pd.read_csv(d / f"dryrun_{TODAY}.csv", dtype={"code": str})
     assert set(dr["code"]) == {"111111", "222222"} and set(dr["side"]) == {"buy"}
-    assert int(dr[dr["code"] == "111111"]["price"].iloc[0]) == 10_200, "현재가 +2% 지정가로 계산"
+    assert int(dr[dr["code"] == "111111"]["price"].iloc[0]) == 10_060, "[§143] 전일 종가(신호 종가 10,000) +6호가로 계산"
 
 
 def test_live_buy_uses_limit_order_cash_budget_and_records_qty(real_kt):
@@ -197,9 +201,9 @@ def test_live_buy_uses_limit_order_cash_budget_and_records_qty(real_kt):
     kt.cmd_buy()
     assert len(api.orders) == 1
     side, kw = api.orders[0]
-    assert side == "buy" and kw["trde_tp"] == kt.ORDER_TYPE_LIMIT and kw["ord_uv"] == "10200", "지정가(시장가 아님)"
+    assert side == "buy" and kw["trde_tp"] == kt.ORDER_TYPE_LIMIT and kw["ord_uv"] == "10060", "지정가(시장가 아님)"
     budget = 10_000_000 / 10                                  # 빈 칸 10개 균등
-    assert int(kw["ord_qty"]) == int(budget * kt.REAL_BUDGET_PAD // 10_200), "수량은 지정가·100% 현금 기준"
+    assert int(kw["ord_qty"]) == int(budget * kt.REAL_BUDGET_PAD // 10_060), "수량은 지정가·100% 현금 기준"
     led = kt.load_kiwoom_positions()
     assert led["111111"]["qty"] == int(kw["ord_qty"]), "본계좌 원장엔 프로그램이 산 수량"
     infl = pd.read_csv(tmp / "db" / "kiwoom_real" / f"inflight_{TODAY}.csv", dtype={"code": str})
@@ -230,12 +234,12 @@ def test_strategy_cap_limits_only_that_strategy(real_kt, monkeypatch):
     kt._API_BUNDLE = api
     kt.cmd_buy()                                              # 드라이런
     dr = pd.read_csv(tmp / "db" / "kiwoom_real" / f"dryrun_{TODAY}.csv", dtype={"code": str}).set_index("code")
-    q1 = int(600_000 / 5 * kt.REAL_BUDGET_PAD // 10_200)       # 남은 60만 ÷ 이 전략 남은 칸 5
+    q1 = int(600_000 / 5 * kt.REAL_BUDGET_PAD // 10_060)       # 남은 60만 ÷ 이 전략 남은 칸 5
     assert int(dr.loc["111111", "qty"]) == q1
-    spent = q1 * 10_200
-    assert int(dr.loc["222222", "qty"]) == int((600_000 - spent) / 4 * kt.REAL_BUDGET_PAD // 10_200)
+    spent = q1 * 10_060
+    assert int(dr.loc["222222", "qty"]) == int((600_000 - spent) / 4 * kt.REAL_BUDGET_PAD // 10_060)
     assert int(dr.loc["333333", "qty"]) > 5 * q1, "상한 없는 전략은 주문가능금액 ÷ 남은 빈 칸(균등) 그대로"
-    assert sum(int(dr.loc[c, "qty"]) * 10_200 for c in ("111111", "222222")) + 400_000 <= 1_000_000
+    assert sum(int(dr.loc[c, "qty"]) * 10_060 for c in ("111111", "222222")) + 400_000 <= 1_000_000
 
 
 def test_strategy_cap_reached_skips(real_kt, monkeypatch):
@@ -763,3 +767,18 @@ def test_slot_full_excludes_weak_and_held():
     assert ("000003" in codes) == exempt, "강도 미달은 칸이 비어도 안 샀을 종목(면제 전략만 예외)"
     assert "000001" in codes
     assert kt._slot_full_list(sigs, strength, set(), handled={"000001", "000003"})[0]["code"] == "000002"
+
+
+def test_buy_limit_uses_prev_close_not_current(real_kt):
+    """[§143] 지정가 = 기준가(전일 종가) +6호가 — 현재가가 높게 시작해도 전일 종가 기준(12-21 케이카: 4,605 → 4,635, 예전엔 4,680)."""
+    kt, RA, tmp = real_kt
+    kt.MODE, kt.DRY = "live", False
+    _signals(tmp, [("381970", "high_500d_filt", 4_500)])            # 신호 종가와 달라도 기준가가 우선
+    api = FakeApi(deposit=2_000_000, quotes={"381970": (4_700, 5_980, 4_605)})
+    kt._API_BUNDLE = api
+    kt.cmd_buy()
+    side, kw = api.orders[0]
+    assert side == "buy" and kw["ord_uv"] == "4635", kw
+    assert int(kw["ord_qty"]) == int(2_000_000 / 3 * kt.REAL_BUDGET_PAD // 4_635) or int(kw["ord_qty"]) * 4_635 <= 2_000_000
+    o = pd.read_csv(tmp / "db" / "kiwoom_real" / f"orders_{TODAY}.csv", dtype=str)
+    assert "전일 종가 4,605 +6호가" in o.iloc[0]["msg"] and "체결 안 됨" in o.iloc[0]["msg"], "현재가가 더 높으면 문구로 알림"

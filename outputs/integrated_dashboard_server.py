@@ -3251,7 +3251,41 @@ def api_live_config():
                     "slots_total": LC.SLOTS_TOTAL, "max_strategies": LC.MAX_STRATEGIES, "history": hist,
                     "loss_actions": LC.LOSS_ACTIONS, "loss_limit_range": list(LC.LOSS_LIMIT_RANGE),   # [§96]
                     **_ai_model_engines(),                                                             # [§96.7]
-                    **_exit_reco()})                                                                   # [§118]
+                    **_exit_reco(),                                                                    # [§118]
+                    "combo_reco": _combo_reco()})                                                      # [§142]
+
+
+def _combo_reco():
+    """[§142] 합친 계좌 촘촘 탐색(본계좌, db/combo_exit_reco.json + 그 원본 결과) → 전략 위 마우스 설명용 요약.
+    {made, slots, years, combined:{cur, final, wf_wins, wf_pick, wf_cur}, rules:{engine: {status, cur, cur_stats, best, best_stats, wins, top, live}}}"""
+    try:
+        with open(BASE / "db" / "combo_exit_reco.json", encoding="utf-8") as f:
+            reco = json.load(f)
+    except Exception:
+        return {}
+    out = {"made": reco.get("made"), "slots": reco.get("slots"), "rules": {}, "combined": {}, "years": []}
+    full = {}
+    try:
+        with open(BASE / "results" / str(reco.get("source") or ""), encoding="utf-8") as f:
+            full = json.load(f)
+    except Exception:
+        pass
+    rows = {r.get("engine"): r for r in full.get("rows") or []}
+    for eng, rule in (reco.get("rules") or {}).items():
+        r = rows.get(eng) or {}
+        cs, bs = r.get("cur_stats") or {}, r.get("best_stats") or {}
+        out["rules"][eng] = {
+            "status": rule.get("status"), "wins": rule.get("wins"), "live": rule.get("live"),
+            "best": [rule.get("holding"), rule.get("stop"), rule.get("take")], "cur": r.get("cur"),
+            "cur_stats": {k: cs.get(k) for k in ("cagr", "mdd", "n_year")} if cs else None,
+            "best_stats": {k: bs.get(k) for k in ("cagr", "mdd", "n_year")} if bs else None,
+            "top": [t.get("key") for t in (r.get("top") or [])[:3]]}
+    c = full.get("combined") or {}
+    out["combined"] = {"cur": (c.get("cur") or {}).get("cagr"), "final": (c.get("final") or {}).get("cagr"),
+                       "cur_mdd": (c.get("cur") or {}).get("mdd"), "final_mdd": (c.get("final") or {}).get("mdd"),
+                       "wf_wins": c.get("wf_wins"), "wf_pick": c.get("wf_pick"), "wf_cur": c.get("wf_cur")}
+    out["years"] = full.get("years") or []
+    return out
 
 
 def _exit_reco():
@@ -5104,7 +5138,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" onclick="runTask('kis_status','KIS 잔고 새로고침',5000)">KIS 잔고</button>
         <span style="color:#fca5a5;font-size:12px;margin-left:8px">본계좌</span>
         <button class="runbtn" style="border-color:#f59e0b;color:#fcd34d" title="[§132] 본계좌 신호 재검증(주문 없음) — 장중에 본계좌 전략 설정을 바꿨을 때 먼저 누르세요. ① 지금 본계좌 설정으로 오늘 신호(전 거래일 종가 기준)를 다시 만들고(이미 있는 신호는 그대로, 새 전략·빠진 신호만 추가 · 모의계좌 신호는 안 건드림) ② 지금 [본계좌 매수]를 누르면 살 종목·수량·금액을 계산해 텔레그램과 로그로 보여 줍니다(1~3분). 확인 뒤 [본계좌 매수]. 거래일 09:25~15:00" onclick="realRunTask('real_signal_check','본계좌 신호 재검증')">본계좌 신호 재검증</button>
-        <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 현재가 +2% 지정가. 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
+        <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 지정가 = 전일 종가 +6호가(그보다 오른 종목은 미체결로 남음, §143). 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매도 — 15:21 자동 매도가 실패했을 때. 만기·손절·급락 대상만 시장가(오늘 판 종목은 다시 안 팜, 프로그램이 산 종목만). 거래일 09:25~15:00 에만. 모드가 실주문이면 실제 돈" onclick="realRunTask('real_sell','본계좌 매도')">본계좌 매도</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="본계좌 잔고 조회(주문 없음) — 본계좌 탭 [본계좌 잔고 조회]와 같음" onclick="realRunTask('real_status','본계좌 잔고',5000)">본계좌 잔고</button>
         <button class="runbtn" style="border-color:#38bdf8" title="[§110] 내일 아침 매매 예고 → 텔레그램(주문 없음) — 본계좌·키움 모의·KIS 모의 각자 지금 잔고·빈 칸·점수 순으로 내일 09:00 에 살 종목(+KIS 09:01 손절 매도). 평소엔 거래일 19:00 자동 · 16:00 뒤에만" onclick="runTask('trade_plan_evening','내일 매매 예고')">내일 매매 예고</button>
@@ -6786,7 +6820,7 @@ async function realRunTask(task, label, reloadMs){
     const what=task==='real_signal_check'
       ?'· 주문은 내지 않습니다\\n· 지금 본계좌 설정으로 오늘 신호를 다시 만들고(새 전략·빠진 신호만 추가)\\n· 지금 [본계좌 매수]를 누르면 살 종목을 계산해 텔레그램·로그로 보여 줍니다(1~3분)\\n· 확인 뒤 [본계좌 매수]를 누르세요'
       :task==='real_buy'
-      ?'· 오늘 신호 중 아직 안 산 종목만 삽니다(오늘 이미 산 종목은 다시 안 삼)\\n· 금액 = 주문가능 현금 ÷ 남은 빈 칸, 현재가 +2% 지정가\\n· 지금 가격으로 사므로 09:00 매수 가격과 다를 수 있음\\n· 매수 전 일일 손실 한도 점검'
+      ?'· 오늘 신호 중 아직 안 산 종목만 삽니다(오늘 이미 산 종목은 다시 안 삼)\\n· 금액 = 주문가능 현금 ÷ 남은 빈 칸, 지정가 = 전일 종가 +6호가\\n· 지금 가격이 그보다 높으면 체결 안 되고 미체결로 남음(내려오면 체결, 장 마감 때 자동 취소)\\n· 매수 전 일일 손실 한도 점검'
       :'· 만기·손절·급락 대상만 시장가로 팝니다(프로그램이 산 종목만, 오늘 판 종목은 다시 안 팜)';
     const head=mode==='live'?'⚠ 본계좌 [실주문 중] — 실제 돈으로 주문합니다.':(mode==='dryrun'?'본계좌 [드라이런] — 주문은 안 내고 냈을 주문만 기록합니다.':'본계좌 모드를 읽지 못했습니다(주문은 모드대로).');
     if(!window.confirm(head+'\\n\\n['+label+']\\n'+what+'\\n\\n계속할까요?')) { if(el) el.innerHTML=`<span style="color:#94a3b8">[${label}] 취소함</span>`; return; }
@@ -7126,7 +7160,8 @@ function lcRender(){
         <td style="white-space:nowrap">${i+1}
           <button class="runbtn" style="padding:0 6px" title="위로(먼저 슬롯을 채움)" onclick="lcMove('${a}',${i},-1)">▲</button>
           <button class="runbtn" style="padding:0 6px" title="아래로" onclick="lcMove('${a}',${i},1)">▼</button></td>
-        <td><select style="${inp};max-width:330px" onchange="lcSet('${a}',${i},'engine',this.value)">${opts(s.engine)}</select>
+        <td><select style="${inp};max-width:330px"${_R&&_lcComboTip(s,e)?` title="${_lcEsc(_lcComboTip(s,e))}"`:''} onchange="lcSet('${a}',${i},'engine',this.value)">${opts(s.engine)}</select>
+          ${_R?_lcComboBadge(s,e):''}
           ${e.note?`<div style="color:#fbbf24;font-size:11px;max-width:340px">⚠ ${_lcEsc(e.note)}</div>`:''}
           ${sv==='v2'?((L.v2_models||{})[s.engine]?`<div style="color:#64748b;font-size:11px">v2 모델: ${_lcEsc(L.v2_models[s.engine].trained)} · 학습 ${L.v2_models[s.engine].n}건 · 지표 ${L.v2_models[s.engine].n_ic}개</div>`
             :'<div style="color:#fbbf24;font-size:11px">v2 모델 없음 — 저장하면 학습(1~3분), 그 전엔 v1 점수로 대체</div>'):''}
@@ -7210,6 +7245,35 @@ function lcRender(){
   ovRefresh(); recoRefresh();
 }
 function _lcMsg(h){ _LC_BOX.concat(['lc-real']).forEach(id=>setHtml('lc-msg-'+id,h)); }
+// [§142] 본계좌 — 전략 위에 마우스: 합친 계좌 촘촘 탐색(보유 5~25일 × 손절·익절 1% 간격)의 최적 값 · 지금 값 비교
+function _lcComboRule(s,e){
+  const C=(_lc&&_lc.combo_reco)||{}, R=C.rules||{};
+  return R[s.engine]||Object.values(R).find(r=>r.live&&r.live===(e.live||s.engine))||null;
+}
+function _lcComboTip(s,e){
+  const R=_lcComboRule(s,e); if(!R) return '';
+  const C=_lc.combo_reco||{}, X=C.combined||{}, NL=String.fromCharCode(10);
+  const pc=v=>v==null?'없음':((v>0?'+':'')+v+'%'), k3=k=>k?`보유 ${k[0]}일 · 손절 ${pc(k[1])} · 익절 ${pc(k[2])}`:'-';
+  const st=S=>S?`연복리 ${pc(S.cagr)} · MDD ${pc(S.mdd)} · 한 해 ${S.n_year}건`:'-';
+  const now=[s.holding,s.stop==null?null:s.stop,s.take==null?null:s.take];
+  const same=R.best&&String(R.best)===String(now), diff=R.cur&&String(R.cur)!==String(now);
+  const L=[`🧺 합친 계좌 촘촘 탐색 — ${s.engine} (${C.made||''} · ${C.slots||''}칸 · ${(C.years||[])[0]||''}~${(C.years||[]).slice(-1)[0]||''})`,
+    `최적: ${k3(R.best)}${same?'  ← 지금 설정과 같음':''}`,
+    `  ${st(R.best_stats)}`,
+    `탐색 때 설정: ${k3(R.cur)}${diff?'  (지금 칸 값과 다름 — 탐색 뒤 바뀜)':''}`,
+    `  ${st(R.cur_stats)}`,
+    `판정: ${R.status||'-'} · 그 해 이전만 보고 골랐을 때 지금 설정을 이긴 해 ${R.wins||'-'} (5년 중 3년 이상이면 권장)`];
+  if((R.top||[]).length>1) L.push('최적 근처 상위: '+R.top.map(k=>`${k[0]}일·${pc(k[1])}·${pc(k[2])}`).join(' / '));
+  if(X.cur!=null) L.push(`계좌 전체(권장 전략만 바꿈): 연복리 ${pc(X.cur)} → ${pc(X.final)}, MDD ${pc(X.cur_mdd)} → ${pc(X.final_mdd)}`
+    +(X.wf_wins?` · 미리 골랐다면 ${X.wf_wins}년 이김(누적 ${pc(X.wf_pick)} vs 지금 ${pc(X.wf_cur)})`:''));
+  L.push('※ 최적 값은 지난 데이터에 맞춘 값이라 앞으로 그만큼 나온다는 보장은 없음 — 판정과 「미리 골랐다면」을 함께 보세요');
+  return L.join(NL);
+}
+function _lcComboBadge(s,e){
+  const R=_lcComboRule(s,e); if(!R||!R.best) return '';
+  const pc=v=>v==null?'없음':((v>0?'+':'')+v+'%'), ok=R.status==='권장';
+  return `<div style="font-size:11px;margin-top:2px;color:${ok?'#c4b5fd':'#94a3b8'};cursor:help" title="${_lcEsc(_lcComboTip(s,e))}">🧺 촘촘 탐색 최적 ${R.best[0]}일·${pc(R.best[1])}·${pc(R.best[2])} <span style="color:${ok?'#34d399':'#fbbf24'}">${_lcEsc(R.status||'')} ${_lcEsc(R.wins||'')}</span> <span style="color:#64748b">(마우스를 올리면 자세히)</span></div>`;
+}
 // [§118] 본계좌 — 고른 전략의 보유일·손절·익절 추천 요약(db/exit_reco.json, 토요일 13:00 전 전략 탐색)
 function _lcRecoHtml(a,i,s,e){
   const R=((_lc&&_lc.exit_reco)||{})[e.live||s.engine];
@@ -7374,7 +7438,7 @@ function realRender(){
     ${halt}${ks}${wMir}${wFb}${wRun}
     <details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;color:#94a3b8">모드 변경 기록 · 동작 방식</summary>
       <div style="font-size:12px;color:#cbd5e1;margin-top:4px;line-height:1.7">${hist||'<span style="color:#64748b">아직 없음</span>'}
-      <div style="margin-top:6px;color:#94a3b8">· 매수: 평일 09:00 — 현재가 +2% 지정가(그 안에선 즉시 체결, 미수 없음) · 주문가능금액(100% 현금 기준)을 남은 빈 칸 수로 나눠 균등
+      <div style="margin-top:6px;color:#94a3b8">· 매수: 평일 09:00 — 지정가 = 전일 종가 +6호가(그 아래면 즉시 체결, 시가가 그 위면 미체결로 남았다가 마감 때 취소 · 미수 없음, §143) · 주문가능금액(100% 현금 기준)을 남은 빈 칸 수로 나눠 균등
       <br>· 매도: 15:21 만기·손절·서킷브레이커(마감 동시호가 시장가) · 익절은 매일 아침 지정가 — 프로그램이 산 수량만
       <br>· 직접 산 종목: 칸·매도·손절 계산에서 빠지고, 이미 가진 종목은 새로 사지 않음
       <br>· 일일 손실 한도: 09:00·15:21 에 프로그램 몫의 오늘 손익(전일 종가 대비)을 보고 넘으면 신규 매수 정지(매도는 계속)
@@ -7444,7 +7508,7 @@ async function realSetMode(mode){
     if(!confirm('[1/2] 🔴 키움 본계좌 실주문을 켭니다.\\n\\n다음 매매 시각(평일 09:00 매수 · 15:21 매도)부터 실제 돈으로 주문합니다.'
       +'\\n· 전략: '+(C.strategies||[]).join(', ')+(C.mirror?' (본계좌 설정 저장 전 — 안C 설정을 따름)':'')
       +'\\n· 매매 방식(전략별): '+_realScoreTxt(C)
-      +'\\n· 최대 보유: '+(C.max_hold||'기본')+'종목 — 주문가능금액(100% 현금)을 남은 빈 칸 수로 나눠 매수(현재가 +2% 지정가)'
+      +'\\n· 최대 보유: '+(C.max_hold||'기본')+'종목 — 주문가능금액(100% 현금)을 남은 빈 칸 수로 나눠 매수(지정가 = 전일 종가 +6호가)'
       +(Object.keys(C.cap||{}).length?'\\n· 전략 총액 상한: '+Object.entries(C.cap).map(([k,v])=>k+' '+fmt(v)+'원').join(', ')+' (나머지 전략은 균등)':'')
       +'\\n· 일일 손실 한도: '+lim
       +'\\n· 직접 산 종목은 건드리지 않음 · 계좌의 주문가능 현금 전부가 매수 예산'

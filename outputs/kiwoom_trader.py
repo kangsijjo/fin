@@ -34,7 +34,7 @@
 💰 본계좌 프로필(2026-11-02 §96): KIWOOM_PROFILE=real (run_kiwoom_real.bat) — 같은 로직을 실서버 키·db/kiwoom_real·
    본계좌 전용 설정으로 돌린다. 실제 주문은 모드 'live'(사용자가 대시보드에서 두 번 확인해 켬)일 때만, 기본은 드라이런.
    본계좌엔 사용자가 직접 산 종목이 있을 수 있어 프로그램 원장(수량 포함)에 있는 몫만 사고판다.
-   매수는 시장가 대신 '현재가 +2% 지정가'(즉시 체결, 미수·상한가 기준 증거금 없음), 주문가능금액은 100% 현금 기준.
+   매수는 시장가 대신 지정가 — [§143] 전일 종가 + 6호가(그 위로는 안 삼, 못 미치면 미체결로 남음), 주문가능금액은 100% 현금 기준.
 
 주문유형(trde_tp): 0 지정가 / 3 시장가
 """
@@ -520,15 +520,32 @@ def _tick_ceil(p):
     return int(math.ceil(p / t - 1e-9) * t)
 
 
-# [§96] 본계좌 매수 = '현재가 +2% 지정가' — 시장가는 증거금을 상한가로 잡거나(100% 계좌) 갭 체결로 미수가 날 수 있어
-# 실계좌에선 쓰지 않는다. +2% 안에서는 즉시 체결(그때 매도호가)되고, 수량은 지정가 기준이라 현금을 넘지 않는다.
-REAL_BUY_SLIP = 0.02
+# [§96] 본계좌 매수는 지정가 — 시장가는 증거금을 상한가로 잡거나(100% 계좌) 갭 체결로 미수가 날 수 있어 실계좌에선 쓰지 않는다.
+#   수량은 지정가 기준이라 현금을 넘지 않는다.
+# [§143 2026-12-21] 상한선 = '전일 종가 + 6호가'(사용자 지정). 예전 '현재가 +2%'는 12-21 케이카를 4,680원(전일 종가 4,605)에
+#   사게 했다 — 시가가 그 위면 사지 않고 지정가 주문이 장 마감까지 미체결로 남는다(판단은 사용자 몫, 마감 때 자동 취소).
+REAL_BUY_TICKS = 6
 REAL_BUDGET_PAD = 0.995      # 수수료·반올림 여유 — 마지막 칸이 현금 전부를 쓸 때도 1원도 넘지 않게
 
 
-def _real_limit_price(cur, upper=0):
-    """현재가 → 지정가(호가 올림, 상한가 넘지 않게)."""
-    px = _tick_ceil(float(cur) * (1 + REAL_BUY_SLIP))
+def _tick_size(p):
+    """KRX 호가단위(그 가격에서 한 호가 올라갈 때의 단위)."""
+    p = float(p)
+    return 1 if p < 2_000 else 5 if p < 5_000 else 10 if p < 20_000 else 50 if p < 50_000 \
+        else 100 if p < 200_000 else 500 if p < 500_000 else 1_000
+
+
+def _ticks_up(p, n):
+    """호가 단위로 올린 뒤 n호가 위(가격대 경계를 넘으면 위 단위로) — 4,605 + 6호가 = 4,635 · 4,990 + 6호가 = 5,040."""
+    px = _tick_ceil(p)
+    for _ in range(int(n)):
+        px += _tick_size(px)
+    return int(px)
+
+
+def _real_limit_price(prev_close, upper=0):
+    """[§143] 전일 종가 → 지정가(전일 종가 + REAL_BUY_TICKS 호가, 상한가 넘지 않게)."""
+    px = _ticks_up(float(prev_close), REAL_BUY_TICKS)
     if upper and px > upper:
         px = int(upper)
     return px
@@ -541,7 +558,10 @@ def _quote(api, code):
                              "현재가 조회")
         cur = abs(_to_int(_pick(r, "cur_prc", default=0)))
         upl = abs(_to_int(_pick(r, "upl_pric", default=0)))
-        return {"cur": cur, "upper": upl} if cur > 0 else None
+        base = abs(_to_int(_pick(r, "base_pric", default=0)))           # [§143] 기준가 = 전일 종가
+        if base <= 0 and str(_pick(r, "pred_pre", default="")).strip():   # 없으면 현재가 − 전일대비
+            base = cur - _to_int(_pick(r, "pred_pre", default=0))
+        return {"cur": cur, "upper": upl, "base": base if base > 0 else 0} if cur > 0 else None
     except Exception as e:
         print(f"    [warn] {code} 현재가 조회 실패: {str(e)[:120]}")
         return None
@@ -919,7 +939,8 @@ def _real_reconcile_fills(api, n_days=3):
                 break
             cont = "Y"
         raw_all += rows
-        for ev in RM.classify(rows, pnos, psells.get(day, set()), ours, day):
+        over = day < datetime.today().strftime("%Y%m%d") or datetime.now().strftime("%H%M") >= "1530"   # [§143] 그날 장 마감 뒤면 미체결 만료도
+        for ev in RM.classify(rows, pnos, psells.get(day, set()), ours, day, day_over=over):
             ok, msg = RM.record(ev)
             if ok:
                 n_new.append(msg)
@@ -1583,9 +1604,12 @@ def cmd_buy():
                 if not _q:
                     buy_failures.append((code, name, "현재가 조회 실패 — 주문 안 함"))
                     continue
-                px = _real_limit_price(_q["cur"], _q.get("upper"))
+                # [§143] 전일 종가: 19:00 예고는 오늘 종가(=지금 현재가)가 내일의 전일 종가 · 그 밖엔 기준가 → 없으면 신호 종가
+                _base = _q["cur"] if PLAN == "next" else (_q.get("base") or int(close))
+                px = _real_limit_price(_base, _q.get("upper"))
                 qty = int((budget * REAL_BUDGET_PAD) // px)
-                _lim_msg = f"지정가 {px:,} (현재가 {_q['cur']:,} +{REAL_BUY_SLIP * 100:g}%)"
+                _lim_msg = (f"지정가 {px:,} (전일 종가 {int(_base):,} +{REAL_BUY_TICKS}호가 · 현재가 {_q['cur']:,}"
+                            + (" — 현재가가 더 높아 지금은 체결 안 됨, 내려오면 체결" if _q["cur"] > px and PLAN != "next" else "") + ")")
             else:
                 px = close
                 qty = int((budget * 0.97) // close)   # 갭상승 대비 3% 여유

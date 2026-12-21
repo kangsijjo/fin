@@ -55,7 +55,7 @@ def test_real_plan_next_never_orders_even_live(real_kt, keep_notifier, captured_
     assert p["ok"] and p["kind"] == "next" and p["mode"] == "live" and p["real"]
     assert [b["code"] for b in p["buys"]] and all(b["price"] > 0 and b["qty"] >= 1 for b in p["buys"])
     b1 = next(b for b in p["buys"] if b["code"] == "111111")
-    assert b1["price"] == 10_200, "라이브와 같은 현재가 +2% 지정가로 계산"
+    assert b1["price"] == 10_060, "[§143] 예고는 오늘 종가(=현재가 10,000)가 내일의 전일 종가 → +6호가"
     assert p["info"]["deposit"] == 3_000_000 and p["info"]["avail"] >= 1
     assert captured_notifications == [], "예고 중엔 경보·체결 알림 없음"
 
@@ -215,7 +215,7 @@ def test_trade_plan_evening_message(tmp_path, monkeypatch):
     txt = "\n".join(sent)
     assert "아침 매매 예고" in txt and "💰 키움 본계좌 [실주문]" in txt and "보유 2/5 · 빈 칸 3" in txt
     assert "1. 가나(111111) · gc_for3d · AI 점수 7.21 ≥ 5 · 160주 약 1,632,000원" in txt
-    assert "09:00 현재가+2% 지정가" in txt and "잔액 부족으로 못 삼" in txt
+    assert "09:00 지정가 · 전일 종가+6호가까지만" in txt and "잔액 부족으로 못 삼" in txt
     assert "🔴 매도 1건 (09:01 시가)" in txt and "심텍홀딩스(036710) 100주 — 손절 (-15.0%)" in txt
     assert "🧪 키움 모의(안C)" in txt and "예고 계산 실패" in txt
     saved = json.load(open(tmp_path / "db" / "trade_plan" / f"evening_{TODAY}.json", encoding="utf-8"))
