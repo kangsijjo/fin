@@ -149,6 +149,42 @@ def save_fills(day, rows, program_nos):
     _write_json(FILLS, d)
 
 
+PRINCIPAL = "principal.json"      # [§150] 사용자가 넣은 투자 원금 {amount, date(YYYYMMDD), note, at}
+
+
+def get_principal():
+    p = _read_json(PRINCIPAL, None)
+    return p if isinstance(p, dict) and int(p.get("amount") or 0) > 0 and len(str(p.get("date", ""))) == 8 else None
+
+
+def set_principal(amount, date, note=""):
+    """투자 원금 저장 → (됨?, 문구). date 는 'YYYYMMDD' 또는 'YYYY-MM-DD'. 이 날 뒤의 키움 입출금만 더하고 뺀다."""
+    try:
+        amount = int(float(str(amount).replace(",", "")))
+    except Exception:
+        return False, "금액은 숫자"
+    d = re.sub(r"\D", "", str(date or ""))
+    if amount <= 0:
+        return False, "금액은 0보다 커야 합니다"
+    if len(d) != 8:
+        return False, "기준일은 YYYYMMDD"
+    try:
+        datetime.strptime(d, "%Y%m%d")
+    except ValueError:
+        return False, "기준일이 날짜가 아닙니다"
+    _write_json(PRINCIPAL, {"amount": amount, "date": d, "note": str(note or "")[:200],
+                            "at": datetime.now().strftime("%Y-%m-%d %H:%M")})
+    return True, f"투자 원금 {amount:,}원 · 기준일 {d[:4]}-{d[4:6]}-{d[6:]}"
+
+
+def clear_principal():
+    p = _p(PRINCIPAL)
+    if not os.path.exists(p):
+        return False, "넣은 원금이 없습니다"
+    os.remove(p)
+    return True, "원금 지움 — 키움 입출금 내역으로 계산"
+
+
 def load_adjust():
     return _read_json(ADJUST, {})
 

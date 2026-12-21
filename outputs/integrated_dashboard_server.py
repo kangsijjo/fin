@@ -1121,6 +1121,42 @@ def _strategy_perf(combined, positions):
     return out
 
 
+def _strategy_pct(trades, positions):
+    """[§150] 전략별 성과 — 금액과 무관하게 매매당 수익률(%)로만(적은 금액 매매가 성과를 덜/더 좌우하지 않게).
+    끝난 매매(trades 의 pnl_pct): 건수·승률·평균·중앙값·누적(합계 = 매매마다 같은 돈을 넣었다고 본 값).
+    보유 중(positions 의 pnl_pct): 건수·평균. 누적(합계) 높은 순. 맨 앞 '전체' 줄 포함."""
+    import statistics as _st
+    by, opn = {}, {}
+    for t in trades or []:
+        if t.get("open"):
+            continue
+        try:
+            v = float(t.get("pnl_pct"))
+        except (TypeError, ValueError):
+            continue
+        by.setdefault(str(t.get("strategy") or "기타"), []).append(v)
+    for p in positions or []:
+        try:
+            v = float(p.get("pnl_pct"))
+        except (TypeError, ValueError):
+            continue
+        opn.setdefault(str(p.get("strategy") or "기타"), []).append(v)
+
+    def row(name, xs, os_):
+        n = len(xs)
+        return {"strategy": name, "n": n,
+                "win_pct": round(sum(1 for x in xs if x > 0) / n * 100, 1) if n else None,
+                "avg": round(sum(xs) / n, 2) if n else None, "med": round(_st.median(xs), 2) if n else None,
+                "sum": round(sum(xs), 2) if n else None, "best": round(max(xs), 2) if n else None,
+                "worst": round(min(xs), 2) if n else None,
+                "open_n": len(os_), "open_avg": round(sum(os_) / len(os_), 2) if os_ else None}
+    rows = [row(s, by.get(s, []), opn.get(s, [])) for s in set(by) | set(opn)]
+    rows.sort(key=lambda r: (-(r["sum"] if r["sum"] is not None else -1e9), r["strategy"]))
+    allx = [x for v in by.values() for x in v]
+    allo = [x for v in opn.values() for x in v]
+    return {"total": row("전체", allx, allo), "rows": rows}
+
+
 def _net_pnl(qty, avg, cur, on=None):
     """[2026-10-30 §83] 미실현 손익 = 수익금(손해금) − 매매비용(매수 수수료 + 지금 판다면 매도 수수료 + 거래세).
     요율은 백테스트와 같은 표준값(수수료 0.015%·매도 연도의 코스닥 거래세, 슬리피지 제외 — 실제 가격이라).
@@ -3585,11 +3621,38 @@ def _real_dryrun_rows(days=5):
     return rows[:200]
 
 
-def _real_perf(snap, cf, today=None):
+def _real_perf(snap, cf, today=None, principal=None):
     """[§121] 본계좌 투자 원금·현재 평가(자동매매 기준)·누적 수익률.
+    [§150] principal(사용자가 넣은 원금 {amount, date}) 이 있으면 원금 = 그 금액 + 기준일 '뒤'의 키움 입출금,
+    투자 시작일 = 기준일. (키움 입출금 내역에 실제 입금이 안 보여서 — 12-21 확인)
     원금 = 입금 − 출금(키움 입출금 내역, cashflow.json). 현재 평가 = 총평가 − 직접 보유 종목의 평가손익
     (= 예수금 + 자동매매 보유 평가 + 직접 보유는 산 값 그대로) → 직접 산 종목의 오르내림은 빼고 자동매매 성과만.
     투자 시작일 = 10만 원 이상 첫 입금일(소액 시험 입금은 날짜에서 뺌)."""
+    if principal and snap:
+        base = str(principal["date"])
+        later = [z for z in ((cf or {}).get("items") or []) if str(z.get("date", "")) > base]
+        items = [{"date": base, "amount": int(principal["amount"])}] + later
+        invested = sum(int(z["amount"]) for z in items)
+        if invested <= 0:
+            return None
+        manual = 0.0
+        for p in snap.get("positions") or []:
+            q = float(p.get("qty") or 0)
+            mq = q - float(p.get("bot_qty") if p.get("bot_qty") is not None else q)
+            if q > 0 and mq > 0:
+                manual += float(p.get("pnl") or 0) * mq / q
+        value = float(snap.get("total_eval") or 0) - manual
+        profit = value - invested
+        try:
+            days = (datetime.strptime(today or datetime.now().strftime("%Y%m%d"), "%Y%m%d") - datetime.strptime(base, "%Y%m%d")).days
+        except Exception:
+            days = None
+        return {"invested": int(invested), "first": base, "start": base, "days": days, "source": "manual",
+                "principal": {"amount": int(principal["amount"]), "date": base, "note": principal.get("note", ""),
+                              "at": principal.get("at", "")},
+                "value": int(round(value)), "profit": int(round(profit)), "pct": round(profit / invested * 100, 2),
+                "manual_pnl": int(round(manual)), "n_flows": len(later), "fetched": (cf or {}).get("fetched"),
+                "flows": [{"date": z["date"], "amount": int(z["amount"])} for z in items[-12:]]}
     if not snap or not cf or not cf.get("items"):
         return None
     items = cf["items"]
@@ -3675,7 +3738,13 @@ def get_kiwoom_real():
     except Exception as e:
         out["manual"] = {"rows": [], "error": f"{type(e).__name__}: {str(e)[:120]}"}
     cf, _ = RA.read_json("cashflow.json")                              # [§121] 투자 원금·누적 수익률
-    out["perf"] = _real_perf(snap, cf)
+    try:
+        import real_manual as RM
+        _pr = RM.get_principal()                                         # [§150] 직접 넣은 원금
+    except Exception:
+        _pr = None
+    out["perf"] = _real_perf(snap, cf, principal=_pr)
+    out["strat_pct"] = _strategy_pct(out.get("trades") or [], out.get("positions") or [])   # [§150] 퍼센트 기준 성과
     out["perf_fetched"] = (cf or {}).get("fetched")
     A = LC.account("kiwoom_real")
     out["config"] = {"daily_loss_limit": A.get("daily_loss_limit"), "loss_action": A.get("loss_action"),
@@ -3741,6 +3810,18 @@ def api_real_mode():
     rec = RA.set_mode(mode, note=str(b.get("note", ""))[:200], who="dashboard")
     return jsonify({"ok": True, "mode": RA.mode_info(), "msg": f"모드: {RA.MODES[mode]}",
                     "changed_at": rec.get("changed_at")})
+
+
+@app.route("/api/real/principal", methods=["POST"])
+def api_real_principal():
+    """[§150] 본계좌 투자 원금 직접 입력 — {amount, date, note?} 또는 {clear: true}. 누적 수익률 계산용(주문 무관)."""
+    g = _real_guard(request)
+    if g:
+        return g
+    import real_manual as RM
+    b = request.get_json(silent=True) or {}
+    ok, msg = RM.clear_principal() if b.get("clear") else RM.set_principal(b.get("amount"), b.get("date"), b.get("note", ""))
+    return jsonify({"ok": ok, "msg": msg}), (200 if ok else 400)
 
 
 @app.route("/api/real/adjust", methods=["POST"])
@@ -4786,12 +4867,18 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   </div>
   <div class="section">
     <h2>본계좌 매매내역 <span id="real-ord-cnt" style="color:#8b949e;font-size:11px;font-weight:400"></span></h2>
+    <div id="real-cum" style="font-size:13px;color:#cbd5e1;margin:-4px 0 8px"></div>
     <table><thead><tr>
       <th>종목</th><th class="r">매수시간</th><th class="r">매도시각</th><th>전략</th><th class="r" title="매수 판정에 실제로 쓴 점수 — 전략 설정에 따라 v2(강도 v2) 또는 AI 점수. 최소 강도 기준과 이 값을 비교해 매수합니다">판정점수</th>
       <th class="r">수량</th><th class="r">매수가격</th><th class="r">매도가격</th><th class="r">손익(원)</th><th class="r">손익률</th><th>사유</th>
     </tr></thead>
     <tbody id="real-orders"><tr><td colspan="11" style="color:#8b949e;text-align:center">매매내역 없음</td></tr></tbody>
     </table>
+  </div>
+  <div class="section">
+    <h2>본계좌 전략별 성과 <span style="color:#8b949e;font-size:11px;font-weight:400">— 금액과 무관하게 매매당 손익률(%)로만 · 누적 = 합계(매매마다 같은 돈을 넣었다고 본 값) · 누적 높은 순 (§150)</span></h2>
+    <table><thead><tr><th>전략</th><th class="r">끝난 매매</th><th class="r">승률</th><th class="r">누적(합계)</th><th class="r">평균</th><th class="r">중앙값</th><th class="r">최고 / 최저</th><th class="r">보유 중</th><th class="r">보유 평균</th></tr></thead>
+    <tbody id="real-stratpct"><tr><td colspan="9" style="color:#8b949e;text-align:center">-</td></tr></tbody></table>
   </div>
   <div class="section">
     <h2>오늘 본계좌 실행 기록 <span style="color:#8b949e;font-size:11px;font-weight:400">— logs/real_kiwoom_YYYYMMDD.log 끝부분</span></h2>
@@ -5904,7 +5991,12 @@ function fillAiPaper(ap){
     const label=k==='ai'?'🤖 AI':'💪 강도';
     // [2026-10-09 §44] 중앙값·최대기여일·그날 제외 평균 — 평균이 하루 이벤트에 좌우되는지 보이게.
     // 하루가 손익(절대값)의 50% 이상이고 2건 이상이면 ⚠. 구버전 JSON(필드 없음)은 '-' 표시.
-    const tr=bs.map(s=>{
+    // [§150] 금액과 무관한 % 기준 — 누적(합계 = 매매마다 같은 돈을 넣었다고 본 값) 높은 순. 옛 결과(sum_net 없음)는 평균×건수
+    const sumOf=s=>s.sum_net!=null?s.sum_net:(s.avg_net!=null?Math.round(s.avg_net*s.n*100)/100:null);
+    const bs2=bs.slice().sort((a,b)=>(sumOf(b)??-1e9)-(sumOf(a)??-1e9));
+    const allN=bs.reduce((a,s)=>a+(s.n||0),0), allSum=Math.round(bs.reduce((a,s)=>a+(sumOf(s)||0),0)*100)/100;
+    const allWin=allN?Math.round(bs.reduce((a,s)=>a+(s.win_pct||0)*(s.n||0)/100,0)/allN*1000)/10:null;
+    const tr=bs2.map(s=>{
       const conc=s.top_day_share!=null&&s.top_day_share>=50&&s.n>=2;
       const td=s.top_day?`${s.top_day.slice(4,6)}/${s.top_day.slice(6,8)}`:'';
       const topCell=s.top_day?`<span style="${conc?'color:#fbbf24;font-weight:700':'color:#94a3b8'}">${conc?'⚠ ':''}${td} · ${s.top_day_n}건 · ${s.top_day_share}%</span>`:'-';
@@ -5912,14 +6004,16 @@ function fillAiPaper(ap){
       ${_sdCell('ap-bystrat', k+'|'+(s.strategy||''), s.strategy||'', k, _sdEsc(s.strategy||''), 'color:#cbd5e1;font-weight:500')}
       <td class="r">${s.n}</td>
       <td class="r" style="font-weight:600">${s.win_pct!=null?s.win_pct+'%':'-'}</td>
+      <td class="r ${clr(sumOf(s))}" style="font-weight:700">${pct(sumOf(s))}</td>
       <td class="r ${clr(s.avg_net)}" style="font-weight:600">${pct(s.avg_net)}</td>
       <td class="r ${s.med_net!=null?clr(s.med_net):''}">${s.med_net!=null?pct(s.med_net):'-'}</td>
       <td class="r" style="font-size:12px">${topCell}</td>
       <td class="r ${s.avg_ex_top!=null?clr(s.avg_ex_top):''}">${s.avg_ex_top!=null?pct(s.avg_ex_top):'-'}</td>
-      <td class="r ${clr(s.pnl)}" style="font-weight:600">${fmt(s.pnl)}원</td></tr>`;}).join('');
+      <td class="r" style="color:#64748b;font-size:12px">${fmt(s.pnl)}원</td></tr>`;}).join('');
     return `<div style="margin-bottom:16px;background:#1f2937;padding:16px;border-radius:10px;border:1px solid #374151">
-      <div style="font-size:13px;font-weight:700;margin-bottom:12px;color:${k==='ai'?'#a78bfa':'#f87171'}">${label}</div>
-      <table><thead><tr><th>전략</th><th class="r">완료</th><th class="r">승률</th><th class="r">평균%</th><th class="r">중앙값%</th><th class="r" title="손익(절대값) 기여가 가장 큰 진입일 · 그날 건수 · 전체 손익 중 비중">최대기여일</th><th class="r">그날 제외 평균%</th><th class="r">실현손익</th></tr></thead>
+      <div style="font-size:13px;font-weight:700;margin-bottom:12px;color:${k==='ai'?'#a78bfa':'#f87171'}">${label}
+        <span style="font-weight:400;color:#cbd5e1;font-size:12px;margin-left:8px">끝난 매매 ${allN}건 · 누적수익률(합계) <b class="${clr(allSum)}">${pct(allSum)}</b>${allWin!=null?' · 승률 '+allWin+'%':''}</span></div>
+      <table><thead><tr><th>전략</th><th class="r">완료</th><th class="r">승률</th><th class="r" title="금액과 무관하게 매매마다 같은 돈을 넣었다고 보고 손익률(%)을 더한 값(§150)">누적(합계)</th><th class="r">평균%</th><th class="r">중앙값%</th><th class="r" title="손익(절대값) 기여가 가장 큰 진입일 · 그날 건수 · 전체 손익 중 비중">최대기여일</th><th class="r">그날 제외 평균%</th><th class="r" title="참고용 — 성과 판단은 % 기준으로(§150)">실현손익(참고)</th></tr></thead>
       <tbody>${tr}</tbody></table>
       <div style="font-size:11px;color:#64748b;margin-top:8px">⚠ = 하루 진입분이 손익의 절반 이상 — 평균보다 중앙값·그날 제외 평균을 보세요 (§44)</div></div>`;
   }).join('');
@@ -7497,6 +7591,33 @@ async function _realPost(url,body){
   let d={}; try{ d=await r.json(); }catch(e){ d={ok:false,msg:'응답 해석 실패 ('+r.status+')'}; } return d;
 }
 // [§138] 직접 매매 기록
+// [§150] 본계좌 투자 원금 직접 입력
+async function realPrincipal(){
+  const cur=(_real&&_real.perf&&_real.perf.principal)||{};
+  const v=window.prompt(`투자 원금과 기준일을 '금액/YYYYMMDD' 로 입력하세요(예: 6140720/20261208).\\n기준일 뒤의 키움 입출금은 자동으로 더하고 뺍니다.\\n비우고 확인하면 직접 넣은 원금을 지웁니다.`,
+    cur.amount?`${cur.amount}/${cur.date}`:'');
+  if(v===null) return;
+  const t=v.trim();
+  let body;
+  if(!t) body={clear:true};
+  else { const [a,d]=t.split('/'); body={amount:String(a||'').replace(/[^0-9]/g,''), date:String(d||'').replace(/[^0-9]/g,'')}; }
+  const r=await _realPost('/api/real/principal', body);
+  if(!r.ok){ alert(r.msg||'실패'); return; }
+  realLoad();
+}
+// [§150] 본계좌 — 매매 누적수익률·전략별 성과(퍼센트 기준, 금액 무관)
+function realStratPct(SP){
+  const T=(SP&&SP.total)||{}, rows=(SP&&SP.rows)||[], p=v=>v==null?'-':((v>0?'+':'')+v+'%');
+  setHtml('real-cum', T.n?`끝난 매매 <b>${T.n}</b>건 · 누적수익률(합계) <b class="${clr(T.sum)}">${p(T.sum)}</b> · 승률 ${T.win_pct}% · 평균 <span class="${clr(T.avg)}">${p(T.avg)}</span> · 중앙값 ${p(T.med)}${T.open_n?` · 보유 중 ${T.open_n}종목 평균 <span class="${clr(T.open_avg)}">${p(T.open_avg)}</span>`:''}
+    <span style="color:#64748b" title="금액과 무관하게 매매마다 같은 돈을 넣었다고 보고 손익률(%)을 더한 값 — 적은 금액으로 산 매매가 성과를 덜 반영되는 표본 왜곡을 피하려고(§150)">ⓘ</span>`:'');
+  setHtml('real-stratpct', rows.length?rows.map(r=>`<tr><td style="color:#cbd5e1;font-weight:500">${_lcEsc(r.strategy)}</td>
+    <td class="r">${r.n}</td><td class="r" style="font-weight:600">${r.win_pct!=null?r.win_pct+'%':'-'}</td>
+    <td class="r ${r.sum!=null?clr(r.sum):''}" style="font-weight:700">${p(r.sum)}</td>
+    <td class="r ${r.avg!=null?clr(r.avg):''}">${p(r.avg)}</td><td class="r ${r.med!=null?clr(r.med):''}">${p(r.med)}</td>
+    <td class="r" style="font-size:12px;color:#94a3b8">${r.best!=null?p(r.best)+' / '+p(r.worst):'-'}</td>
+    <td class="r">${r.open_n||0}</td><td class="r ${r.open_avg!=null?clr(r.open_avg):''}">${p(r.open_avg)}</td></tr>`).join('')
+    :'<tr><td colspan="9" style="color:#8b949e;text-align:center">끝난 매매·보유 없음</td></tr>');
+}
 function rmKind(){
   const k=(document.getElementById('rm-kind')||{}).value;
   const pr=document.getElementById('rm-price'), fl=document.getElementById('rm-filled');
@@ -7604,11 +7725,12 @@ function realRender(){
   const P=R.perf, dd=x=>x?x.slice(0,4)+'-'+x.slice(4,6)+'-'+x.slice(6,8):'';
   if(P){
     const flows=(P.flows||[]).map(f=>`${dd(f.date)} ${f.amount>0?'입금':'출금'} ${fmt(Math.abs(f.amount))}원`).join('\\n');
-    bal.push(`<div class="stat" title="투자 원금 = 키움 입출금 내역의 입금 − 출금(이자·배당 제외) · ${P.n_flows}건\\n${_lcEsc(flows)}\\n조회 ${_lcEsc(P.fetched||'')}"><div class="v" style="font-size:20px">${fmt(P.invested)}원</div><div class="l">투자 원금(입금−출금)</div></div>`);
+    const man=P.source==='manual', pr=P.principal||{};
+    bal.push(`<div class="stat" title="${man?`투자 원금 = 직접 넣은 원금 ${fmt(pr.amount)}원(기준일 ${dd(pr.date)}${pr.note?' · '+_lcEsc(pr.note):''}, ${_lcEsc(pr.at||'')} 입력) + 기준일 뒤 키움 입출금 ${P.n_flows}건`:`투자 원금 = 키움 입출금 내역의 입금 − 출금(이자·배당 제외) · ${P.n_flows}건`}\\n${_lcEsc(flows)}\\n조회 ${_lcEsc(P.fetched||'')}"><div class="v" style="font-size:20px">${fmt(P.invested)}원</div><div class="l">투자 원금(${man?'직접 입력 + 이후 입출금':'입금−출금'}) <button class="runbtn" style="font-size:10px;padding:0 5px" onclick="realPrincipal()">원금 설정</button></div></div>`);
     bal.push(`<div class="stat" title="총평가 − 직접 산 종목의 평가손익${P.manual_pnl?(' ('+fmt(P.manual_pnl)+'원)'):''} — 자동매매 성과만 보려고 직접 보유분은 산 값으로 침"><div class="v" style="font-size:20px">${fmt(P.value)}원</div><div class="l">현재 평가(자동매매 기준)</div></div>`);
     bal.push(`<div class="stat"><div class="v ${clr(P.profit)}" style="font-size:20px">${P.profit>0?'+':''}${fmt(P.profit)}원 <span style="font-size:14px">(${P.pct>0?'+':''}${P.pct}%)</span></div><div class="l">투자일 ${dd(P.start)}부터 ${P.days!=null?P.days+'일':''} 누적</div></div>`);
   } else if(S.deposit!=null){
-    bal.push(`<div class="stat" title="[🔎 본계좌 잔고] 또는 자동 잔고 조회 때 키움 입출금 내역(kt00015)을 함께 가져옵니다"><div class="v" style="font-size:13px;color:#9ca3af">입출금 내역 아직 없음</div><div class="l">투자 원금·누적 수익률</div></div>`);
+    bal.push(`<div class="stat" title="키움 입출금 내역에 입금이 안 보이면 원금을 직접 넣으세요(§150)"><div class="v" style="font-size:13px;color:#9ca3af">원금을 알 수 없음</div><div class="l">투자 원금·누적 수익률 <button class="runbtn" style="font-size:10px;padding:0 5px" onclick="realPrincipal()">원금 설정</button></div></div>`);
   }
   setHtml('real-bal', bal.join('')||'<div style="color:#9ca3af;font-size:13px">아직 본계좌 스냅샷 없음 — [🔎 본계좌 잔고 조회] 또는 첫 실행 뒤 표시</div>');
   setHtml('real-bal-note', S.deposit_basis?'— 매수 예산 기준: '+_lcEsc(S.deposit_basis):'');
@@ -7642,6 +7764,7 @@ function realRender(){
       <td class="r">${fmt(r.qty)}</td><td class="r">${fmt(r.price)}</td><td style="font-size:12px;color:#94a3b8">${_lcEsc(r.msg)}</td></tr>`).join('')
     :'<tr><td colspan="8" style="color:#9ca3af;text-align:center">드라이런 기록 없음</td></tr>');
   fillOrders('real-orders','real-ord-cnt', R.trades, R.trade_total, {adjust:true});   // [§144] 매수 금액 출처·조정
+  realStratPct(R.strat_pct);                                                           // [§150]
   const lg=document.getElementById('real-log');
   if(lg) lg.textContent=(R.log||'(오늘 본계좌 실행 기록 없음)')+(R.status_log?'\\n\\n[잔고 조회 버튼 기록]\\n'+R.status_log:'');
 }

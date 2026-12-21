@@ -65,4 +65,4 @@ def test_status_calls_cashflow_only_for_real():
     src = inspect.getsource(KT.cmd_status)
     assert "if REAL:" in src and "_real_cashflow(api)" in src
     s = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert 'out["perf"] = _real_perf(snap, cf)' in s and "투자 원금(입금−출금)" in s
+    assert 'out["perf"] = _real_perf(snap, cf, principal=_pr)' in s and "입금−출금" in s   # [§150] 직접 넣은 원금 우선

@@ -289,6 +289,7 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
                 "win_pct": round(float((g["net_pct"] > 0).mean() * 100), 1),
                 "avg_net": round(float(g["net_pct"].mean()), 2),
                 "med_net": round(float(g["net_pct"].median()), 2),
+                "sum_net": round(float(g["net_pct"].sum()), 2),       # [§150] 누적(합계) — 금액과 무관하게 매매당 %만
                 "pnl": int(g["pnl"].sum()),
                 "top_day": top_day,                                   # 손익 기여(절대값) 최대 진입일
                 "top_day_n": int((g["entry_date"] == top_day).sum()),
@@ -296,7 +297,7 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
                 "top_day_share": round(abs(float(day[top_day])) / abs_sum * 100, 1) if abs_sum else None,
                 "avg_ex_top": round(float(rest["net_pct"].mean()), 2) if len(rest) else None,
             })
-        by_strategy.sort(key=lambda r: -r["pnl"])
+        by_strategy.sort(key=lambda r: -r["sum_net"])   # [§150] 금액이 아니라 % 누적(합계) 순
 
     return {
         "equity": cur_eq,
