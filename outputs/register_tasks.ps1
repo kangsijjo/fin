@@ -339,6 +339,38 @@ try {
         -Action $a19 -Trigger $t19 -Settings $s19 -Principal $principal -Force | Out-Null
     Write-Host "[OK] StockAI\ExitReco (Saturday 13:00, holding/stop/take recommendation for every strategy)" -ForegroundColor Green
 
+    # 20. After-market price log (2026-12-10, system doc 120) - weekdays 20:10, read-only quotes of today's signal stocks.
+    #     Data for future AI learning only (not used in trading yet).
+    Write-Host "[20/20] Registering after-market price log (weekdays 20:10)..."
+    $a20 = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_aftermarket_log.bat" -Argument "auto"
+    $t20 = New-ScheduledTaskTrigger -Weekly `
+               -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "20:10"
+    $s20 = New-ScheduledTaskSettingsSet @pw `
+               -MultipleInstances IgnoreNew `
+               -StartWhenAvailable `
+               -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+    Register-ScheduledTask -TaskName "StockAI\AftermarketLog" `
+        -Action $a20 -Trigger $t20 -Settings $s20 -Principal $principal -Force | Out-Null
+    Write-Host "[OK] StockAI\AftermarketLog (weekdays 20:10, after-market prices for AI data)" -ForegroundColor Green
+
+    # 21. Kiwoom REAL intraday watch (2026-12-21, system doc 145) - weekdays 09:05-15:35 every 5 minutes, READ-ONLY.
+    #     Balance snapshot for the dashboard, actual fill prices, direct sells / buy cancels, take-profit fills -> Telegram.
+    #     Never places orders. kiwoom_trader.py skips by itself outside the window, at 15:19-15:25 (PM run) and when
+    #     another real-account run holds the lock. No StartWhenAvailable (no catch-up runs).
+    Write-Host "[21/21] Registering Kiwoom REAL intraday watch (every 5 min 09:05-15:35, read-only)..."
+    $a21 = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_kiwoom_real.bat" -Argument "auto watch"
+    $t21 = New-ScheduledTaskTrigger -Weekly `
+               -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "09:05"
+    $t21.Repetition = (New-ScheduledTaskTrigger -Once -At "09:05" `
+               -RepetitionInterval (New-TimeSpan -Minutes 5) `
+               -RepetitionDuration (New-TimeSpan -Hours 6 -Minutes 31)).Repetition
+    $s21 = New-ScheduledTaskSettingsSet @pw `
+               -MultipleInstances IgnoreNew `
+               -ExecutionTimeLimit (New-TimeSpan -Minutes 4)
+    Register-ScheduledTask -TaskName "StockAI\KiwoomRealWatch" `
+        -Action $a21 -Trigger $t21 -Settings $s21 -Principal $principal -Force | Out-Null
+    Write-Host "[OK] StockAI\KiwoomRealWatch (weekdays 09:05-15:35 every 5 min, read-only)" -ForegroundColor Green
+
     Write-Host ""
     Write-Host "=== Registered Tasks ===" -ForegroundColor Cyan
     Get-ScheduledTask -TaskPath "\StockAI\" | Format-Table TaskName, State -AutoSize

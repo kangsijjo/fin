@@ -782,3 +782,76 @@ def test_buy_limit_uses_prev_close_not_current(real_kt):
     assert int(kw["ord_qty"]) == int(2_000_000 / 3 * kt.REAL_BUDGET_PAD // 4_635) or int(kw["ord_qty"]) * 4_635 <= 2_000_000
     o = pd.read_csv(tmp / "db" / "kiwoom_real" / f"orders_{TODAY}.csv", dtype=str)
     assert "전일 종가 4,605 +6호가" in o.iloc[0]["msg"] and "체결 안 됨" in o.iloc[0]["msg"], "현재가가 더 높으면 문구로 알림"
+
+
+# ── [§145] 본계좌 장중 5분 감시(조회만) ──────────────────────────────────────────
+def test_watch_time_window():
+    import kiwoom_trader as kt
+    t = lambda hm: datetime(2026, 12, 21, int(hm[:2]), int(hm[2:]))
+    assert not kt._watch_time_ok(t("0900")) and kt._watch_time_ok(t("0905")) and kt._watch_time_ok(t("1310"))
+    assert not kt._watch_time_ok(t("1520")) and kt._watch_time_ok(t("1525")) and kt._watch_time_ok(t("1535"))
+    assert not kt._watch_time_ok(t("1540"))
+
+
+def test_watch_reads_only_and_notifies_actual_fill(real_kt, monkeypatch):
+    """체결가·익절 체결 기록·텔레그램 — 주문 0건, 원장 정리·자산 기록·입출금 조회 안 함."""
+    kt, RA, tmp = real_kt
+    import real_manual as RM
+    import notifier
+    d = tmp / "db" / "kiwoom_real"
+    d.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(RM, "DIR", str(d))
+    kt.MODE, kt.DRY = "live", False
+    pd.DataFrame([["09:00:05", "buy", "381970", "케이카", "rsi_reversal", 344, 4605, "0", True, "0052333", ""],
+                  ["09:00:09", "tp_sell", "115450", "HLB", "rsi_vol", 120, 984, "0", True, "0052400", ""],
+                  ["09:00:10", "tp_sell", "000640", "동아", "gc_for3d", 15, 120000, "0", True, "0052401", ""]],
+                 columns=RM.ORDER_FIELDS).to_csv(d / f"orders_{TODAY}.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame([["381970", 4605, "rsi_reversal", SIG_DATE, 0, 344], ["115450", 923, "rsi_vol", SIG_DATE, 2, 120],
+                  ["000640", 107000, "gc_for3d", SIG_DATE, 3, 15]],
+                 columns=["code", "entry_px", "strategy", "signal_date", "holding_days", "qty"]) \
+        .to_csv(d / "kiwoom_positions.csv", index=False, encoding="utf-8-sig")
+    # 잔고: 케이카 보유, HLB 는 익절 체결로 빠짐, 동아는 장중 잔고 조회에서 누락(체결 기록 없음 → 익절로 보면 안 됨)
+    api = FakeApi(pages=[[_item("381970", 344, 4700, 4680, name="케이카")]], deposit=1_634_458)
+    api.acct.account_order_execution_detail_request_kt00007 = lambda **k: {"cont_yn": "N", "acnt_ord_cntr_prps_dtl": [
+        {"ord_no": "0052333", "stk_cd": "A381970", "io_tp_nm": "현금매수", "ord_qty": "344", "cntr_qty": "344", "cntr_uv": "4680"},
+        {"ord_no": "0052400", "stk_cd": "A115450", "io_tp_nm": "현금매도", "ord_qty": "120", "cntr_qty": "120", "cntr_uv": "984"},
+        {"ord_no": "0052401", "stk_cd": "A000640", "io_tp_nm": "현금매도", "ord_qty": "15", "cntr_qty": "0", "cntr_uv": "0"},
+    ] if k["ord_dt"] == TODAY else []}
+    kt._API_BUNDLE = api
+    called = []
+    monkeypatch.setattr(kt, "_real_cashflow", lambda *a, **k: called.append("cashflow"))
+    monkeypatch.setattr(kt, "ensure_kiwoom_ledger", lambda *a, **k: called.append("ensure"))
+    notifier._QUEUE.clear()
+    new = kt.cmd_watch()
+    assert api.orders == [], "감시는 주문을 절대 안 낸다"
+    assert called == [], "원장 정리·입출금 조회는 15:40 정식 조회에만"
+    assert not (d / "equity_history.csv").exists(), "5분마다 자산 기록 줄을 남기지 않는다"
+    assert json.load(open(d / "snapshot.json", encoding="utf-8"))["positions"][0]["code"] == "381970"
+    q = sorted((s, c, n, p) for s, _nm, c, n, p in notifier._QUEUE)
+    assert q == [("buy", "381970", 344, 4680), ("sell", "115450", 120, 984)], q
+    o = pd.read_csv(d / f"orders_{TODAY}.csv", dtype=str)
+    sells = o[o["side"] == "sell"]
+    assert list(sells["code"].str.zfill(6)) == ["115450"], "체결 확인된 익절만 매도 기록(동아는 잔고 누락이라 제외)"
+    led = pd.read_csv(d / "kiwoom_positions.csv", dtype=str)
+    assert "115450" not in set(led["code"].str.zfill(6)) and "000640" in set(led["code"].str.zfill(6))
+    notifier._QUEUE.clear()
+    assert kt.cmd_watch() == [] and notifier._QUEUE == [], "두 번째 회차엔 새 체결 없음 → 알림 없음"
+
+
+def test_run_watch_skips(real_kt, monkeypatch):
+    kt, RA, tmp = real_kt
+    kt.MODE, kt.DRY = "dryrun", True
+    assert kt._run_watch() == 0
+    kt.MODE, kt.DRY = "live", False
+    import market_calendar as MC
+    monkeypatch.setattr(MC, "is_trading_day", lambda d: False)
+    ran = []
+    monkeypatch.setattr(kt, "cmd_watch", lambda: ran.append(1))
+    assert kt._run_watch() == 0 and ran == [], "휴장일엔 안 돈다"
+
+
+def test_watch_scheduled_and_bat():
+    bat = open(os.path.join(OUTPUTS, "run_kiwoom_real.bat"), encoding="ascii").read()
+    assert 'if /i "%2"=="watch" set "CMD=watch"' in bat and "real_watch_" in bat
+    ps = open(os.path.join(OUTPUTS, "register_tasks.ps1"), encoding="utf-8").read()
+    assert "StockAI\\KiwoomRealWatch" in ps and "RepetitionInterval (New-TimeSpan -Minutes 5)" in ps

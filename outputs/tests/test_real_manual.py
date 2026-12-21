@@ -155,7 +155,7 @@ def test_held_buy_map_skips_canceled_buy_and_reconcile_records(tmp_path, monkeyp
 
 def test_status_calls_reconcile_before_ledger_heal():
     src = open(os.path.join(OUTPUTS, "kiwoom_trader.py"), encoding="utf-8").read()
-    body = src[src.index("def cmd_status():"):]
+    body = src[src.index("def cmd_status(light=False):"):]
     assert body.index("_real_reconcile_fills(api)") < body.index("ensure_kiwoom_ledger(pos)")
     assert "if REAL and not DRY:" in body[:body.index("_real_reconcile_fills(api)")]
 

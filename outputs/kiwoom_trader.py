@@ -976,7 +976,9 @@ def _real_reconcile_fills(api, n_days=3):
     return n_new
 
 
-def cmd_status():
+def cmd_status(light=False):
+    """잔고 조회 · 대시보드 스냅샷. light=True([§145] 장중 5분 감시): 원장 정리·자산 기록 줄·입출금 조회는 건너뛴다
+    (원장 정리는 아직 안 채워진 매수를 지울 수 있어 15:40 정식 조회에만). 보유 dict 를 돌려준다."""
     api = get_api()
     dep = get_deposit(api)
     pos = get_positions(api)
@@ -985,7 +987,8 @@ def cmd_status():
             _real_reconcile_fills(api)
         except Exception as e:
             print(f"[warn] 직접 매매 자동 대조 실패(다음 조회 때 다시): {str(e)[:150]}")
-    ensure_kiwoom_ledger(pos)   # 진입가 원장 자가치유(최초 시드 포함)
+    if not light:
+        ensure_kiwoom_ledger(pos)   # 진입가 원장 자가치유(최초 시드 포함)
     _log_slippage(pos)          # 실체결 슬리피지 누적(매입평균 vs 신호종가)
     securities = sum(p.get("evlt_amt", 0) for p in pos.values())   # 보유 평가금액 합
     eval_pnl   = sum(p.get("pnl", 0) for p in pos.values())        # 평가손익 합
@@ -1022,13 +1025,14 @@ def cmd_status():
             json.dump(snap, f, ensure_ascii=False, indent=1)
         hist = f"{ORDERS_DIR}/equity_history.csv"
         new = not os.path.exists(hist)
-        with open(hist, "a", newline="", encoding="utf-8-sig") as f:
-            if new:
-                f.write("date,time,deposit,n_positions\n")
-            f.write(f"{snap['date']},{snap['time']},{dep},{len(pos)}\n")
+        if not light:               # [§145] 5분 감시는 자산 기록 줄을 남기지 않는다(하루 78줄 방지)
+            with open(hist, "a", newline="", encoding="utf-8-sig") as f:
+                if new:
+                    f.write("date,time,deposit,n_positions\n")
+                f.write(f"{snap['date']},{snap['time']},{dep},{len(pos)}\n")
     except Exception as e:
         print(f"[warn] 스냅샷 저장 실패: {e}")
-    if REAL:                    # [§121] 투자 원금(입금−출금) — 실패해도 잔고 조회는 그대로
+    if REAL and not light:      # [§121] 투자 원금(입금−출금) — 실패해도 잔고 조회는 그대로
         try:
             _real_cashflow(api)
         except Exception as e:
@@ -1040,6 +1044,93 @@ def cmd_status():
         print(f"[미체결] {n} 건")
     except Exception as e:
         print(f"[미체결 조회 실패] {e}")
+    return pos
+
+
+# ------------------------------------------------------------
+# [§145] 본계좌 장중 5분 감시 — 조회만(주문 안 냄)
+# ------------------------------------------------------------
+WATCH_WINDOW = ("0905", "1535")          # 이 사이에만(09:00 매수 직후 ~ 장 마감 뒤 5분)
+WATCH_SKIP = (("1519", "1525"),)         # 15:21 오후 매매와 겹치지 않게
+
+
+def _watch_time_ok(now=None):
+    hm = (now or datetime.now()).strftime("%H%M")
+    if not (WATCH_WINDOW[0] <= hm <= WATCH_WINDOW[1]):
+        return False
+    return not any(a <= hm < b for a, b in WATCH_SKIP)
+
+
+def cmd_watch():
+    """[§145] 본계좌 장중 5분 감시(작업 스케줄러 KiwoomRealWatch, 평일 09:05~15:35 5분마다) — 주문은 절대 안 낸다.
+    ① 잔고·예수금 → 대시보드 스냅샷 갱신(가벼운 조회: 원장 정리·자산 기록·입출금 조회는 15:40 정식 조회에만)
+    ② 키움 주문체결내역 → 실제 체결가(fills.json)·직접 매도·매수 취소 기록(§138·§144)
+    ③ 익절 지정가 체결 → 매도 기록·원장에서 빼기(오후 실행과 같은 로직, 중복 없음)
+    ④ 이번에 새로 체결된 이 프로그램 주문(오늘 것만) → 텔레그램 한 통(실제 체결가)."""
+    import real_manual as RM
+    import notifier
+    before = {k: dict(v) for k, v in RM.load_fills()["orders"].items()}
+    pos = cmd_status(light=True)
+    # 익절 체결 기록 — 잔고에서 빠졌다는 것만으론 안 믿고(장중 잔고 조회 누락 대비) 키움 체결내역에 그 익절 주문의
+    # 체결이 있을 때만. 알림은 아래에서 실제 체결가로 대신 보낸다.
+    filled = RM.load_fills()["orders"]
+    guard = dict(pos)
+    for code, ono in _today_tp_orders().items():
+        f = filled.get(RM._norm_no(ono))
+        if not (f and f.get("side") == "sell" and int(f.get("qty") or 0) > 0):
+            guard.setdefault(code, {})
+    n0 = len(notifier._QUEUE)
+    _reconcile_tp_fills(guard)
+    del notifier._QUEUE[n0:]
+    today = datetime.today().strftime("%Y%m%d")
+    names = {c: p.get("name", "") for c, p in pos.items()}
+    try:
+        for f in sorted(_glob.glob(f"{ORDERS_DIR}/orders_{today}.csv")):
+            od = pd.read_csv(f, dtype={"code": str}).fillna("")
+            names.update({str(r["code"]).zfill(6): str(r.get("name", "")) for _, r in od.iterrows() if r.get("name")})
+    except Exception:
+        pass
+    new = []
+    for no, f in RM.load_fills()["orders"].items():
+        if f.get("date") != today:
+            continue
+        dq = int(f.get("qty") or 0) - int((before.get(no) or {}).get("qty") or 0)
+        if dq > 0:
+            new.append(f)
+            notifier.queue_fill(f["side"], names.get(f["code"], ""), f["code"], dq, f.get("price", 0))
+    print(f"[감시] 보유 {len(pos)} · 새 체결 {len(new)}건")
+    return new
+
+
+def _run_watch():
+    """[§145] watch 진입점 — 시간·거래일·모드 확인, 다른 실행 중이면 건너뜀, 실패는 하루 한 번만 알림(5분마다 경보 방지)."""
+    import market_calendar as MC
+    if not REAL or DRY:
+        print("[감시] 본계좌 실주문 모드에서만 — 건너뜀")
+        return 0
+    now = datetime.now()
+    if not MC.is_trading_day(now.date()) or not _watch_time_ok(now):
+        print("[감시] 장중 감시 시간 아님 — 건너뜀")
+        return 0
+    try:
+        if _LOCK_PATH and os.path.exists(_LOCK_PATH):
+            with open(_LOCK_PATH, encoding="utf-8") as f:
+                if time.time() - json.load(f).get("ts", 0) < 300:
+                    print("[감시] 다른 본계좌 실행 중 — 이번 회차 건너뜀")
+                    return 0
+    except Exception:
+        pass
+    import notifier
+    try:
+        with kiwoom_lock(timeout=20):
+            cmd_watch()
+        notifier.flush_fills(f"👀 [{LABEL} · 장중 체결 확인(실제 체결가)]")
+        return 0
+    except Exception as e:
+        msg = f"⚠ [{LABEL}] 장중 5분 감시 실패(주문과 무관 — 다음 회차에 다시): {type(e).__name__}: {str(e)[:120]}"
+        print(msg)
+        notifier.safe_send_once(msg, key="real_watch_fail")
+        return 1
 
 
 # ------------------------------------------------------------
@@ -2795,6 +2886,10 @@ if __name__ == "__main__":
             pass
         sys.__excepthook__(_tp, _val, _tb)
     sys.excepthook = _crash_hook
+
+    if cmd == "watch":                       # [§145] 본계좌 장중 5분 감시(조회만) — 크래시 경보 대신 하루 한 번 알림
+        sys.excepthook = sys.__excepthook__
+        sys.exit(_run_watch())
 
     if cmd in ("plan-next", "plan-close", "plan-now"):   # [§110] 매매 예고(주문 없음) — 본계좌 모드 '꺼짐'도 결과 파일에 남김
         sys.excepthook = sys.__excepthook__     # 예고 실패는 '매매 크래시' 경보가 아니다(trade_plan 이 알림)

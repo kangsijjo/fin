@@ -8,7 +8,9 @@ REM      settings = dashboard "kiwoom_real" card.
 REM    - REAL ORDERS ONLY when mode = live (db\kiwoom_real\mode.json, set by the USER
 REM      on the dashboard with a double confirmation). Default/missing = dryrun:
 REM      everything is computed and the would-be orders are logged, nothing is sent.
-REM  arg1: "auto" = no pause (scheduler). arg2: "am" | "pm" | "status".
+REM  arg1: "auto" = no pause (scheduler). arg2: "am" | "pm" | "status" | "watch".
+REM  "watch" (sec.145): every 5 min 09:05-15:35, READ-ONLY (balance, fills, direct trades), no orders,
+REM  own log logs\real_watch_YYYYMMDD.log, single attempt (the next run is 5 min later anyway).
 REM  Log: logs\real_kiwoom_YYYYMMDD.log (name must NOT start with "kiwoom_" -
 REM  watchdog globs kiwoom_*.log for the mock account). Logs are kept (no auto-delete).
 REM ============================================================
@@ -21,6 +23,7 @@ set "CMD=status"
 if /i "%2"=="am" set "CMD=daily-am"
 if /i "%2"=="pm" set "CMD=daily-pm"
 if /i "%2"=="status" set "CMD=status"
+if /i "%2"=="watch" set "CMD=watch"
 
 for /f %%I in ('powershell -NoProfile -Command "(Get-Date).DayOfWeek.value__"') do set "DOW=%%I"
 for /f %%I in ('powershell -NoProfile -Command "(Get-Date).ToString('yyyyMMdd')"') do set "TODAY=%%I"
@@ -47,6 +50,7 @@ if errorlevel 10 (
 set "LOGDIR=logs"
 if not exist "!LOGDIR!" mkdir "!LOGDIR!"
 set "LOGFILE=!LOGDIR!\real_kiwoom_!TODAY!.log"
+if "!CMD!"=="watch" set "LOGFILE=!LOGDIR!\real_watch_!TODAY!.log"
 
 echo ============================================================ >> "!LOGFILE!"
 echo  Kiwoom REAL start [!CMD!]: %DATE% %TIME% >> "!LOGFILE!"
@@ -76,6 +80,7 @@ set /a TRIES+=1
 !PYEXE! kiwoom_trader.py !CMD! >> "!LOGFILE!" 2>&1
 set "EXITCODE=!ERRORLEVEL!"
 echo  [!CMD!] attempt !TRIES! exit=!EXITCODE! (time: %TIME%) >> "!LOGFILE!"
+if "!CMD!"=="watch" goto :report
 if !EXITCODE! NEQ 0 if !TRIES! LSS 3 (
     echo  [!CMD!] retry in 300s >> "!LOGFILE!"
     ping 127.0.0.1 -n 301 > nul
