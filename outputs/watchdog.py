@@ -370,10 +370,10 @@ def check_signals():
     """신호 생성 — 평일 18:35 이후, 오늘 live_signal/kis_signal 로그가 있나(=작업 실행됨)."""
     out = []
     if IS_TRADING_DAY and _after("18:35"):
-        out.append(("sig_kiwoom", "키움 신호생성(18:30)", _ran_today("live_signal_*.log"),
+        out.append(("sig_kiwoom", "본계좌 신호생성(18:30)", _ran_today("live_signal_*.log"),      # [§157] 이름만
                     "오늘 live_signal 미실행"))
-        out.append(("sig_kis", "KIS 신호생성(18:31)", _ran_today("kis_signal_*.log"),
-                    "오늘 kis_signal 미실행"))
+        out.append(("sig_kis", "가상매매 신호·재계산(18:31)", _ran_today("kis_signal_*.log"),
+                    "오늘 18:31 작업(run_kis_signal) 미실행"))
     return out
 
 

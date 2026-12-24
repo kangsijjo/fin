@@ -442,6 +442,13 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--real-only" in argv:          # [§132] 본계좌 신호 재검증 — 본계좌 설정 전략만 다시(모의 신호 CSV 는 건드리지 않음)
         return main_real_only()
+    try:                               # [§157] 키움 모의(안C)를 끝냈으면 모의 신호는 안 만들고 본계좌 신호만
+        import retired as _RT
+        if _RT.is_retired("kiwoom"):
+            print(f"[모의] {_RT.note('kiwoom')} — 모의 신호(paper_signals.csv)는 만들지 않음 · 본계좌 신호만")
+            return main_real_only()
+    except ImportError:
+        pass
     acc = LC.account("kiwoom")
     print("=== Paper Trading 신호 감지 v5 (키움 — 설정: db/live_config.json) ===")
     print(f"실행 시각: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")

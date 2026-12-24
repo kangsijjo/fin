@@ -107,11 +107,14 @@ def _load_endpoint(date_str):
 def target_codes():
     """수집 대상 종목: 최근 60일 신호 + 최신 ranking 상위."""
     codes = []
-    if os.path.exists("./paper_signals.csv"):
-        s = pd.read_csv("./paper_signals.csv", dtype={"code": str})
-        s["signal_date"] = s["signal_date"].astype(str)
-        cutoff = (datetime.today() - timedelta(days=90)).strftime("%Y%m%d")
-        codes += s[s["signal_date"] >= cutoff]["code"].str.zfill(6).tolist()
+    cutoff = (datetime.today() - timedelta(days=90)).strftime("%Y%m%d")
+    try:                                         # [§157] 본계좌·가상매매·옛 모의 신호 전부(모의 종료 뒤에도 대상이 줄지 않게)
+        import signal_sources as SS
+        for _, r in SS.rows(SS.every(os.path.abspath("."))):
+            if str(r.get("signal_date", "")).replace("-", "")[:8] >= cutoff:
+                codes.append(str(r.get("code", "")).zfill(6))
+    except Exception:
+        pass
     ranks = sorted(glob.glob("./data/rankings/*.csv"))
     if ranks:
         try:

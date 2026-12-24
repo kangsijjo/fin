@@ -95,7 +95,8 @@ def test_dashboard_mock_tab_gone_archive_kept():
     assert h.index('id="tab-strength"') < h.index('id="mock-archive"') < h.index('id="tab-cutmon"'), "강도매매 탭 안"
     for t in ("kiwoom_buy", "kiwoom_sell", "kis_daily", "kis_stopcheck", "kiwoom_status", "kis_status"):
         assert f"runTask('{t}'" not in h
-    assert "runTask('kis_signal'" in h, "신호 생성 버튼은 그대로"
+    assert "runTask('live_signal'" in h and "runTask('virtual_signal'" in h, "[§157] 신호 버튼 = 본계좌 신호 · 가상매매 신호·재계산"
+    assert "runTask('kis_signal'" not in h
     c = srv.app.test_client()
     r = c.post("/api/run/kiwoom_buy", headers={"X-Dashboard-Action": "1"}, environ_base={"REMOTE_ADDR": "127.0.0.1"})
     assert r.status_code == 410

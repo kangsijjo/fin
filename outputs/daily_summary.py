@@ -171,17 +171,18 @@ def main():
     """
 
 
-    # ── 오늘 신호 (paper_signals.csv) ──
+    # ── 오늘 신호 — [§157] 지금 쌓이는 파일(본계좌·가상매매, 끝내지 않은 모의) 각각 ──
     try:
-        p = os.path.join(BASE, "paper_signals.csv")
-        by_strat, total = {}, 0
-        if os.path.exists(p):
-            with open(p, encoding="utf-8-sig") as f:
-                for row in csv.DictReader(f):
-                    if str(row.get("signal_date", "")).strip() == TODAY8:
-                        total += 1
-                        by_strat[row.get("strategy", "?")] = by_strat.get(row.get("strategy", "?"), 0) + 1
-        parts.append(f"• 오늘 신호 {total}건" + (f" ({', '.join(f'{k} {v}' for k, v in by_strat.items())})" if total else ""))
+        import signal_sources as SS
+        segs = []
+        for p in SS.active(BASE):
+            by_strat, total = {}, 0
+            for _, row in SS.rows([p]):
+                if str(row.get("signal_date", "")).strip() == TODAY8:
+                    total += 1
+                    by_strat[row.get("strategy", "?")] = by_strat.get(row.get("strategy", "?"), 0) + 1
+            segs.append(f"{SS.label(p)} {total}" + (f" ({', '.join(f'{k} {v}' for k, v in by_strat.items())})" if total else ""))
+        parts.append("• 오늘 신호 — " + " · ".join(segs))
     except Exception as e:
         parts.append(f"• 신호 집계 실패: {str(e)[:40]}")
 

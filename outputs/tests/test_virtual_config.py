@@ -117,9 +117,11 @@ def test_simulate_without_history_is_unchanged():
     assert [t["code"] for t in ap.simulate(sig, cal, cal, closes, "ai_prob")["trades"]] == ["000001"]
 
 
-def test_virtual_signal_targets_skip_live_strategies(vpath):
+def test_virtual_signal_targets_skip_live_strategies(vpath, monkeypatch):
     import live_config as LC
     import virtual_signal as VS
+    import retired as RT
+    monkeypatch.setattr(RT, "RETIRED", {})          # 모의계좌가 돌던 때의 규칙(§157 전) — 모의가 만드는 전략은 건너뜀
     live_eng = LC.load()["accounts"]["kis"]["strategies"][0]["engine"]
     rows = [{"engine": live_eng, "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 20},
             {"engine": "bo_60d_mkt", "slots": 3, "exempt": False, "stop": None, "take": None, "holding": 20}]

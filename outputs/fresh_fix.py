@@ -21,7 +21,7 @@ FIX = {
     "foreign_ratio":    ("외국인 지분율", "외국인 지분율", ""),
     "news":             ("뉴스/공시", "뉴스/공시", ""),
 }
-SIGNAL_BUTTONS = ("키움 신호", "KIS 신호")
+SIGNAL_BUTTONS = ("본계좌 신호", "가상매매 신호·재계산")   # [§157] 모의계좌 종료 뒤 이름
 
 
 def label(table):

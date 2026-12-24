@@ -318,6 +318,13 @@ def detect_gc_for3d(df, last_date, all_dates, name_cache):
 
 # ─── 메인 ─────────────────────────────────────────────────────────────────────
 def main():
+    try:                               # [§157] KIS 모의(안D)를 끝냈으면 아무것도 안 함 — 가상매매 전략 신호는 virtual_signal.py 가 직접
+        import retired as _RT
+        if _RT.is_retired("kis"):
+            print(f"[KIS 신호] {_RT.note('kis')} — 신호를 만들지 않음(가상매매 신호는 virtual_signal.py)")
+            return 0
+    except ImportError:
+        pass
     print(f"[kis_signal] 실행: {datetime.now():%Y-%m-%d %H:%M}")
 
     print("[kis_signal] macro_daily 로드 중...")

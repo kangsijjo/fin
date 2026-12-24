@@ -169,7 +169,7 @@ def main():
         except Exception:
             txt = ""
         exit0 = "ExitCode=0" in txt
-        m = re.search(r"합계\s+총\s+(\d+)건", txt)
+        m = re.search(r"합계\s+총\s+(\d+)건", txt) or re.search(r"\[본계좌\] 신호 (\d+)건", txt)   # [§157] 본계좌만 도는 날
         cnt = m.group(1) if m else "?"
         # [2026-08-20 문구 수정] 이 숫자는 '전략이 뽑은 후보 수'이고, 하루요약의
         # "오늘 신호 N건"은 '중복 제외 후 CSV 에 새로 저장된 수'다. 같은 메시지 안에서
@@ -180,12 +180,16 @@ def main():
     else:
         chk(False, "오늘 live_signal 실행", "오늘 로그 없음 (18:30 전이거나 미실행)")
 
-    pcsv = os.path.join(BASE, "paper_signals.csv")
-    if os.path.exists(pcsv):
-        chk(_mtime_min(pcsv) < 1440, "paper_signals.csv 갱신",
-            f"최종수정 {datetime.fromtimestamp(os.path.getmtime(pcsv)).strftime('%m-%d %H:%M')}")
-    else:
-        chk(False, "paper_signals.csv", "파일 없음")
+    # [§157] 모의계좌 종료 뒤 — 지금 쌓이는 신호 파일(본계좌·가상매매)의 최신 신호일. 신호 0건인 날도 있어 '파일 갱신'이 아니라
+    #   '최근 7일 안에 신호가 있었나'로 본다(본계좌 3개 전략만이면 하루 0건이 흔함).
+    try:
+        import signal_sources as SS
+        last = SS.latest_date(SS.active(BASE))
+        age = (datetime.now() - datetime.strptime(last, "%Y%m%d")).days if last else None
+        chk(age is not None and age < 7, "신호 파일(본계좌·가상매매)",
+            f"최신 신호일 {last}" if last else "신호 기록 없음")
+    except Exception as e:
+        chk(False, "신호 파일(본계좌·가상매매)", f"확인 실패: {str(e)[:60]}")
 
     # 4) 전략 랩 오늘 산출물
     lab = glob.glob(os.path.join(BASE, "results", f"strategy_lab_{TODAY}.csv"))

@@ -306,6 +306,17 @@ MACRO_DAILY = BASE / "macro_data" / "daily"
 
 PAPER_CSV       = BASE / "paper_signals.csv"
 KIS_SIGNALS_CSV = BASE / "kis_paper_signals.csv"
+
+
+def _sig_view_csv():
+    """[§157] 화면의 '활성 신호·오늘 신호'가 볼 파일 — 키움 모의(안C)를 끝냈으면 본계좌 신호(db/kiwoom_real/signals.csv)."""
+    try:
+        import retired as _RT
+        if _RT.is_retired("kiwoom"):
+            return BASE / "db" / "kiwoom_real" / "signals.csv"
+    except Exception:
+        pass
+    return PAPER_CSV
 STRENGTH_LOG_CSV = BASE / "db" / "signal_strength_log.csv"
 CUT_MONITOR_CSV  = BASE / "db" / "strength_cut_monitor.csv"   # 전략별임계 모니터(Phase 1)
 INTRADAY_CACHE  = BASE / "db" / "kiwoom" / "intraday_cache.json"
@@ -472,17 +483,16 @@ def get_health():
         issues.append({"sev": "warn",
                        "msg": f"{FF.label(f['table'])} {f['age_days']}일 정체(최신 {f['latest']})",
                        "fix": FF.fix(f["table"])})
-    # 신호 정체 — paper_signals 최신 signal_date 가 오래됐으면 신호생성/데이터 이상 신호.
+    # 신호 정체 — 지금 쌓이는 신호 파일(본계좌·가상매매, §157)의 최신 signal_date 가 오래됐으면 신호생성/데이터 이상 신호.
     try:
-        if PAPER_CSV.exists():
-            sd = pd.read_csv(PAPER_CSV, dtype={"code": str})
-            if "signal_date" in sd.columns and len(sd):
-                last = str(sd["signal_date"].astype(str).max())[:8]
-                age = (datetime.now() - datetime.strptime(last, "%Y%m%d")).days
-                if age >= 7:
-                    issues.append({"sev": "err",
-                                   "msg": f"신호 {age}일째 없음(최신 {last}) — live_signal/로더 점검",
-                                   "fix": {"sig": True, "button": "·".join(FF.SIGNAL_BUTTONS), "note": ""}})
+        import signal_sources as SS
+        last = SS.latest_date(SS.active(str(BASE)))
+        if last:
+            age = (datetime.now() - datetime.strptime(last, "%Y%m%d")).days
+            if age >= 7:
+                issues.append({"sev": "err",
+                               "msg": f"신호 {age}일째 없음(최신 {last}) — 본계좌·가상매매 신호/로더 점검",
+                               "fix": {"sig": True, "button": "·".join(FF.SIGNAL_BUTTONS), "note": ""}})
     except Exception:
         pass
     return issues
@@ -548,9 +558,11 @@ def get_cheonok():
         "slot_status": [],      # 전략별 슬롯 현황 (v2 추가)
         "strategy_perf": [],    # 전략별 실제 매매 손익 (paper_signals 기준)
     }
-    if PAPER_CSV.exists():
+    _sv = _sig_view_csv()
+    out["signals_file"] = str(_sv.relative_to(BASE)) if str(_sv).startswith(str(BASE)) else str(_sv)
+    if _sv.exists():
         try:
-            df = pd.read_csv(PAPER_CSV, dtype={"code": str})
+            df = pd.read_csv(_sv, dtype={"code": str})
             df["code"] = df["code"].str.zfill(6)
             today_int = int(datetime.today().strftime("%Y%m%d"))  # 20260619 형식 — int 비교
             active = df[df["target_exit_date"] >= today_int] if "target_exit_date" in df.columns else df
@@ -2352,9 +2364,10 @@ def get_candidates():
 
     # ── 기존 시그널 집합 (이미 신호 난 code 목록) ──
     existing_codes = set()
-    if PAPER_CSV.exists():
+    _sv = _sig_view_csv()                          # [§157] 모의(안C)를 끝냈으면 본계좌 신호
+    if _sv.exists():
         try:
-            df = pd.read_csv(PAPER_CSV, dtype={"code": str})
+            df = pd.read_csv(_sv, dtype={"code": str})
             df["code"] = df["code"].str.zfill(6)
             existing_codes = set(df["code"].tolist())
             # 오늘 신규 신호
@@ -2708,7 +2721,9 @@ _RUN_TASKS = {
     # [§110] 매매 예고 텔레그램(주문 없음) — 평소엔 작업 스케줄러가 15:10·20:30 자동(§154). 시간이 안 맞으면 스크립트가 이유를 남기고 끝냄
     "trade_plan_evening":  [_VENV_PYTHON, str(BASE / "trade_plan.py"), "evening"],
     "trade_plan_preclose": [_VENV_PYTHON, str(BASE / "trade_plan.py"), "preclose"],
-    "kis_signal":    [_VENV_PYTHON, str(BASE / "kis_live_signal.py")],
+    "kis_signal":    [_VENV_PYTHON, str(BASE / "kis_live_signal.py")],   # [§157] KIS 모의 종료 — 실행해도 바로 끝남(버튼 없음)
+    # [§157] 가상매매(강도·AI) 신호 + 가상 장부 재계산 — 18:31 작업과 같은 순서(신호 → ai_paper_trader)
+    "virtual_signal": [_VENV_PYTHON, str(BASE / "virtual_signal.py"), "--with-paper"],
     "kis_daily":     [_VENV_PYTHON, str(BASE / "kis_trader.py"), "daily"],
     "kis_status":    [_VENV_PYTHON, str(BASE / "kis_trader.py"), "status"],
     "recheck":       [_VENV_PYTHON, str(BASE / "recollect_guard.py")],   # 구 recheck_collector.py 이름변경 반영
@@ -4927,7 +4942,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </div>
   </div>
   <div class="section">
-    <h2>&#xD65C;&#xC131; &#xC2E0;&#xD638; (paper_signals.csv)</h2>
+    <h2>&#xD65C;&#xC131; &#xC2E0;&#xD638; <span id="ch-sig-file" style="color:#8b949e;font-size:12px;font-weight:400"></span></h2>
     <div id="ch-active-info" style="color:#8b949e;font-size:13px;margin-bottom:8px"></div>
     <table><thead><tr>
       <th>&#xC885;&#xBAA9;</th><th>&#xC804;&#xB7B5;</th><th class="r">&#xC2E0;&#xD638;&#xC77C;</th>
@@ -5501,8 +5516,8 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
       <div style="color:#64748b;font-size:11px;margin:-2px 0 2px 78px">증권사 키를 쓰는 수집(전체·수급·신용/대차·프로그램매매·시간외·재검증·AI 파이프라인)과 본계좌 버튼은 거래일 08:40~09:25·15:00~15:45 엔 막힙니다(자동매매와 키 충돌) · 본계좌 매수·매도는 정규장 안(실제로 09:25~15:00)에만</div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
         <span style="color:#8b949e;font-size:12px;min-width:72px">신호·매매</span>
-        <button class="runbtn" data-sig="1" onclick="runTask('live_signal','키움 신호감지')">키움 신호</button>
-        <button class="runbtn" data-sig="1" onclick="runTask('kis_signal','KIS 신호감지')">KIS 신호</button>
+        <button class="runbtn" data-sig="1" title="[§157] 본계좌 신호 감지 — 평소엔 거래일 18:30 자동. 본계좌 설정 전략으로 오늘 신호를 만들어 db/kiwoom_real/signals.csv 에(주문 없음). 키움 모의(안C)는 끝나서 모의 신호는 안 만듦" onclick="runTask('live_signal','본계좌 신호 감지')">본계좌 신호</button>
+        <button class="runbtn" data-sig="1" title="[§157] 강도·AI 가상매매 전략 전부의 오늘 신호(db/virtual_signals.csv) → 가상 장부 다시 계산. 평소엔 거래일 18:31 자동(주문 없음)" onclick="runTask('virtual_signal','가상매매 신호·재계산')">가상매매 신호·재계산</button>
         <span style="color:#fca5a5;font-size:12px;margin-left:8px">본계좌</span>
         <button class="runbtn" style="border-color:#f59e0b;color:#fcd34d" title="[§132] 본계좌 신호 재검증(주문 없음) — 장중에 본계좌 전략 설정을 바꿨을 때 먼저 누르세요. ① 지금 본계좌 설정으로 오늘 신호(전 거래일 종가 기준)를 다시 만들고(이미 있는 신호는 그대로, 새 전략·빠진 신호만 추가 · 모의계좌 신호는 안 건드림) ② 지금 [본계좌 매수]를 누르면 살 종목·수량·금액을 계산해 텔레그램과 로그로 보여 줍니다(1~3분). 확인 뒤 [본계좌 매수]. 거래일 09:25~15:00" onclick="realRunTask('real_signal_check','본계좌 신호 재검증')">본계좌 신호 재검증</button>
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 지정가 = 전일 종가 +6호가(그보다 오른 종목은 미체결로 남음, §143). 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
@@ -5795,6 +5810,7 @@ function fillCheonok(ch){
   const cap=Number(ch.final_capital||0);
   setTxt('ch-cap', cap>=1e8?(cap/1e8).toFixed(2)+'억':fmt(cap));
   setTxt('ch-active-info', `활성 신호 ${safe(ch.active_count,'0')}건`);
+  setTxt('ch-sig-file', ch.signals_file?`(${ch.signals_file})`:'');   // [§157] 모의 종료 뒤 본계좌 신호
   const sigs=ch.signals||[];
   setHtml('ch-signals', sigs.length?sigs.map(r=>
     `<tr><td style="font-weight: 500;">${r.code||''} ${r.name||''}</td><td style="color:#9ca3af;font-size:12px">${r.strategy||''}</td>

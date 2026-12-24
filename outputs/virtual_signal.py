@@ -47,11 +47,18 @@ def append(rows, path=SIGNALS_CSV):
 
 
 def targets(today=None):
-    """[(엔진, 라이브이름, 보유일)] — 가상 설정 전략 중 모의계좌가 운용하지 않는 것."""
+    """[(엔진, 라이브이름, 보유일)] — 가상 설정 전략 중 모의계좌가 운용하지 않는 것.
+    [§157] 끝낸 모의계좌(retired)는 신호를 안 만드니 '운용하지 않는 것'으로 본다 → 그 전략도 여기서 만든다."""
     import live_config as LC
     import virtual_config as VC
+    try:
+        import retired as RT
+    except ImportError:
+        RT = None
     live = set()
     for a in LC.ACCOUNTS:
+        if RT and RT.is_retired(a):
+            continue
         live |= set(LC.account(a)["priority"])
     active, pending = VC.state(today)
     out = {}
@@ -118,5 +125,14 @@ def main():
     return 0
 
 
+def main_with_paper():
+    """[§157] 대시보드 [가상매매 신호·재계산] — 신호를 만든 뒤 강도·AI 가상 장부를 다시 계산(18:31 작업과 같은 순서)."""
+    rc = main()
+    import subprocess
+    r = subprocess.run([sys.executable, "-u", os.path.join(HERE, "ai_paper_trader.py")], cwd=HERE)
+    print(f"[가상매매] ai_paper_trader 종료 코드 {r.returncode}")
+    return rc or r.returncode
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main_with_paper() if "--with-paper" in sys.argv[1:] else main())
