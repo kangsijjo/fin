@@ -2705,7 +2705,7 @@ _RUN_TASKS = {
     # [§132] 본계좌 신호 재검증 — 장중에 바꾼 본계좌 설정으로 오늘 신호를 다시 만들고, 지금 [본계좌 매수]를 누르면 살 종목을
     #   주문 없이 계산 → 텔레그램. 확인 뒤 [본계좌 매수]. 주문·원장 변경 없음.
     "real_signal_check": [_VENV_PYTHON, str(BASE / "real_signal_check.py")],
-    # [§110] 매매 예고 텔레그램(주문 없음) — 평소엔 작업 스케줄러가 15:10·19:00 자동. 시간이 안 맞으면 스크립트가 이유를 남기고 끝냄
+    # [§110] 매매 예고 텔레그램(주문 없음) — 평소엔 작업 스케줄러가 15:10·20:30 자동(§154). 시간이 안 맞으면 스크립트가 이유를 남기고 끝냄
     "trade_plan_evening":  [_VENV_PYTHON, str(BASE / "trade_plan.py"), "evening"],
     "trade_plan_preclose": [_VENV_PYTHON, str(BASE / "trade_plan.py"), "preclose"],
     "kis_signal":    [_VENV_PYTHON, str(BASE / "kis_live_signal.py")],
@@ -3626,7 +3626,7 @@ def _real_perf(snap, cf, today=None, principal=None):
     [§150] principal(사용자가 넣은 원금 {amount, date}) 이 있으면 원금 = 그 금액 + 기준일 '뒤'의 키움 입출금,
     투자 시작일 = 기준일. (키움 입출금 내역에 실제 입금이 안 보여서 — 12-21 확인)
     원금 = 입금 − 출금(키움 입출금 내역, cashflow.json). 현재 평가 = 총평가 − 직접 보유 종목의 평가손익
-    (= 예수금 + 자동매매 보유 평가 + 직접 보유는 산 값 그대로) → 직접 산 종목의 오르내림은 빼고 자동매매 성과만.
+    (= 주문가능(100% 현금, 정산 전 매도 대금 포함) + 자동매매 보유 평가 + 직접 보유는 산 값 그대로) → 직접 산 종목의 오르내림은 빼고 자동매매 성과만.
     투자 시작일 = 10만 원 이상 첫 입금일(소액 시험 입금은 날짜에서 뺌)."""
     if principal and snap:
         base = str(principal["date"])
@@ -3732,6 +3732,18 @@ def get_kiwoom_real():
     lc, _ = RA.read_json("loss_check.json")
     out["loss_check"] = lc or {}
     out["missed"] = _real_missed()                                       # [§122] 칸이 차서 못 산 신호
+    try:                                                                 # [§156] 편입한 종목 — 다음 잔고 조회 전에도 자동매매로 보이게
+        import real_manual as RM
+        _ad = RM.adopted()
+        _led = {str(c).zfill(6): r for c, r in RM._ledger_df().set_index("code").iterrows()} if _ad else {}
+        for p in out.get("positions") or []:
+            c = str(p.get("code", "")).zfill(6)
+            if c in _ad:
+                p["adopted"] = {"date": _ad[c].get("date"), "strategy": _ad[c].get("strategy")}
+                if not p.get("bot") and c in _led:
+                    p["bot"], p["bot_qty"], p["strategy"] = True, int(float(_led[c].get("qty") or p.get("qty") or 0)), _ad[c].get("strategy")
+    except Exception as e:
+        print(f"[real] 편입 표시 실패: {e}")
     try:                                                                 # [§138] 직접 매매 기록(자동 대조 + 수동)
         import real_manual as RM
         out["manual"] = {"rows": RM.recent(40), "probe": (REAL_DIR / "manual_probe.json").exists()}
@@ -3756,7 +3768,10 @@ def get_kiwoom_real():
                      "score_label": LC.REAL_SCORE_VERSIONS.get(A.get("strength_version", "v2"), ""),
                      "min_strength": A.get("min_strength"), "min_ai": A.get("min_ai"),                  # [§96.9]
                      "score_by": A.get("score_by") or {},
-                     "min_by": A.get("min_strength_by") or {}}
+                     "min_by": A.get("min_strength_by") or {},
+                     "rules": {s: {"holding": (A.get("holding") or {}).get(s) or 20,                       # [§156] 편입 안내용
+                                   "stop": (A.get("stop") or {}).get(s), "take": (A.get("take") or {}).get(s)}
+                               for s in (A.get("priority") or [])}}
     out["dryrun"] = _real_dryrun_rows()
     try:
         led = pd.read_csv(REAL_DIR / "kiwoom_positions.csv", dtype=str) if (REAL_DIR / "kiwoom_positions.csv").exists() else None
@@ -3810,6 +3825,127 @@ def api_real_mode():
     rec = RA.set_mode(mode, note=str(b.get("note", ""))[:200], who="dashboard")
     return jsonify({"ok": True, "mode": RA.mode_info(), "msg": f"모드: {RA.MODES[mode]}",
                     "changed_at": rec.get("changed_at")})
+
+
+_FLOW_PROC: dict = {}   # [§152] 수급맵 수동 수집
+
+
+@app.route("/api/flow")
+def api_flow():
+    """[§152] 실시간 수급맵 최신 판(db/flow/latest.json) — 조회 전용."""
+    import flow_map as FM
+    d = FM.load_latest() or {}
+    age = None
+    try:
+        age = round((datetime.now() - datetime.strptime(d.get("at", ""), "%Y-%m-%d %H:%M")).total_seconds() / 60, 1)
+    except Exception:
+        pass
+    p = _FLOW_PROC.get("p")
+    return jsonify({"ok": bool(d), "data": d, "age_min": age, "running": bool(p and p.poll() is None),
+                    "in_window": FM.in_window()})
+
+
+@app.route("/api/flow/series")
+def api_flow_series():
+    import flow_map as FM
+    code = str(request.args.get("code", "")).zfill(6)
+    day = str(request.args.get("date", "")) or datetime.now().strftime("%Y%m%d")
+    if not code.isdigit() or not day.isdigit():
+        return jsonify({"ok": False, "msg": "코드·날짜가 이상합니다"}), 400
+    return jsonify({"ok": True, "code": code, "series": FM.day_series(code, day)})
+
+
+@app.route("/api/flow/run", methods=["POST"])
+def api_flow_run():
+    """[§152] 수급맵 지금 한 번 수집(조회 전용 — 주문 없음)."""
+    if not _same_origin_action(request):
+        return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
+    p = _FLOW_PROC.get("p")
+    if p and p.poll() is None:
+        return jsonify({"ok": False, "msg": "이미 수집 중입니다"}), 409
+    logf = open(str(BASE / "logs" / "flow_manual.log"), "w", encoding="utf-8")
+    _FLOW_PROC["p"] = _sp.Popen([_VENV_PYTHON if os.path.exists(_VENV_PYTHON) else sys.executable,
+                                 str(BASE / "flow_map.py"), "--force"], cwd=str(BASE), stdout=logf,
+                                stderr=_sp.STDOUT, creationflags=_NO_WIN)
+    return jsonify({"ok": True, "msg": "수집 시작(30초~1분)"})
+
+
+_HR_PROCS: dict = {}   # [§151] 보유 재점검 code -> Popen
+
+
+def _hr_running(code):
+    p = _HR_PROCS.get(code)
+    return bool(p and p.poll() is None)
+
+
+@app.route("/api/real/reassess", methods=["GET", "POST"])
+def api_real_reassess():
+    """[§151] 본계좌 보유 재점검(주문 없음). GET ?code= → 마지막 결과·진행 상태.
+    POST {code, ai} → hold_reassess.py 를 따로 실행(일봉 전체를 읽는 계산이라 대시보드 프로세스 밖에서).
+    ai=true 면 계산 뒤 PC 의 Claude Code(claude -p, 구독 로그인)로 설명·뉴스 확인."""
+    import hold_reassess as HR
+    if request.method == "GET":
+        code = str(request.args.get("code", "")).zfill(6)
+        r = HR.load_result(code) or {}
+        return jsonify({"ok": True, "result": r, "running": _hr_running(code), "claude": bool(HR.find_claude())})
+    if not _same_origin_action(request):
+        return jsonify({"ok": False, "msg": "대시보드 페이지에서만 실행할 수 있습니다(CSRF 차단)"}), 403
+    if not _can_act(request):
+        return jsonify({"ok": False, "msg": "이 PC 또는 로그인한 Tailscale 기기(폰)에서만 할 수 있습니다"}), 403
+    b = request.get_json(silent=True) or {}
+    code = str(b.get("code", "")).strip().zfill(6)
+    if not code.isdigit() or len(code) != 6:
+        return jsonify({"ok": False, "msg": "종목코드가 이상합니다"}), 400
+    if not HR.position_info(code, real_dir=str(REAL_DIR)):
+        return jsonify({"ok": False, "msg": "본계좌 자동매매 보유 종목만 점검할 수 있습니다"}), 400
+    if _hr_running(code):
+        return jsonify({"ok": False, "msg": "이미 계산 중입니다 — 잠시 뒤 결과가 보입니다"}), 409
+    ai = bool(b.get("ai"))
+    old = HR.load_result(code) or {}
+    ai_only = ai and old.get("ok") and old.get("today") == datetime.now().strftime("%Y%m%d") and not b.get("recompute")
+    if not ai_only:
+        try:
+            import market_calendar as MC
+            if MC.heavy_start_blocked():
+                return jsonify({"ok": False, "msg": "지금은 매매·수집 시간이라 무거운 계산을 시작하지 않습니다 — "
+                                                    + MC.heavy_hours_text()}), 409
+        except Exception:
+            pass
+    if ai and not HR.find_claude():
+        return jsonify({"ok": False, "msg": "이 PC 에서 Claude Code(claude)를 찾지 못했습니다 — 설치·로그인 방법은 설명서 §151. "
+                                            "그동안은 [질문 복사]로 Claude 앱에 붙여 넣어 물어볼 수 있습니다"}), 400
+    cmd = [_VENV_PYTHON if os.path.exists(_VENV_PYTHON) else sys.executable, str(BASE / "hold_reassess.py"), "--code", code]
+    if ai:
+        cmd.append("--ai-only" if ai_only else "--ai")
+    logf = open(str(BASE / "logs" / f"hold_reassess_{code}.log"), "w", encoding="utf-8")
+    _HR_PROCS[code] = _sp.Popen(cmd, cwd=str(BASE), stdout=logf, stderr=_sp.STDOUT, creationflags=_NO_WIN)
+    return jsonify({"ok": True, "msg": "Claude 에게 묻는 중(보통 1~3분)" if ai_only else
+                    ("계산 + Claude 설명 시작(몇 분)" if ai else "계산 시작(보통 1분 안팎)")})
+
+
+@app.route("/api/real/adopt", methods=["POST"])
+def api_real_adopt():
+    """[§156] 직접 산 보유 종목을 자동매매로 편입 {code, strategy, date} / 되돌리기 {code, undo:true}.
+    편입하면 그 전략 규칙(보유일·손절·익절)으로 프로그램이 자동 매도하고 전략 칸 1개를 쓴다. 주문은 내지 않는다."""
+    g = _real_guard(request)
+    if g:
+        return g
+    import real_manual as RM
+    import live_config as LC
+    b = request.get_json(silent=True) or {}
+    code = str(b.get("code", "")).strip()
+    if b.get("undo"):
+        ok, msg = RM.unadopt(code)
+        return jsonify({"ok": ok, "msg": msg}), (200 if ok else 400)
+    A = LC.account("kiwoom_real")
+    strat = str(b.get("strategy", "")).strip()
+    if strat not in (A.get("priority") or []):
+        return jsonify({"ok": False, "msg": "본계좌에서 쓰는 전략만 고를 수 있습니다"}), 400
+    hold = (A.get("holding") or {}).get(strat) or 20
+    ok, msg = RM.adopt(code, strat, b.get("date"), hold)
+    return jsonify({"ok": ok, "msg": msg}), (200 if ok else 400)
 
 
 @app.route("/api/real/principal", methods=["POST"])
@@ -4714,6 +4850,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="tab active"  onclick="showTab('overview')">&#x1F4CA; &#xAC1C;&#xC694;</div>
   <div class="tab"         onclick="showTab('cheonok')">&#x1F4CC; &#xCC9C;&#xC5B5;&#xC774;</div>
   <div class="tab"         onclick="showTab('real')">&#x1F4B0; &#xBCF8;&#xACC4;&#xC88C;</div>
+  <div class="tab"         onclick="showTab('flowmap')">&#x1F4CA; 수급맵</div>
   <div class="tab"         onclick="showTab('strength')">&#x1F4AA; &#xAC15;&#xB3C4;&#xB9E4;&#xB9E4;</div>
   <div class="tab"         onclick="showTab('cutmon')">&#x1F9EA; &#xC784;&#xACC4;&#xBAA8;&#xB2C8;&#xD130;</div>
   <div class="tab"         onclick="showTab('backtest')">&#x1F4C8; &#xBC31;&#xD14C;&#xC2A4;&#xD2B8;</div>
@@ -4823,10 +4960,11 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="section">
     <h2>본계좌 보유 종목 <span style="color:#8b949e;font-size:11px;font-weight:400">— '자동매매' 표시만 프로그램이 사고팝니다. '직접 보유'는 절대 건드리지 않음</span></h2>
     <table><thead><tr>
-      <th>종목</th><th>구분</th><th class="r">수량(자동매매분)</th><th class="r">평균단가</th><th class="r">현재가</th><th class="r">평가금액</th><th class="r">손익(원)</th><th class="r">손익률</th>
+      <th>종목</th><th>구분</th><th class="r">수량(자동매매분)</th><th class="r">평균단가</th><th class="r">현재가</th><th class="r">평가금액</th><th class="r">손익(원)</th><th class="r">손익률</th><th></th>
     </tr></thead>
-    <tbody id="real-pos"><tr><td colspan="8" style="color:#8b949e;text-align:center">스냅샷 없음</td></tr></tbody>
+    <tbody id="real-pos"><tr><td colspan="9" style="color:#8b949e;text-align:center">스냅샷 없음</td></tr></tbody>
     </table>
+    <div id="real-reassess" style="margin-top:12px"></div>
   </div>
   <div class="section">
     <h2>🈵 칸이 차서 못 산 신호 <span id="real-missed-note" style="color:#8b949e;font-size:11px;font-weight:400">— 강도는 통과했는데 빈 칸이 없어 차례가 오지 않은 신호(최근 30일) · '이후'는 신호 종가 대비 최근 종가 (§122)</span></h2>
@@ -4887,6 +5025,29 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
 </div>
 
 <!-- ===== 강도매매 ===== -->
+<!-- ===== [§152] 실시간 수급맵 (조회 전용) ===== -->
+<div id="tab-flowmap" class="tab-content">
+  <div class="section">
+    <h2>📊 실시간 수급맵 <span id="fm-at" style="color:#8b949e;font-size:11px;font-weight:400"></span>
+      <button class="runbtn" style="margin-left:8px" onclick="fmRun()">지금 수집</button></h2>
+    <div style="font-size:12px;color:#94a3b8;margin-bottom:8px">장중 2분마다 키움에서 받음(주문 없음). 외국인 = 거래소 잠정(하루 몇 번 갱신) · <b>외국계 창구 포함</b> = 창구 추정까지 더한 값(더 자주 바뀜) · 기관 = 거래소 잠정 · 프로그램 = 실시간에 가장 가까움. 모두 장중 추정·잠정이며 확정치는 장 마감 뒤 일봉에 들어옵니다. 단위 억 원.</div>
+    <div class="stats-row" id="fm-totals"></div>
+  </div>
+  <div class="section">
+    <h2>보유 종목 수급 <span style="color:#8b949e;font-size:11px;font-weight:400">— 본계좌 자동매매 보유 · 외국인+기관 매도가 몰리고 프로그램도 순매도면 텔레그램(⚠️ 주의 ≥ max(5억, 거래대금 10%) · 🚨 경고 ≥ max(20억, 20%))</span></h2>
+    <div id="fm-holds"></div>
+  </div>
+  <div class="section">
+    <h2>종목 수급 순위 <span style="color:#8b949e;font-size:11px;font-weight:400">— 종목을 누르면 오늘 장중 흐름</span></h2>
+    <div id="fm-series" style="margin-bottom:10px"></div>
+    <div id="fm-ranks" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px"></div>
+  </div>
+  <div class="section">
+    <h2>업종별 수급 <span style="color:#8b949e;font-size:11px;font-weight:400">— 거래소 업종 기준(외국인·기관·개인 순매수, 억 원)</span></h2>
+    <div id="fm-sect" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px"></div>
+  </div>
+</div>
+
 <div id="tab-strength" class="tab-content">
   <div class="section" id="vc-strength-sec">
     <h2>🧪 AI·강도 가상매매 전략 설정 <span style="color:#8b949e;font-size:11px;font-weight:400">— 아래 '가상매매 실행' 두 포트폴리오의 전략·슬롯·기준·손절·익절을 골라 다음 거래일 신호부터 적용 (두 번 확인 · 실계좌 무관)</span></h2>
@@ -5347,7 +5508,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매수 — 09:00 자동 매수가 실패했을 때. 오늘 신호 중 아직 안 산 종목만(오늘 산 종목은 다시 안 삼), 주문가능 현금 ÷ 남은 빈 칸, 지정가 = 전일 종가 +6호가(그보다 오른 종목은 미체결로 남음, §143). 매수 전 일일 손실 한도 점검. 거래일 09:25~15:00 에만(자동매매 시간·장 밖은 막힘). 모드가 실주문이면 실제 돈" onclick="realRunTask('real_buy','본계좌 매수')">본계좌 매수</button>
         <button class="runbtn" style="border-color:#ef4444;color:#fca5a5" title="[§109] 본계좌 매도 — 15:21 자동 매도가 실패했을 때. 만기·손절·급락 대상만 시장가(오늘 판 종목은 다시 안 팜, 프로그램이 산 종목만). 거래일 09:25~15:00 에만. 모드가 실주문이면 실제 돈" onclick="realRunTask('real_sell','본계좌 매도')">본계좌 매도</button>
         <button class="runbtn" style="border-color:#7f1d1d" title="본계좌 잔고 조회(주문 없음) — 본계좌 탭 [본계좌 잔고 조회]와 같음" onclick="realRunTask('real_status','본계좌 잔고',5000)">본계좌 잔고</button>
-        <button class="runbtn" style="border-color:#38bdf8" title="[§110] 내일 아침 매매 예고 → 텔레그램(주문 없음) — 본계좌·키움 모의·KIS 모의 각자 지금 잔고·빈 칸·점수 순으로 내일 09:00 에 살 종목(+KIS 09:01 손절 매도). 평소엔 거래일 19:00 자동 · 16:00 뒤에만" onclick="runTask('trade_plan_evening','내일 매매 예고')">내일 매매 예고</button>
+        <button class="runbtn" style="border-color:#38bdf8" title="[§110] 내일 아침 매매 예고 → 텔레그램(주문 없음) — 본계좌·키움 모의·KIS 모의 각자 지금 잔고·빈 칸·점수 순으로 내일 09:00 에 살 종목(+KIS 09:01 손절 매도). 평소엔 거래일 20:30 자동(애프터마켓 20:00 마감 뒤, §154) · 16:00 뒤에만 · 본계좌 지정가는 오늘 정규장 종가 +6호가, 애프터 가격은 참고" onclick="runTask('trade_plan_evening','내일 매매 예고')">내일 매매 예고</button>
         <button class="runbtn" style="border-color:#38bdf8" title="[§110] 마감 전 매매 예고 → 텔레그램(주문 없음) — ① 오늘 15:21 매도(만기·손절·급락)·빈 칸 보조 매수 ② 내일 살 예비 후보(장중 기준). 평소엔 거래일 15:10 자동 · 09:00~15:17 에만" onclick="runTask('trade_plan_preclose','마감 전 매매 예고')">마감 전 예고</button>
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
@@ -5421,11 +5582,12 @@ function safe(v,fallback='-'){return (v===null||v===undefined||v==='')?fallback:
 function fmtB(n){const v=Number(n||0);if(v>=1e8)return (v/1e8).toFixed(1)+'억';if(v>=1e4)return (v/1e4).toFixed(0)+'만';return fmt(v)}
 
 function showTab(id){
-  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','real','strength','cutmon','backtest','stratcurve','aimodel','datalogs'][i]===id));
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','real','flowmap','strength','cutmon','backtest','stratcurve','aimodel','datalogs'][i]===id));
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.toggle('active',t.id==='tab-'+id));
   if(id==='backtest' && typeof pbtInit==='function') pbtInit();   // 기간 백테스트 테스트기(2026-10-18) — 처음 열 때 1회 로드
   if(id==='backtest' && typeof uniLoad==='function') uniLoad();   // [2026-12-07] 국내 전체 확장 검증 — 열 때마다 새로
   if(id==='real' && typeof realLoad==='function') realLoad();     // [§96] 본계좌 — 열 때마다 새로
+  if(typeof fmTab==='function') fmTab(id==='flowmap');              // [§152] 수급맵 — 열려 있는 동안 1분마다 새로
   if(id==='stratcurve' && typeof scLoad==='function') scLoad();   // [2026-12-08] 전략별 곡선 — 열 때마다 새로
   if((id==='real'||id==='mock') && typeof lcLockRefresh==='function') lcLockRefresh();   // [§108] 설정 잠금 상태 새로
 }
@@ -7591,6 +7753,123 @@ async function _realPost(url,body){
   let d={}; try{ d=await r.json(); }catch(e){ d={ok:false,msg:'응답 해석 실패 ('+r.status+')'}; } return d;
 }
 // [§138] 직접 매매 기록
+// [§152] 실시간 수급맵
+let _fmTimer=null;
+function fmTab(on){ clearInterval(_fmTimer); _fmTimer=null; if(on){ fmLoad(); _fmTimer=setInterval(fmLoad,60000); } }
+const _eok=v=>v==null?'-':((v>0?'+':'')+(v/100).toLocaleString(undefined,{maximumFractionDigits:1}));
+function _fmSpark(pts,keys,cols,w,h){
+  pts=(pts||[]).filter(p=>p); if(pts.length<2) return '<span style="color:#64748b;font-size:11px">흐름 자료 부족</span>';
+  let lo=0,hi=0; pts.forEach(p=>keys.forEach(k=>{lo=Math.min(lo,p[k]||0);hi=Math.max(hi,p[k]||0);}));
+  if(hi===lo){hi+=1;}
+  const X=i=>(i/(pts.length-1))*(w-4)+2, Y=v=>h-2-((v-lo)/(hi-lo))*(h-4);
+  const z=`<line x1="0" x2="${w}" y1="${Y(0)}" y2="${Y(0)}" stroke="#334155" stroke-dasharray="2,2"/>`;
+  return `<svg width="${w}" height="${h}" style="vertical-align:middle">${z}${keys.map((k,j)=>`<polyline fill="none" stroke="${cols[j]}" stroke-width="1.5" points="${pts.map((p,i)=>X(i)+','+Y(p[k]||0)).join(' ')}"/>`).join('')}</svg>`;
+}
+function _fmRow(r){
+  return `<tr style="cursor:pointer" onclick="fmSeries('${_lcEsc(r.code)}','${_lcEsc(r.name||'')}')"><td>${_lcEsc(r.name||'')} <span style="color:#64748b;font-size:11px">${_lcEsc(r.code)}</span></td>
+    <td class="r ${clr(r.flu)}">${r.flu>0?'+':''}${(+r.flu||0).toFixed(2)}%</td>
+    <td class="r ${clr(r.fw||r.f)}">${_eok(r.fw||r.f)}</td><td class="r ${clr(r.i)}">${_eok(r.i)}</td>
+    <td class="r ${clr(r.p)}">${_eok(r.p)}</td><td class="r ${clr(r.fi)}" style="font-weight:600">${_eok(r.fi)}</td>
+    <td class="r" style="color:#94a3b8">${r.ratio==null?'-':(r.ratio>0?'+':'')+r.ratio+'%'}</td></tr>`;
+}
+async function fmLoad(){
+  let d; try{ d=await fetch('/api/flow').then(r=>r.json()); }catch(e){ return; }
+  const D=d.data||{}, T=D.totals||{};
+  setHtml('fm-at', D.at?`— ${_lcEsc(D.at)} 기준 (${d.age_min!=null?d.age_min+'분 전':''}) · ${D.n||0}종목 · 호출 ${D.calls||0}회 · ${D.sec||0}초${d.running?' · ⏳ 수집 중':''}${d.in_window?'':' · 장 시간 아님(자동 수집 09:02~15:34)'}`:(d.running?'— ⏳ 수집 중':'— 아직 자료 없음 · [지금 수집]을 누르거나 장중 자동 수집을 기다리세요'));
+  if(!d.ok) return;
+  const st=(v,l)=>`<div class="stat"><div class="v ${clr(v)}" style="font-size:18px">${_eok(v)}억</div><div class="l">${l}</div></div>`;
+  setHtml('fm-totals', st(T.f,'외국인(잠정) 합계')+st(T.fw,'외국인(외국계 창구 포함)')+st(T.i,'기관(잠정) 합계')+st(T.p,'프로그램 합계'));
+  const H=D.holdings||[], lv={0:'',1:'<b style="color:#fbbf24">⚠️ 주의</b>',2:'<b style="color:#ef4444">🚨 경고</b>'};
+  setHtml('fm-holds', H.length?`<table><thead><tr><th>종목</th><th class="r">등락</th><th class="r">외국인(창구)</th><th class="r">기관</th><th class="r">프로그램</th><th class="r">외인+기관</th><th class="r">거래대금 대비</th><th>장중 흐름(외국인 주황·기관 파랑, 거래소 잠정)</th><th>상태</th></tr></thead><tbody>${H.map(r=>{
+      const ch=Array.isArray(r.chart)?_fmSpark(r.chart,['f','i'],['#f59e0b','#38bdf8'],160,34):'<span style="color:#64748b;font-size:11px">'+_lcEsc((r.chart&&r.chart.error)||'-')+'</span>';
+      return _fmRow(r).slice(0,-5)+(`<td>${ch}</td><td>${lv[r.level||0]||'<span style="color:#10b981">보통</span>'}</td></tr>`);
+    }).join('')}</tbody></table>`:'<div style="color:#94a3b8">자동매매 보유 종목 없음</div>');
+  const R=D.rank||{}, tbl=(k,t)=>`<div><div style="font-weight:600;margin-bottom:4px">${t}</div><table><thead><tr><th>종목</th><th class="r">등락</th><th class="r">외국인(창구)</th><th class="r">기관</th><th class="r">프로그램</th><th class="r">외인+기관</th><th class="r">거래대금 대비</th></tr></thead><tbody>${(R[k]||[]).slice(0,20).map(_fmRow).join('')||'<tr><td colspan="7" style="color:#64748b;text-align:center">없음</td></tr>'}</tbody></table></div>`;
+  setHtml('fm-ranks', tbl('buy','🟢 외국인+기관 순매수 상위')+tbl('sell','🔴 외국인+기관 순매도 상위')+tbl('twin_buy','🤝 쌍끌이 매수(외국인·기관 둘 다 사는 중)')+tbl('twin_sell','⛔ 쌍끌이 매도')+tbl('prog_buy','⚙️ 프로그램 순매수 상위')+tbl('prog_sell','⚙️ 프로그램 순매도 상위'));
+  const S=D.sectors||{}, sect=(k,t)=>`<div><div style="font-weight:600;margin-bottom:4px">${t}</div><table><thead><tr><th>업종</th><th class="r">외국인</th><th class="r">기관</th><th class="r">개인</th></tr></thead><tbody>${(S[k]||[]).map(x=>`<tr><td>${_lcEsc(x.name)}</td><td class="r ${clr(x.frgn)}">${x.frgn>0?'+':''}${x.frgn}</td><td class="r ${clr(x.inst)}">${x.inst>0?'+':''}${x.inst}</td><td class="r ${clr(x.ind)}">${x.ind>0?'+':''}${x.ind}</td></tr>`).join('')||'<tr><td colspan="4" style="color:#64748b;text-align:center">없음</td></tr>'}</tbody></table></div>`;
+  setHtml('fm-sect', sect('kospi','코스피')+sect('kosdaq','코스닥'));
+}
+async function fmSeries(code,name){
+  let d; try{ d=await fetch('/api/flow/series?code='+encodeURIComponent(code)).then(r=>r.json()); }catch(e){ return; }
+  const S=d.series||[], last=S[S.length-1]||{};
+  setHtml('fm-series', `<div style="padding:8px;background:#0b1220;border:1px solid #334155;border-radius:8px"><b>${_lcEsc(name)} ${_lcEsc(code)}</b> 오늘 장중(2분 스냅샷 ${S.length}개) — <span style="color:#f59e0b">외국인(잠정)</span> · <span style="color:#fb7185">외국계 창구 포함</span> · <span style="color:#38bdf8">기관</span> · <span style="color:#a78bfa">프로그램</span>
+    <div style="margin-top:6px">${_fmSpark(S,['f','fw','i','p'],['#f59e0b','#fb7185','#38bdf8','#a78bfa'],560,90)}</div>
+    <div style="font-size:12px;color:#94a3b8">마지막(${_lcEsc(last.tm||'-')}): 외국인 ${_eok(last.f)} · 창구 포함 ${_eok(last.fw)} · 기관 ${_eok(last.i)} · 프로그램 ${_eok(last.p)}억 <button class="runbtn" style="font-size:11px;padding:0 6px" onclick="setHtml('fm-series','')">닫기</button></div></div>`);
+}
+async function fmRun(){
+  const r=await _realPost('/api/flow/run',{});
+  if(!r.ok){ alert(r.msg||'실패'); return; }
+  setTimeout(fmLoad,1500); setTimeout(fmLoad,30000); setTimeout(fmLoad,60000);
+}
+// [§151] 보유 재점검 — 과거 같은 전략 매매로 '남은 기간' 결과 + Claude(구독) 설명
+let _hrCode=null, _hrTimer=null, _hrAuto={};
+function hrOpen(code){ _hrCode=code; hrLoad(code); const el=document.getElementById('real-reassess'); if(el) el.scrollIntoView({behavior:'smooth',block:'nearest'}); }
+async function hrLoad(code){
+  let d; try{ d=await fetch('/api/real/reassess?code='+encodeURIComponent(code)).then(r=>r.json()); }catch(e){ return; }
+  hrRender(code,d);
+  clearTimeout(_hrTimer);
+  if(d.running) _hrTimer=setTimeout(()=>hrLoad(code),4000);
+}
+async function hrRun(code,ai,recompute){
+  const r=await _realPost('/api/real/reassess',{code:code,ai:!!ai,recompute:!!recompute});
+  if(!r.ok){ alert(r.msg||'실패'); return; }
+  setTimeout(()=>hrLoad(code),800);
+}
+function hrCopy(){
+  const t=document.getElementById('hr-prompt'); if(!t) return;
+  t.style.display='block'; t.select();
+  let ok=false; try{ ok=document.execCommand('copy'); }catch(e){}
+  if(navigator.clipboard&&window.isSecureContext){ navigator.clipboard.writeText(t.value).then(()=>alert('복사했습니다 — Claude 앱에 붙여 넣으세요')).catch(()=>{}); }
+  else alert(ok?'복사했습니다 — Claude 앱에 붙여 넣으세요':'아래 칸의 글을 길게 눌러 전체 선택·복사하세요');
+}
+function hrRender(code,d){
+  const R=(d&&d.result)||{}, run=d&&d.running, P=R.position||{}, V=R.verdict||{}, G=R.groups||{}, F=R.facts||{};
+  const vc={'보유 유리':'#10b981','매도 유리':'#ef4444','중립':'#fbbf24','판단 어려움':'#94a3b8','오늘 매도 예정':'#38bdf8'}[V.label]||'#94a3b8';
+  const p=v=>v==null?'-':((v>0?'+':'')+v+'%'), sg={'+':'<b style="color:#10b981">＋</b>','−':'<b style="color:#ef4444">－</b>','·':'<span style="color:#64748b">·</span>'};
+  const head=`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+    <b style="font-size:14px">🔍 보유 재점검 — ${_lcEsc(P.name||code)} <span style="color:#64748b">${_lcEsc(code)}</span></b>
+    <button class="runbtn" onclick="hrRun('${code}',false,true)" ${run?'disabled':''}>다시 계산</button>
+    <button class="runbtn" onclick="hrRun('${code}',true,false)" ${run?'disabled':''} title="PC 의 Claude Code(구독 로그인)로 설명·뉴스 확인 — API 과금 없음, 구독 사용량에서 차감">🤖 Claude에게 묻기${d&&d.claude?'':' (미설치)'}</button>
+    <button class="runbtn" onclick="hrCopy()" ${R.prompt?'':'disabled'} title="Claude 앱(폰·PC)에 붙여 넣어 물어보기">질문 복사</button>
+    <button class="runbtn" onclick="_hrCode=null;setHtml('real-reassess','')">닫기</button>
+    ${run?`<span style="color:#fbbf24">⏳ ${_lcEsc(R.stage||'진행 중')}…</span>`:''}</div>`;
+  if(!R.ok){
+    setHtml('real-reassess', `<div class="section" style="background:#111827">${head}<div style="color:#94a3b8">${run?'계산 중입니다(보통 1분 안팎).':(R.msg?_lcEsc(R.msg):'아직 계산한 적이 없습니다 — [다시 계산]을 누르세요.')}</div></div>`);
+    if(!run&&!R.msg&&!R.at&&!_hrAuto[code]){ _hrAuto[code]=1; hrRun(code,false,true); }   // 처음 열 때 한 번만 자동 계산
+    return;
+  }
+  const grp=[['similar',`손익 비슷(±${G.band||'-'}%p)`],['all','아직 보유 중 전체'],['losing','그때 손실 중'],['winning','그때 수익 중']].map(([k,l])=>{
+    const s=G[k]||{}; return s.n?`<tr><td>${l}</td><td class="r">${s.n}</td><td class="r ${clr(s.mean)}">${p(s.mean)}</td><td class="r ${clr(s.med)}">${p(s.med)}</td><td class="r">${s.up}%</td><td class="r ${clr(s.mkt_mean)}">${p(s.mkt_mean)}</td><td class="r" style="color:#94a3b8">${p(s.worst)} ~ ${p(s.best)}</td></tr>`:'';
+  }).join('');
+  const AI=R.ai||R.ai_prev;
+  const ai=AI?(AI.ok?`<div style="margin-top:10px;padding:10px;background:#0b1220;border:1px solid #334155;border-radius:8px;white-space:pre-wrap;font-size:13px;line-height:1.55">${_lcEsc(AI.text)}<div style="color:#64748b;font-size:11px;margin-top:6px">🤖 Claude Code(구독) · ${_lcEsc(AI.at||'')}${R.ai?'':' · 이전 계산 때 답변'}</div></div>`
+      :`<div style="margin-top:8px;color:#ef4444;font-size:12px">Claude 설명 실패: ${_lcEsc(AI.msg||'')}</div>`):'';
+  setHtml('real-reassess', `<div class="section" style="background:#111827">${head}
+    <div style="font-size:15px;margin-bottom:6px"><b style="color:${vc}">${_lcEsc(V.label||'')}</b> <span style="color:#94a3b8;font-size:12px">${_lcEsc(V.why||'')}</span></div>
+    <div style="font-size:12px;color:#94a3b8;margin-bottom:8px">경과 ${R.k}거래일 · 매도 예정 ${String(R.exit_date||'').slice(4,6)}-${String(R.exit_date||'').slice(6)} (오늘 뒤로 ${R.rest}거래일) · 현재가 ${fmt(P.price)}원(${_lcEsc(P.snap_at||'')}) · 실제 ${p(R.actual_pct)} · 전략 기준 ${p(R.r_now)} · 계산 ${_lcEsc(R.at||'')}${R.sec?' ('+R.sec+'초)':''} · 일봉 ${_lcEsc(R.data_last||'')}까지</div>
+    <div style="font-size:13px;line-height:1.7">${(R.reasons||[]).map(x=>`<div>${sg[x.sign]||'·'} ${_lcEsc(x.text)}</div>`).join('')}</div>
+    ${grp?`<table style="margin-top:8px"><thead><tr><th>과거 같은 전략·같은 경과일</th><th class="r">건수</th><th class="r">남은 기간 평균</th><th class="r">중앙값</th><th class="r">오른 비율</th><th class="r">시장 대비</th><th class="r">최악 ~ 최고</th></tr></thead><tbody>${grp}</tbody></table>
+    <div style="font-size:11px;color:#64748b;margin-top:4px">과거 = 이 전략 엔진의 모든 신호(점수 기준·칸 제한 없이), 진입일 시가 매수 · 본계좌 손절/익절/보유일 규칙 그대로 · '지금 판다'와 비교하면 0%가 기준선. 참고 계산이며 판단은 직접.</div>`:''}
+    ${ai}
+    <textarea id="hr-prompt" readonly style="display:none;width:100%;height:140px;margin-top:8px;font-size:11px;background:#0b1220;color:#cbd5e1;border:1px solid #334155">${_lcEsc(R.prompt||'')}</textarea>
+  </div>`);
+}
+// [§156] 직접 산 종목 → 자동매매 편입 / 되돌리기
+async function adoptPick(code,name,qty,sel){
+  const s=sel.value; if(!s) return;
+  const ru=((_real&&_real.config&&_real.config.rules)||{})[s]||{}, p=v=>v==null?'없음':((v*100>0?'+':'')+Math.round(v*1000)/10+'%');
+  const t=new Date(), today=`${t.getFullYear()}${String(t.getMonth()+1).padStart(2,'0')}${String(t.getDate()).padStart(2,'0')}`;
+  const d=window.prompt(`${name}(${code}) ${qty}주를 '${s}' 전략으로 편입합니다.\n실제로 산 날(YYYYMMDD)을 입력하세요 — 그날부터 보유일을 셉니다.`, today);
+  if(d===null){ sel.value=''; return; }
+  if(!window.confirm(`${name} ${qty}주 → ${s}\n· 매수일 ${d} 포함 ${ru.holding||20}거래일째에 프로그램이 자동 매도\n· 손절 ${p(ru.stop)} · 익절 ${p(ru.take)} (매입평균 기준)\n· ${s} 칸 1개 사용 · 전략별 성과에 포함\n편입할까요? (나중에 '되돌리기' 가능)`)){ sel.value=''; return; }
+  const r=await _realPost('/api/real/adopt',{code:code,strategy:s,date:String(d).replace(/[^0-9]/g,'')});
+  alert(r.msg||(r.ok?'편입했습니다':'실패')); realLoad();
+}
+async function adoptUndo(code,name){
+  if(!window.confirm(`${name}(${code}) 편입을 되돌릴까요? 다시 '직접 보유'가 되고 프로그램이 팔지 않습니다.`)) return;
+  const r=await _realPost('/api/real/adopt',{code:code,undo:true});
+  alert(r.msg||(r.ok?'되돌렸습니다':'실패')); realLoad();
+}
 // [§150] 본계좌 투자 원금 직접 입력
 async function realPrincipal(){
   const cur=(_real&&_real.perf&&_real.perf.principal)||{};
@@ -7661,13 +7940,13 @@ async function rmDel(key){
 function rmRender(M){
   const rows=(M&&M.rows)||[]; _rmRows=rows; const d8=x=>x&&x.length===8?x.slice(0,4)+'-'+x.slice(4,6)+'-'+x.slice(6,8):(x||'');
   setHtml('real-manual', rows.length?rows.map(r=>`<tr><td>${d8(String(r.date||''))} <span style="color:#64748b">${_lcEsc(String(r.time||'').slice(0,5))}</span></td>
-    <td>${r.kind==='sell'?'<b style="color:#ef4444">직접 매도</b>':'<span style="color:#94a3b8">매수 주문 취소</span>'}</td>
+    <td>${r.kind==='sell'?'<b style="color:#ef4444">직접 매도</b>':r.kind==='adopt'?'<b style="color:#38bdf8">직접 매수 편입</b>':'<span style="color:#94a3b8">매수 주문 취소</span>'}</td>
     <td>${_lcEsc(r.name||'')} <span style="color:#64748b">${_lcEsc(r.code||'')}</span></td>
     <td class="r">${fmt(Number(r.qty)||0)}${r.kind==='buy_cancel'&&Number(r.filled)>0?` <span style="color:#64748b">(체결 ${fmt(Number(r.filled))})</span>`:''}</td>
     <td class="r">${Number(r.price)?fmt(Number(r.price)):'-'}</td>
     <td style="font-size:12px;color:${r.source==='auto'?'#38bdf8':r.source==='edited'?'#a78bfa':'#fbbf24'}">${r.source==='auto'?'자동 대조':r.source==='edited'?'자동 → 수정':'수동 입력'}</td>
     <td style="font-size:12px;color:#94a3b8">${_lcEsc(r.note||'')}</td>
-    <td style="white-space:nowrap"><button class="runbtn" style="font-size:11px;padding:1px 6px${_rmEditKey===r.key?';border-color:#38bdf8;color:#7dd3fc':''}" data-k="${_lcEsc(r.key||'')}" onclick="rmEdit(this.dataset.k)">수정</button>
+    <td style="white-space:nowrap">${r.kind==='adopt'?'':`<button class="runbtn" style="font-size:11px;padding:1px 6px${_rmEditKey===r.key?';border-color:#38bdf8;color:#7dd3fc':''}" data-k="${_lcEsc(r.key||'')}" onclick="rmEdit(this.dataset.k)">수정</button>`}
       <button class="runbtn" style="font-size:11px;padding:1px 6px" data-k="${_lcEsc(r.key||'')}" onclick="rmDel(this.dataset.k)">지우기</button></td></tr>`).join('')
     :`<tr><td colspan="8" style="color:#8b949e;text-align:center">기록 없음${M&&M.error?' — '+_lcEsc(M.error):''}</td></tr>`);
 }
@@ -7751,11 +8030,15 @@ function realRender(){
     const ev=(r.evlt_amt!=null&&r.evlt_amt!=='')?r.evlt_amt:(Number(r.qty)||0)*(Number(r.cur_price)||0);
     const part=r.bot&&Number(r.bot_qty)!==Number(r.qty)?` <span style="color:#38bdf8">(자동 ${fmt(r.bot_qty)})</span>`:'';
     return `<tr><td style="font-weight:500">${_lcEsc(r.code)} ${_lcEsc(r.name)}</td>
-      <td>${r.bot?'<b style="color:#38bdf8">자동매매</b>'+(r.strategy?' <span style="color:#94a3b8;font-size:11px">'+_lcEsc(r.strategy)+'</span>':''):'<span style="color:#94a3b8">직접 보유</span>'}</td>
+      <td>${r.bot?'<b style="color:#38bdf8">자동매매</b>'+(r.strategy?' <span style="color:#94a3b8;font-size:11px">'+_lcEsc(r.strategy)+'</span>':'')
+          +(r.adopted?` <span style="color:#fbbf24;font-size:11px" title="직접 산 것을 ${_lcEsc(String(r.adopted.date||''))} 매수로 편입(§156)">편입</span> <button class="runbtn" style="font-size:10px;padding:0 5px" onclick="adoptUndo('${_lcEsc(r.code)}','${_lcEsc(r.name)}')">되돌리기</button>`:'')
+        :`<select style="font-size:12px" onchange="adoptPick('${_lcEsc(r.code)}','${_lcEsc(r.name)}',${Number(r.qty)||0},this)" title="매매 예고를 보고 직접 산 종목이면 전략을 고르세요 — 그 전략 규칙으로 프로그램이 자동 매도(§156)"><option value="">직접 보유</option>${((R.config||{}).strategies||[]).map(s=>`<option value="${_lcEsc(s)}">→ ${_lcEsc(s)}</option>`).join('')}</select>`}</td>
       <td class="r">${fmt(r.qty)}${part}</td><td class="r">${fmt(r.avg_price)}</td><td class="r">${fmt(r.cur_price)}</td><td class="r">${fmt(ev)}원</td>
       <td class="r ${clr(r.pnl)}" style="font-weight:600">${r.pnl==null?'-':fmt(r.pnl)+'원'}</td>
-      <td class="r ${clr(r.pnl_pct)}" style="font-weight:600">${r.pnl_pct==null?'-':pct(r.pnl_pct)}</td></tr>`;
-  }).join(''):'<tr><td colspan="8" style="color:#9ca3af;text-align:center">보유 없음(또는 아직 스냅샷 없음)</td></tr>');
+      <td class="r ${clr(r.pnl_pct)}" style="font-weight:600">${r.pnl_pct==null?'-':pct(r.pnl_pct)}</td>
+      <td>${r.bot?`<button class="runbtn" style="font-size:11px;padding:1px 6px" onclick="hrOpen('${_lcEsc(r.code)}')" title="매도 예정일까지 더 들고 갈지 과거 같은 전략 매매로 따져 봄(주문 없음, §151)">보유 재점검</button>`:''}</td></tr>`;
+  }).join(''):'<tr><td colspan="9" style="color:#9ca3af;text-align:center">보유 없음(또는 아직 스냅샷 없음)</td></tr>');
+  if(_hrCode) hrLoad(_hrCode);
   const sideTxt={buy:'<b style="color:#10b981">매수</b>',sell:'<b style="color:#ef4444">매도</b>',tp_sell:'<span style="color:#fbbf24">익절 지정가</span>',buy_cancel:'<span style="color:#94a3b8">매수 취소</span>'};
   const dr=R.dryrun||[];
   setHtml('real-dry', dr.length?dr.slice(0,120).map(r=>`<tr><td class="r" style="font-size:12px">${_lcEsc(_vcD(String(r.date||'')))}</td>

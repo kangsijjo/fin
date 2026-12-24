@@ -32,10 +32,10 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.path.join(HERE, "db", "kiwoom_real")
 FIELDS = ["key", "date", "time", "kind", "code", "name", "qty", "price", "filled", "order_no", "orig_no",
-          "source", "note", "recorded"]
+          "source", "note", "recorded", "strategy"]          # [§156] strategy — 직접 매수 편입 기록용(옛 줄은 빈칸)
 ORDER_FIELDS = ["time", "side", "code", "name", "strategy", "qty", "price", "order_type", "ok", "order_no", "msg"]
 MARK = "[직접]"                       # 이 모듈이 주문 기록에 더한 줄 표시(msg 앞) — 삭제 때 이것만 지움
-KINDS = {"sell": "직접 매도", "buy_cancel": "매수 주문 취소"}
+KINDS = {"sell": "직접 매도", "buy_cancel": "매수 주문 취소", "adopt": "직접 매수 편입"}   # [§156] adopt
 
 
 def _p(name):
@@ -288,6 +288,8 @@ def _strategy_of(code, date):
 def validate(ev):
     """사건 검사 → (정리된 사건, 오류 문구)."""
     kind = str(ev.get("kind", ""))
+    if kind == "adopt":
+        return None, "직접 매수 편입은 보유 종목 표의 '구분'에서 전략을 고르세요"
     if kind not in KINDS:
         return None, "종류는 직접 매도(sell) / 매수 주문 취소(buy_cancel)"
     date = re.sub(r"\D", "", str(ev.get("date", "")))
@@ -361,6 +363,8 @@ def delete(key, _for_update=False):
     if not hit:
         return False, "그런 기록이 없습니다"
     e = hit[0]
+    if e.get("kind") == "adopt":                                 # [§156] 편입 기록 지우기 = 편입 되돌리기
+        return unadopt(e["code"])
     path = _orders_path(e["date"])
     if os.path.exists(path):
         try:
@@ -390,6 +394,8 @@ def update(key, ev):
     if not hit:
         return False, "그런 기록이 없습니다"
     old = hit[0]
+    if old.get("kind") == "adopt":
+        return False, "직접 매수 편입은 수정할 수 없습니다 — 되돌린 뒤 다시 고르세요"
     new = {k: ev.get(k, old.get(k)) for k in ("kind", "date", "code", "qty", "price", "filled", "note")}
     new.update({"time": old.get("time", ""), "order_no": old.get("order_no", ""), "orig_no": old.get("orig_no", ""),
                 "source": "edited" if old.get("source") in ("auto", "edited") else "manual"})
@@ -408,6 +414,135 @@ def update(key, ev):
         record({**old, "source": old.get("source")})
         return False, msg
     return True, "수정 — " + msg
+
+
+# ── [§156 2026-12-23] 직접 산 종목을 자동매매로 편입 ─────────────────────────────────────────────────────────
+#   사용자가 매매 예고를 보고 HTS 에서 직접 산 종목 → 보유 종목 표 '구분'에서 전략을 고르면 프로그램 몫이 된다.
+#   · 원장(kiwoom_positions.csv)에 한 줄: 매수가 = 잔고 매입평균(실체결), 수량 = 지금 잔고 전부,
+#     signal_date = 실제 매수일의 '전 거래일'(→ 진입일 = 실제 매수일, 만기 = 매수일부터 그 전략 보유일째, 사용자 선택).
+#   · 그날 주문 기록에 '성공 매수' 한 줄(order_type 직접 매수 편입, msg [직접]…) — 매매 내역·전략별 성과·원장 복구(④)가 본다.
+#   · 이후는 프로그램 종목과 똑같이: 보유일 만기·손절·익절 자동 매도, 전략 칸 1개 사용.
+#   · 되돌리기(unadopt): 원장 줄·주문 기록 줄·편입 기록을 지움 → 다시 '직접 보유'.
+#   자동매매 몫이 섞인 종목(이미 원장에 있음)은 편입 대상이 아니다(그 종목은 매도일에 직접 산 몫까지 판다 — 기존 규칙).
+LEDGER_FIELDS = ["code", "entry_px", "strategy", "signal_date", "holding_days", "qty"]
+
+
+def _snapshot_pos(code):
+    try:
+        with open(_p("snapshot.json"), encoding="utf-8") as f:
+            s = json.load(f)
+    except Exception:
+        return None
+    return next((p for p in s.get("positions") or [] if str(p.get("code", "")).zfill(6) == code), None)
+
+
+def _ledger_df():
+    p = _ledger_path()
+    if not os.path.exists(p):
+        return pd.DataFrame(columns=LEDGER_FIELDS)
+    df = pd.read_csv(p, dtype=str, encoding="utf-8-sig").fillna("")
+    df["code"] = df["code"].astype(str).str.zfill(6)
+    return df
+
+
+def _ledger_save(df):
+    p = _ledger_path()
+    cols = [c for c in LEDGER_FIELDS if c in df.columns] + [c for c in df.columns if c not in LEDGER_FIELDS]
+    df[cols].to_csv(p + ".tmp", index=False, encoding="utf-8-sig")
+    os.replace(p + ".tmp", p)
+
+
+def adopt(code, strategy, date, holding, today=None):
+    """직접 산 보유 종목을 자동매매로 편입 → (됨?, 문구)."""
+    code = re.sub(r"\D", "", str(code or "")).zfill(6)
+    date = re.sub(r"\D", "", str(date or ""))
+    today = today or datetime.now().strftime("%Y%m%d")
+    strategy = str(strategy or "").strip()
+    if not strategy:
+        return False, "전략을 고르세요"
+    if not re.fullmatch(r"20\d{6}", date):
+        return False, "매수일은 YYYYMMDD"
+    if date > today:
+        return False, "매수일이 오늘보다 뒤입니다"
+    try:
+        import market_calendar as MC
+        d0 = datetime.strptime(date, "%Y%m%d").date()
+        if not MC.is_trading_day(d0):
+            return False, f"{date} 은 거래일이 아닙니다"
+        sig = MC.prev_trading_day(d0).strftime("%Y%m%d")
+    except ValueError:
+        return False, "매수일이 날짜가 아닙니다"
+    led = _ledger_df()
+    if (led["code"] == code).any():
+        return False, "이미 자동매매 종목입니다(원장에 있음)"
+    p = _snapshot_pos(code)
+    if not p or int(float(p.get("qty") or 0)) <= 0:
+        return False, "잔고 스냅샷에 이 종목이 없습니다 — [🔎 본계좌 잔고] 뒤 다시"
+    if float(p.get("bot_qty") or 0) > 0:
+        return False, "자동매매 몫이 섞인 종목은 편입하지 않습니다"
+    qty = int(float(p.get("qty") or 0))
+    price = float(p.get("avg_price") or 0)
+    if price <= 0:
+        return False, "매입평균을 알 수 없습니다"
+    try:
+        holding = int(holding)
+    except (TypeError, ValueError):
+        holding = 20
+    name = str(p.get("name", ""))[:40]
+    rows = load()
+    e = {"key": f"adopt#{date}#{code}#{datetime.now():%H%M%S}", "date": date, "time": "09:00:00", "kind": "adopt",
+         "code": code, "name": name, "qty": qty, "price": int(round(price)), "filled": qty, "order_no": "", "orig_no": "",
+         "source": "manual", "note": f"{strategy} · 보유 {holding}일(매수일 포함)", "strategy": strategy,
+         "recorded": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    _append_order(date, {"time": "09:00:00", "side": "buy", "code": code, "name": name, "strategy": strategy, "qty": qty,
+                         "price": price, "order_type": "직접 매수 편입", "ok": True, "order_no": "",
+                         "msg": f"{MARK} 직접 매수 편입 — {strategy} · 보유 {holding}일(매수일 포함)"})
+    led = pd.concat([led, pd.DataFrame([{"code": code, "entry_px": str(price), "strategy": strategy, "signal_date": sig,
+                                         "holding_days": str(holding), "qty": str(qty)}])], ignore_index=True)
+    _ledger_save(led)
+    rows.append(e)
+    _write_all(rows)
+    return True, f"편입: {name}({code}) {qty:,}주 @ {price:,.0f} → {strategy} · 매수일 {date} · 보유 {holding}일"
+
+
+def unadopt(code):
+    """편입 되돌리기 → (됨?, 문구). 원장 줄(그 전략일 때만)·주문 기록 줄·편입 기록을 지운다."""
+    code = re.sub(r"\D", "", str(code or "")).zfill(6)
+    rows = load()
+    hit = [r for r in rows if r.get("kind") == "adopt" and str(r.get("code", "")).zfill(6) == code]
+    if not hit:
+        return False, "편입한 종목이 아닙니다(프로그램이 산 종목은 되돌릴 수 없음)"
+    e = hit[-1]
+    led0 = _ledger_df()
+    if not (led0["code"] == code).any():
+        return False, "이미 팔려서 끝난 매매입니다 — 되돌리면 매매 내역이 틀어져 그대로 둡니다"
+    path = _orders_path(e["date"])
+    if os.path.exists(path):
+        try:
+            o = pd.read_csv(path, dtype=str, encoding="utf-8-sig").fillna("")
+            m = ((o["side"] == "buy") & (o["code"].astype(str).str.zfill(6) == code)
+                 & o["msg"].astype(str).str.startswith(f"{MARK} 직접 매수 편입"))
+            idx = list(o[m].index)
+            if idx:
+                o = o.drop(idx[-1:])
+                o.to_csv(path + ".tmp", index=False, encoding="utf-8-sig")
+                os.replace(path + ".tmp", path)
+        except Exception:
+            pass
+    led = _ledger_df()
+    m = (led["code"] == code) & (led.get("strategy", "") == str(e.get("strategy", "")))
+    if m.any():
+        _ledger_save(led[~m])
+    _write_all([r for r in rows if r.get("key") != e.get("key")])
+    return True, f"되돌림: {e.get('name', '')}({code}) — 다시 '직접 보유'"
+
+
+def adopted():
+    """편입한 종목 {code: 기록} — 원장에 아직 있는 것만(팔려서 원장에서 빠졌으면 끝난 매매)."""
+    led = _ledger_df()
+    have = set(led["code"]) if len(led) else set()
+    return {str(r.get("code", "")).zfill(6): r for r in load()
+            if r.get("kind") == "adopt" and str(r.get("code", "")).zfill(6) in have}
 
 
 def canceled_buy_orders():
