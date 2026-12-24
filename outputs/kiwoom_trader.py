@@ -543,6 +543,84 @@ def _ticks_up(p, n):
     return int(px)
 
 
+AM_DROP_SKIP = -3.0      # [§155] 본계좌만: 애프터마켓 마감가가 정규장 종가보다 3% 이상 떨어진 신호는 다음날 사지 않는다
+AM_DIR = "./db/aftermarket"
+AM_SKIP_LOG = "./db/kiwoom_real/am_skip.csv"
+
+
+def _am_changes(day):
+    """aftermarket_log(§120)가 20:10 에 남긴 그날 신호 종목의 애프터 등락 {code: %}. 파일이 없으면 None."""
+    p = f"{AM_DIR}/am_{day}.csv"
+    if not day or not os.path.exists(p):
+        return None
+    out = {}
+    try:
+        with open(p, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                try:
+                    out[str(r.get("code", "")).zfill(6)] = float(r.get("am_chg_pct"))
+                except (TypeError, ValueError):
+                    pass
+    except Exception as e:
+        print(f"    [warn] 애프터 기록 읽기 실패({p}): {str(e)[:100]}")
+        return None
+    return out
+
+
+_AM_CACHE = {}
+
+
+def _am_change(code, signal_date, close, q=None):
+    """[§155] 신호 종목의 애프터 등락(%) → (값, 출처) 또는 (None, 사유).
+    1) 20:10 애프터 기록(am_신호일.csv) — 09:00 매수·20:30 예고가 쓰는 값.
+    2) 기록이 아직 없는 저녁 예고(16:00 뒤 수동 등)는 지금 현재가(= 애프터 가격) ÷ 신호 종가."""
+    d = str(signal_date or "")
+    if d not in _AM_CACHE:
+        _AM_CACHE[d] = _am_changes(d)
+    m = _AM_CACHE[d]
+    if m is not None and str(code).zfill(6) in m:
+        return m[str(code).zfill(6)], "20:10 애프터 기록"
+    if PLAN == "next" and q and close and datetime.now().strftime("%H%M") >= "1600":
+        return (q["cur"] / float(close) - 1) * 100, "애프터 지금"
+    return None, ("애프터 기록 없음" if m is None else "애프터 기록에 없는 종목")
+
+
+def _record_am_skips(items):
+    """[§155] 애프터 급락으로 본계좌가 안 산 신호 — 나중에 '뺀 게 맞았나'를 일봉으로 채점할 기록 + 하루 한 번 알림."""
+    if not items:
+        return
+    day = datetime.now().strftime("%Y%m%d")
+    seen = set()
+    if os.path.exists(AM_SKIP_LOG):              # 15:21 보조 매수·수동 매수가 같은 신호를 또 걸러도 한 줄만
+        try:
+            with open(AM_SKIP_LOG, encoding="utf-8-sig", newline="") as f:
+                seen = {(r.get("date"), str(r.get("code", "")).zfill(6)) for r in csv.DictReader(f)}
+        except Exception:
+            pass
+    items = [x for x in items if (day, str(x["code"]).zfill(6)) not in seen]
+    if not items:
+        return
+    new = not os.path.exists(AM_SKIP_LOG)
+    try:
+        os.makedirs(os.path.dirname(AM_SKIP_LOG), exist_ok=True)
+        with open(AM_SKIP_LOG, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["date", "signal_date", "code", "name", "strategy", "close", "am_chg_pct", "limit"])
+            for x in items:
+                w.writerow([day, x["signal_date"], x["code"], x["name"], x["strategy"],
+                            x["close"], round(x["am_chg"], 2), AM_DROP_SKIP])
+    except Exception as e:
+        print(f"    [warn] 애프터 제외 기록 실패: {e}")
+    try:
+        import notifier
+        notifier.safe_send_once(f"🌙 [{LABEL}] 애프터마켓 급락(≤ {AM_DROP_SKIP:g}%)이라 오늘 안 산 신호: "
+                                + ", ".join(f"{x['name']}({x['code']}) {x['am_chg']:+.1f}%" for x in items)
+                                + " — 본계좌만 제외, 가상 매매는 그대로(§155)", f"real_am_skip:{datetime.now():%Y%m%d}")
+    except Exception:
+        pass
+
+
 def _real_limit_price(prev_close, upper=0):
     """[§143] 전일 종가 → 지정가(전일 종가 + REAL_BUY_TICKS 호가, 상한가 넘지 않게)."""
     px = _ticks_up(float(prev_close), REAL_BUY_TICKS)
@@ -740,6 +818,8 @@ def _broker_msg(r):
 
 
 _REAL_CASH = {"uncl": 0, "basis": ""}     # [§96] 마지막 예수금 조회의 미수금·기준(대시보드·매수 차단용)
+# [§153] 기록에 쓰는 이름 — 본계좌가 쓰는 값은 예수금이 아니라 '100% 종목 주문가능금액'(정산 전 매도 대금 포함·미수 없음)
+CASH_LBL = "주문가능(100% 현금)" if REAL else "예수금"
 
 
 def _real_orderable(r):
@@ -1006,7 +1086,7 @@ def cmd_status(light=False):
     securities = sum(p.get("evlt_amt", 0) for p in pos.values())   # 보유 평가금액 합
     eval_pnl   = sum(p.get("pnl", 0) for p in pos.values())        # 평가손익 합
     total_eval = dep + securities                                  # 총평가 = 예수금 + 보유평가
-    print(f"\n[총평가금액] {total_eval:,} 원  (예수금 {dep:,} + 보유평가 {securities:,})")
+    print(f"\n[총평가금액] {total_eval:,} 원  ({CASH_LBL} {dep:,} + 보유평가 {securities:,})")
     print(f"[평가손익] {eval_pnl:+,} 원")
     print(f"[보유 종목] {len(pos)} / {MAX_CONCURRENT} 슬롯")
     for c, p in pos.items():
@@ -1585,7 +1665,7 @@ def cmd_buy():
     elif REAL:                                   # [§108] 전략별 칸이어도 본계좌 최대 보유 수는 넘지 않게
         total_avail = min(total_avail, max(0, MAX_CONCURRENT - len(held)))
 
-    print(f"[buy] 오늘 신호 {len(sigs)}건  예수금 {dep:,}원")
+    print(f"[buy] 오늘 신호 {len(sigs)}건  {CASH_LBL} {dep:,}원")
     if SLOT_MODE == "pool":
         print(f"  칸 방식: 칸 없음 — 보유 {len(held)}/{MAX_CONCURRENT}, 빈 칸 {total_avail}개 (전략별 보유 "
               + " / ".join(f"{k}={slot_used[k]}" for k in STRATEGY_PRIORITY) + ")")
@@ -1639,9 +1719,9 @@ def cmd_buy():
     try:
         _dep2 = get_deposit(api)
         if _dep2 != dep:
-            print(f"[verify] 잔고 재확인: 예수금 {_dep2:,}원 (직전 조회 {dep:,}원 → 갱신)")
+            print(f"[verify] 잔고 재확인: {CASH_LBL} {_dep2:,}원 (직전 조회 {dep:,}원 → 갱신)")
         else:
-            print(f"[verify] 잔고 재확인 OK — 예수금 {_dep2:,}원")
+            print(f"[verify] 잔고 재확인 OK — {CASH_LBL} {_dep2:,}원")
         dep = _dep2
     except Exception as e:
         print(f"[verify] 잔고 재조회 실패({e}) — 직전 조회값 {dep:,}원으로 진행")
@@ -1656,6 +1736,7 @@ def cmd_buy():
     # 드문 국면이라 '안 사는 것'과 '못 사는 것'이 겉으로 구분되지 않아 더 위험하다.
     buy_failures = []      # [(code, name, msg)]
     cash_short = []        # [2026-12-02] 본계좌: 잔액이 모자라 주문 전에 건너뛴 후보 [(code, name, 사유)]
+    am_skips = []          # [§155] 본계좌: 애프터마켓 급락으로 뺀 신호
     # [§96.6] 전략 총액 상한용 — 이미 산 금액(프로그램 몫, 매입가 기준)과 이번 실행에서 주문한 금액
     invested, spent = {}, {}
     if STRATEGY_CAP:
@@ -1733,12 +1814,31 @@ def cmd_buy():
                 if not _q:
                     buy_failures.append((code, name, "현재가 조회 실패 — 주문 안 함"))
                     continue
-                # [§143] 전일 종가: 19:00 예고는 오늘 종가(=지금 현재가)가 내일의 전일 종가 · 그 밖엔 기준가 → 없으면 신호 종가
-                _base = _q["cur"] if PLAN == "next" else (_q.get("base") or int(close))
+                # [§155] 신호일 밤 애프터마켓에서 급락한 신호는 본계좌가 안 산다 — 09:00·15:21 보조·수동 매수와 그 예고 모두 같은 기준
+                _amc, _ams = _am_change(code, sig.get("signal_date"), close, _q)
+                if _amc is not None and _amc <= AM_DROP_SKIP:
+                    print(f"    [skip] {code} {name} — 애프터 {_amc:+.1f}% (≤ {AM_DROP_SKIP:g}%, {_ams}) → 본계좌 제외(§155)")
+                    am_skips.append({"code": code, "name": name, "strategy": strat, "close": close, "am_chg": _amc,
+                                     "src": _ams, "signal_date": str(sig.get("signal_date", ""))})
+                    continue
+                # [§143] 전일 종가 = 기준가 → 없으면 신호 종가.
+                # [§154] 저녁 예고(plan-next)는 신호 종가(오늘 15:30 정규장 종가 = 내일 기준가)로. 저녁의 '현재가'는
+                #   애프터마켓(16:00~20:00) 가격이라 내일 기준가가 아니다(12-22 HD현대마린: 종가 202,000 · 19시 애프터 200,500
+                #   → 예고 지정가가 내일 실제 지정가와 달랐음). 애프터 가격은 따로 보여 주기만 한다(매수 판단은 그대로).
+                if PLAN == "next":
+                    _base = int(close) if close > 0 else (_q.get("base") or _q["cur"])
+                else:
+                    _base = _q.get("base") or int(close)
                 px = _real_limit_price(_base, _q.get("upper"))
                 qty = int((budget * REAL_BUDGET_PAD) // px)
-                _lim_msg = (f"지정가 {px:,} (전일 종가 {int(_base):,} +{REAL_BUY_TICKS}호가 · 현재가 {_q['cur']:,}"
-                            + (" — 현재가가 더 높아 지금은 체결 안 됨, 내려오면 체결" if _q["cur"] > px and PLAN != "next" else "") + ")")
+                if PLAN == "next":
+                    _am = (_q["cur"] / _base - 1) * 100 if _base else 0.0
+                    _lim_msg = (f"지정가 {px:,} (전일 종가 {int(_base):,} +{REAL_BUY_TICKS}호가 · "
+                                f"애프터 {'마감' if datetime.now().strftime('%H%M') >= '2000' else '지금'} {_q['cur']:,}({_am:+.1f}%)"
+                                + (" — 애프터에서 이미 지정가 위: 내일 시가가 높으면 체결 안 될 수 있음" if _q["cur"] > px else "") + ")")
+                else:
+                    _lim_msg = (f"지정가 {px:,} (전일 종가 {int(_base):,} +{REAL_BUY_TICKS}호가 · 현재가 {_q['cur']:,}"
+                                + (" — 현재가가 더 높아 지금은 체결 안 됨, 내려오면 체결" if _q["cur"] > px else "") + ")")
             else:
                 px = close
                 qty = int((budget * 0.97) // close)   # 갭상승 대비 3% 여유
@@ -1829,7 +1929,11 @@ def cmd_buy():
         _PLAN["short"] = [{"code": c, "name": n, "why": w} for c, n, w in cash_short]
         _PLAN["failed"] = [{"code": c, "name": n, "why": w} for c, n, w in buy_failures]
         _PLAN["slot_full"] = _sf
+        _PLAN["am_skip"] = [{"code": x["code"], "name": x["name"], "strategy": x["strategy"],
+                             "am_chg": round(x["am_chg"], 2), "src": x["src"]} for x in am_skips]
         return
+    if REAL and am_skips:
+        _record_am_skips(am_skips)
     if REAL and _sf:                       # [§122] 칸이 차서 못 산 신호 — 기록 + 하루 한 번 알림
         _record_slot_full(_sf, n_placed)
     if buy_failures:
@@ -2778,7 +2882,8 @@ def _run_plan(kind):
         out.update(ok=False, error=f"중단(exit {e.code})")
     except Exception as e:
         out.update(ok=False, error=f"{type(e).__name__}: {str(e)[:200]}")
-    out.update({k: _PLAN.get(k, []) for k in ("buys", "sells", "notes", "short", "failed")}, info=_PLAN["info"])
+    out.update({k: _PLAN.get(k, []) for k in ("buys", "sells", "notes", "short", "failed", "slot_full", "am_skip")},
+               info=_PLAN["info"])   # [§155] slot_full 은 예고 파일에 안 실리던 것도 함께
     path = f"{ORDERS_DIR}/plan_{PLAN}.json"
     try:
         os.makedirs(ORDERS_DIR, exist_ok=True)
