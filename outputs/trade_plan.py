@@ -2,7 +2,8 @@
 """
 trade_plan.py — 매매 예고 텔레그램 (§110, 2026-12-09)
 
-  python trade_plan.py evening    거래일 19:00 — 내일 아침(09:00~09:03) 매매 예정
+  python trade_plan.py evening    거래일 20:30 — 내일 아침(09:00~09:03) 매매 예정 (§154: 19:00 → 20:30, 애프터마켓 20:00 마감 뒤.
+                                  본계좌 지정가는 오늘 정규장 종가 기준, 애프터 마감가·등락은 참고로 같이 보여 줌)
                                   본계좌 · 키움 모의(안C) · KIS 모의(안D) 각자 '지금 잔고·빈 칸·점수 순·기준·예산'으로
                                   실제로 살 종목(+ KIS 는 09:01 손절 매도). 18:30 신호가 끝난 뒤.
   python trade_plan.py preclose   거래일 15:10 — ① 오늘 15:21 매매 예정(키움 두 계좌: 만기·손절·급락 매도 + 빈 칸 보조 매수,
@@ -178,6 +179,9 @@ def account_block(d, kind):
                          f"{b.get('qty', 0):,}주 약 {_won(b.get('amount'))}")
     if not sells and not buys and d.get("ok", True):
         lines.append("  매매 예정 없음")
+    for x in d.get("am_skip") or []:               # [§155] 본계좌 — 애프터마켓 급락이라 내일 안 삼
+        lines.append(f"  🌙⚠ 애프터 급락으로 제외: {x.get('name')}({x.get('code')}) · {x.get('strategy')} · "
+                     f"{float(x.get('am_chg') or 0):+.1f}% ({x.get('src')}) — 본계좌만 제외, 가상 매매는 그대로")
     for x in d.get("short") or []:
         lines.append(f"  ⚠ 잔액 부족으로 못 삼: {x.get('name')}({x.get('code')}) — {x.get('why')}")
     for x in d.get("failed") or []:
@@ -217,7 +221,7 @@ def preview_text(pv, top=8, now=None):
     if not pv or not pv.get("as_of"):
         return [f"📋 내일 살 예비 후보 — 장중 시세를 못 받아 건너뜀({now:%H:%M})"]
     out = [f"📋 내일 살 예비 후보(장중 잠정 — {pv.get('updated', '')} 시세 기준)\n"
-           "※ 오늘 종가로 뒤집힐 수 있고 점수 순위 전이에요. 확정 목록은 18:30 신호 뒤 19:00 예고로.\n"
+           "※ 오늘 종가로 뒤집힐 수 있고 점수 순위 전이에요. 확정 목록은 18:30 신호 뒤 20:30 예고로(애프터마켓 마감 반영).\n"
            "※ 외국인·기관 수급을 쓰는 전략은 장중엔 오늘 수급이 없어 거의 안 잡혀요."]
     for key in ("kiwoom_real", "kiwoom", "kis"):
         a = (pv.get("accounts") or {}).get(key)

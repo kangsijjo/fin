@@ -55,9 +55,26 @@ def test_real_plan_next_never_orders_even_live(real_kt, keep_notifier, captured_
     assert p["ok"] and p["kind"] == "next" and p["mode"] == "live" and p["real"]
     assert [b["code"] for b in p["buys"]] and all(b["price"] > 0 and b["qty"] >= 1 for b in p["buys"])
     b1 = next(b for b in p["buys"] if b["code"] == "111111")
-    assert b1["price"] == 10_060, "[§143] 예고는 오늘 종가(=현재가 10,000)가 내일의 전일 종가 → +6호가"
+    assert b1["price"] == 10_060, "[§143·§154] 예고는 신호 종가(오늘 정규장 종가 10,000)가 내일의 전일 종가 → +6호가"
     assert p["info"]["deposit"] == 3_000_000 and p["info"]["avail"] >= 1
     assert captured_notifications == [], "예고 중엔 경보·체결 알림 없음"
+
+
+def test_real_plan_next_uses_regular_close_not_aftermarket(real_kt, keep_notifier):
+    """[§154] 저녁 예고의 '현재가'는 애프터마켓 가격 — 지정가는 신호 종가(오늘 정규장 종가 = 내일 기준가) +6호가로.
+    12-22 HD현대마린: 종가 202,000 · 19시 애프터 200,500 → 예고 203,500 이었지만 내일 실제는 205,000."""
+    kt, RA, tmp = real_kt
+    kt.MODE, kt.DRY = "live", False
+    _real_signals(tmp, [("443060", "high_500d_filt", 202_000), ("222222", "high_52w_filt", 10_000)], TODAY)
+    api = FakeApi(deposit=3_000_000, quotes={"443060": (200_500, 262_500), "222222": (10_200, 13_000)})
+    kt._API_BUNDLE = api
+    assert kt._run_plan("plan-next") == 0
+    p = json.load(open(tmp / "db" / "kiwoom_real" / "plan_next.json", encoding="utf-8"))
+    b = {x["code"]: x for x in p["buys"]}
+    assert b["443060"]["price"] == 205_000, "202,000 + 6×500"
+    assert "전일 종가 202,000" in b["443060"]["ref"] and "애프터" in b["443060"]["ref"] and "200,500(-0.7%)" in b["443060"]["ref"]
+    assert b["222222"]["price"] == 10_060 and "애프터에서 이미 지정가 위" in b["222222"]["ref"]
+    assert api.orders == []
 
 
 def test_real_plan_next_needs_today_signals(real_kt, keep_notifier):
@@ -273,6 +290,7 @@ def test_preview_items_helper():
 def test_scheduler_and_dashboard_wiring():
     src = open(os.path.join(OUTPUTS, "register_tasks.ps1"), encoding="utf-8").read()
     assert 'StockAI\\TradePlanPreclose' in src and '-At "15:10"' in src and 'StockAI\\TradePlanEvening' in src
+    assert '-At "20:30"' in src and 'TradePlanEvening(20:30)' in src, "[§154] 저녁 예고는 애프터마켓 마감 뒤 20:30"
     assert '-Argument "preclose"' in src and '-Argument "evening"' in src
     bat = open(os.path.join(OUTPUTS, "run_trade_plan.bat"), encoding="utf-8").read()
     assert "trade_plan.py %*" in bat and "endlocal & exit /b %EC%" in bat
