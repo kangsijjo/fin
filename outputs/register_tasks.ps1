@@ -306,9 +306,10 @@ try {
 
     # 18. Trade preview to Telegram (2026-12-09, system doc 110) - computes only, never orders.
     #     TradePlanPreclose weekdays 15:10: today's 15:21 sells/aux buys (all 3 accounts) + tomorrow provisional candidates.
-    #     TradePlanEvening  weekdays 19:00: tomorrow 09:00 buys (+KIS 09:01 stop sells), after the 18:30 signals.
+    #     TradePlanEvening  weekdays 20:30: tomorrow 09:00 buys, after the 18:30 signals AND the 20:00 after-market close
+    #                       (system doc 154: was 19:00 - the after-market runs until 20:00, so its final price is shown).
     #     trade_plan.py skips holidays / wrong times itself (a late StartWhenAvailable run after 15:17 is skipped).
-    Write-Host "[18/18] Registering trade preview (15:10 / 19:00)..."
+    Write-Host "[18/18] Registering trade preview (15:10 / 20:30)..."
     $s18 = New-ScheduledTaskSettingsSet @pw `
                -MultipleInstances IgnoreNew `
                -StartWhenAvailable `
@@ -320,10 +321,10 @@ try {
         -Action $a18a -Trigger $t18a -Settings $s18 -Principal $principal -Force | Out-Null
     $a18b = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_trade_plan.bat" -Argument "evening"
     $t18b = New-ScheduledTaskTrigger -Weekly `
-                -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "19:00"
+                -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "20:30"
     Register-ScheduledTask -TaskName "StockAI\TradePlanEvening" `
         -Action $a18b -Trigger $t18b -Settings $s18 -Principal $principal -Force | Out-Null
-    Write-Host "[OK] StockAI\TradePlanPreclose(15:10) / TradePlanEvening(19:00) - Telegram trade preview" -ForegroundColor Green
+    Write-Host "[OK] StockAI\TradePlanPreclose(15:10) / TradePlanEvening(20:30) - Telegram trade preview" -ForegroundColor Green
 
     # 19. Weekly holding x stop x take recommendation for every strategy (2026-12-10, system doc 118) - result only.
     #     Saturday 13:00 (after the 02:00 setting search and the 07:00 weekend backfill), a few hours.
@@ -380,6 +381,24 @@ try {
         Unregister-ScheduledTask -TaskName $t -TaskPath "\StockAI\" -Confirm:$false -ErrorAction SilentlyContinue
     }
     Write-Host "[OK] removed: KisTraderAM/PM, KisBalance, KisStopCheck, KiwoomTraderAM/PM, PretradeWarmup" -ForegroundColor Green
+
+    # 23. Real-time supply/demand map (2026-12-23, system doc 152) - trading days 09:02-15:34 every 2 minutes, READ-ONLY.
+    #     Kiwoom data key: intraday foreign/institution (provisional), program trading, sector flows, holdings charts.
+    #     Holdings under heavy foreign+institution selling -> Telegram (once a day per stock and level). Never places orders.
+    #     flow_map.py exits by itself outside the window and on KRX holidays. No StartWhenAvailable.
+    Write-Host "[23] Registering real-time supply/demand map (every 2 min 09:02-15:34, read-only)..."
+    $a23 = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_flow.bat" -Argument "auto"
+    $t23 = New-ScheduledTaskTrigger -Weekly `
+               -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "09:02"
+    $t23.Repetition = (New-ScheduledTaskTrigger -Once -At "09:02" `
+               -RepetitionInterval (New-TimeSpan -Minutes 2) `
+               -RepetitionDuration (New-TimeSpan -Hours 6 -Minutes 33)).Repetition
+    $s23 = New-ScheduledTaskSettingsSet @pw `
+               -MultipleInstances IgnoreNew `
+               -ExecutionTimeLimit (New-TimeSpan -Minutes 3)
+    Register-ScheduledTask -TaskName "StockAI\FlowMap" `
+        -Action $a23 -Trigger $t23 -Settings $s23 -Principal $principal -Force | Out-Null
+    Write-Host "[OK] StockAI\FlowMap (weekdays 09:02-15:34 every 2 min, read-only)" -ForegroundColor Green
 
     Write-Host ""
     Write-Host "=== Registered Tasks ===" -ForegroundColor Cyan
