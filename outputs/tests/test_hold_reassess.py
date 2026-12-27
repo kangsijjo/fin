@@ -178,3 +178,26 @@ def test_dashboard_html():
     import integrated_dashboard_server as D
     h = D.HTML
     assert 'id="real-reassess"' in h and "hrOpen(" in h and "보유 재점검" in h and "Claude에게 묻기" in h and "질문 복사" in h
+
+
+def test_engine_trades_passes_real_costs(tmp_path, monkeypatch):
+    """[§158] 엔진 백테스트에 비용(costs)을 None 으로 넘겨 PC 에서 TypeError('NoneType' not subscriptable) — 실제 비용을 넘긴다."""
+    import live_config as LC
+    import strategy_engine as SE
+    seen = {}
+
+    class Eng:
+        name = "fake_eng"
+        holding_days = 15
+
+        def backtest(self, df, costs):
+            seen["costs"] = costs
+            float(costs["total_pct"])          # 실제 엔진과 같은 곳에서 터지는지
+            return [types.SimpleNamespace(entry_date="20260105", code="5930", entry_price=100.0)]
+
+    monkeypatch.setattr(SE, "ALL_STRATEGIES", [Eng()])
+    monkeypatch.setattr(LC, "engine_name", lambda live: "fake_eng")
+    monkeypatch.setattr(HR, "OUT_DIR", str(tmp_path))
+    rows = HR._engine_trades("fake", 15, pd.DataFrame({"date": ["20260105"]}), "20260105")
+    assert seen["costs"] is SE.DEFAULT_COSTS
+    assert rows == [("20260105", "005930", 100.0)]

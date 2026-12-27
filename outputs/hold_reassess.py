@@ -409,7 +409,7 @@ def _engine_trades(live, holding, df, last_date):
     import copy
     s = copy.copy(eng)
     s.holding_days = holding
-    trs = s.backtest(df.copy(), None) or []
+    trs = s.backtest(df.copy(), SE.DEFAULT_COSTS) or []    # [§158] None 이면 비용 계산(costs['total_pct'])에서 TypeError
     rows = [(str(t.entry_date), str(t.code).zfill(6), float(t.entry_price or 0)) for t in trs]
     for fn in os.listdir(OUT_DIR):                      # 같은 전략·보유일의 옛 캐시 정리
         if fn.startswith(f"cache_{eng.name.replace(' ', '_')}_h{holding}_") and fn != tag:
