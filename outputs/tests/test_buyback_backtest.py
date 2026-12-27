@@ -83,3 +83,19 @@ def test_run_report(tmp_path, monkeypatch):
     md = (tmp_path / "report4.md").read_text(encoding="utf-8")
     assert "기본안 연도별" in md and "| 2025 |" in md
     assert set(grid["공시"]) == {"all", "clean"} and set(grid["칸"]) == set(BB.GRID_SLOTS)
+
+
+def test_delisted_during_hold_is_kept_at_last_price():
+    """[§168] 보유 중 정지·폐지로 청산일 종가가 없으면 버리지 않고 마지막 종가로 청산(생존 편향 방지)."""
+    px = _px()
+    m = (px["code"] == "000001") & (px["date"] > "20250110")
+    px.loc[m, "close"] = 0.0                                              # 0 → 가격 없음(정지)
+    px.loc[(px["code"] == "000001") & (px["date"] == "20250110"), "close"] = 60.0
+    dates, col, C, O = BB.price_panel(px)
+    cand = pd.DataFrame([{"code": "000001", "date": "20250105", "kind": "자사주 취득", "size_pct": 3.0, "corrected": False}])
+    tr = BB.build_trades(cand, dates, col, C, O, {}, hold=15)
+    assert len(tr) == 1 and bool(tr.iloc[0]["stale_exit"]) and tr.iloc[0]["gross_pct"] == pytest.approx(-40.0)
+    assert BB.DROP["청산일 종가 없음→마지막 종가로 청산"] == 1
+    tr["open_px"] = [O[i, col[c]] for i, c in zip(tr["i_in"], tr["code"])]
+    eq, done = BB.simulate(tr, dates, C, col, slots=1, cost_fn=lambda d: 0.0)
+    assert eq.iloc[-1] == pytest.approx(0.6)

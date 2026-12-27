@@ -74,28 +74,50 @@ def price_panel(px):
     return list(close.index), {c: j for j, c in enumerate(close.columns)}, C, O
 
 
+DROP = {}      # 마지막 build_trades 의 제외 사유별 건수(보고서용)
+
+
 def build_trades(cand, dates, col, C, O, ca, hold):
-    """후보 → 매매(진입일 인덱스·청산일 인덱스·총수익%). 진입 불가·권리락 구간은 뺀다."""
+    """후보 → 매매(진입일 인덱스·청산일 인덱스·총수익%).
+    [§168] 생존 편향 방지: 보유 중 거래정지·상장폐지로 청산일 종가가 없으면 매매를 버리지 않고
+    '청산일 이전 마지막 종가'로 청산한다(정지 후 폭락분은 반영 못 하므로 여전히 낙관적 — 건수를 보고서에 남김).
+    매수일 시가가 없으면(매수 불가) 뺀다. 보유 구간 권리락·분할은 원시 가격 왜곡이라 뺀다."""
     di = np.array(dates)
     rows = []
+    drop = {"가격 없는 종목": 0, "기간 끝(청산일 없음)": 0, "매수일 시가 없음": 0, "보유 중 권리락·분할": 0,
+            "청산일 종가 없음→마지막 종가로 청산": 0}
     for r in cand.itertuples(index=False):
         j = col.get(r.code)
         if j is None:
+            drop["가격 없는 종목"] += 1
             continue
         s = int(np.searchsorted(di, str(r.date), side="left"))      # 접수일 이후 첫 거래일 = 신호일
         e_in, e_out = s + 1, s + hold
         if e_out >= len(di):
+            drop["기간 끝(청산일 없음)"] += 1
             continue
-        o, c = O[e_in, j], C[e_out, j]
-        if not (np.isfinite(o) and np.isfinite(c)):
+        o = O[e_in, j]
+        if not np.isfinite(o):
+            drop["매수일 시가 없음"] += 1
             continue
         lst = ca.get(r.code) or []
         if any(di[e_in] <= d <= di[e_out] for d in lst):
+            drop["보유 중 권리락·분할"] += 1
             continue
+        stale = False
+        c = C[e_out, j]
+        if not np.isfinite(c):
+            seg = C[e_in:e_out + 1, j]
+            fin = np.where(np.isfinite(seg))[0]
+            c = seg[fin[-1]] if len(fin) else o
+            stale = True
+            drop["청산일 종가 없음→마지막 종가로 청산"] += 1
         rows.append({"code": r.code, "disc_date": str(r.date), "signal_date": di[s], "entry_date": di[e_in],
                      "exit_date": di[e_out], "i_in": e_in, "i_out": e_out, "kind": r.kind,
-                     "size_pct": float(r.size_pct), "corrected": bool(r.corrected),
-                     "gross_pct": (c / o - 1) * 100})
+                     "size_pct": float(r.size_pct), "corrected": bool(r.corrected), "stale_exit": stale,
+                     "exit_px": float(c), "gross_pct": (c / o - 1) * 100})
+    DROP.clear()
+    DROP.update(drop)
     return pd.DataFrame(rows)
 
 
@@ -110,7 +132,7 @@ def simulate(trades, dates, C, col, slots, cost_fn):
         keep = []
         for p in pos:                                            # 청산
             if p["i_out"] == t:
-                v = p["units"] * C[t, p["j"]]
+                v = p["units"] * (C[t, p["j"]] if np.isfinite(C[t, p["j"]]) else p["exit_px"])
                 cash += v * (1 - cost_fn(p["exit_date"]) / 100)
                 done.append(p["row"])
             else:
@@ -127,7 +149,7 @@ def simulate(trades, dates, C, col, slots, cost_fn):
                 amt = min(val / slots, cash)
                 if amt <= 1e-9:
                     break
-                pos.append({"code": r.code, "j": col[r.code], "i_out": r.i_out, "exit_date": r.exit_date,
+                pos.append({"code": r.code, "j": col[r.code], "i_out": r.i_out, "exit_date": r.exit_date, "exit_px": r.exit_px,
                             "units": amt / r.open_px, "last": r.open_px, "row": r._asdict()})
                 cash -= amt
                 held.add(r.code)
@@ -176,9 +198,10 @@ def run(px=None, ev=None, mcap=None, corr_map=None, det_by_api=None, out_dir=Non
     log(f"[buyback] 자사주 후보(장내·규모 계산됨) {len(cand):,}건 · 정정 있던 것 {int(cand['corrected'].sum()):,}건")
     dates, col, C, O = price_panel(px)
     ca = find_corporate_action_dates(px[["code", "date", "close", "change_pct"]]) if "change_pct" in px else {}
-    res, keep = [], {}
+    res, keep, drops = [], {}, {}
     for hold in GRID_HOLD:
         tr_all = build_trades(cand, dates, col, C, O, ca, hold)
+        drops[hold] = dict(DROP)
         if tr_all.empty:
             continue
         tr_all["open_px"] = [O[i, col[c]] for i, c in zip(tr_all["i_in"], tr_all["code"])]
@@ -198,6 +221,8 @@ def run(px=None, ev=None, mcap=None, corr_map=None, det_by_api=None, out_dir=Non
     L = [f"# 자사주 취득 전략 — 정식 백테스트 (공시 3단계-3) — {datetime.now():%Y-%m-%d %H:%M}", "",
          f"기본안: 장내 자사주 취득(직접·신탁) 시총 {MIN_PCT}% 이상 → 신호 다음 날 시가 매수 · {HOLD}거래일째 종가 매도 · 칸 {SLOTS}개 · 엔진 비용.",
          "all = 모든 원공시(금액은 마지막 정정본 값) · clean = 정정이 없던 공시만(미래 정보 없음). 둘이 비슷하면 정정본 효과는 작다.", ""]
+    if HOLD in drops:
+        L += [f"후보 처리(보유 {HOLD}일): " + " · ".join(f"{k} {v:,}" for k, v in drops[HOLD].items()), ""]
     if "all" in keep:
         eq, done = keep["all"]
         eq.to_csv(os.path.join(out_dir, "buyback_equity.csv"), header=["equity"], encoding="utf-8-sig")
