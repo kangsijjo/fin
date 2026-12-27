@@ -621,6 +621,114 @@ def _record_am_skips(items):
         pass
 
 
+# [§167] 본계좌만: 매수 전에 '유상증자·결정 철회·전환청구권 행사' 공시가 나온 신호는 사지 않는다.
+#   근거(§162~166): 전 종목·전 전략·본계좌 전략(gc_for3d·rsi_reversal·rsi_vol 9만 건) 모두에서 같은 방향 —
+#   본계좌 전략 기준 유상증자 평균 -1.8%p·승률 -10%p, 결정 철회 -2.6%p·-12%p, 전환청구권 행사 승률 -6%p.
+#   창 = [신호일 - 7일, 매수일 - 1일](달력) — 3단계 검증과 같다. 매수일 당일 공시(장중일 수 있음)는 보지 않는다.
+#   자료 = 19:00 공시 수집(db/dart) + 과거 받기(db/dart_hist). 원공시만(정정 제외), 자회사 공시 제외. 파일이 없으면 빼지 않는다(그대로 매수).
+DISC_SKIP_CATS = ("유상증자", "결정 철회", "전환청구권 행사")
+DISC_LOOKBACK_DAYS = 7
+DISC_MAX_AFTER_DAYS = 5          # 신호일 뒤로는 최대 5일까지만(옛 신호를 늦게 사는 경우에도 창이 끝없이 길어지지 않게)
+DISC_DIRS = ("./db/dart", "./db/dart_hist")
+DISC_SKIP_LOG = "./db/kiwoom_real/disc_skip.csv"
+_DISC_DAY = {}
+
+
+def _disc_day(day):
+    """그날 접수된 '빼는 유형' 공시 [(종목, 유형, 제목)]. 그날 파일이 어디에도 없으면 None."""
+    if day in _DISC_DAY:
+        return _DISC_DAY[day]
+    try:
+        import dart_event_study as DS
+    except Exception as e:
+        print(f"    [warn] 공시 분류기 불러오기 실패 — 공시로는 빼지 않음: {str(e)[:100]}")
+        _DISC_DAY[day] = None
+        return None
+    rows, found, seen = [], False, set()
+    for base in DISC_DIRS:
+        p = f"{base}/{day[:4]}-{day[4:6]}/{day}.csv"
+        if not os.path.exists(p):
+            continue
+        found = True
+        try:
+            with open(p, encoding="utf-8-sig", newline="") as f:
+                for r in csv.DictReader(f):
+                    rn = r.get("rcept_no")
+                    if rn in seen:
+                        continue
+                    seen.add(rn)
+                    code = str(r.get("stock_code") or "").strip()
+                    if len(code) != 6:
+                        continue
+                    norm, corr, sub = DS.normalize(r.get("report_nm"))
+                    if corr or sub:
+                        continue
+                    cat = DS.categorize(norm)
+                    if cat in DISC_SKIP_CATS:
+                        rows.append((code, cat, str(r.get("report_nm") or "")))
+        except Exception as e:
+            print(f"    [warn] 공시 파일 읽기 실패({p}): {str(e)[:100]}")
+    _DISC_DAY[day] = rows if found else None
+    return _DISC_DAY[day]
+
+
+def _disc_hits(code, signal_date, now=None):
+    """[§167] 신호 종목의 '매수 전에 보인' 빼는 유형 공시 → [(접수일, 유형, 제목)].
+    저녁 예고(plan-next)는 오늘(=신호일) 공시까지, 실제 매수·낮 예고는 어제 공시까지."""
+    try:
+        sd = datetime.strptime(str(signal_date)[:8], "%Y%m%d")
+    except (TypeError, ValueError):
+        return []
+    now = now or datetime.now()
+    end = now if PLAN == "next" else now - timedelta(days=1)
+    end = min(max(end, sd), sd + timedelta(days=DISC_MAX_AFTER_DAYS))
+    d, hits, code = sd - timedelta(days=DISC_LOOKBACK_DAYS), [], str(code).zfill(6)
+    while d.date() <= end.date():
+        k = d.strftime("%Y%m%d")
+        for c, cat, title in (_disc_day(k) or []):
+            if c == code:
+                hits.append((k, cat, title))
+        d += timedelta(days=1)
+    return hits
+
+
+def _record_disc_skips(items):
+    """[§167] 공시로 본계좌가 안 산 신호 — '뺀 게 맞았나' 채점용 기록 + 하루 한 번 알림(가상 매매는 그대로)."""
+    if not items:
+        return
+    day = datetime.now().strftime("%Y%m%d")
+    seen = set()
+    if os.path.exists(DISC_SKIP_LOG):
+        try:
+            with open(DISC_SKIP_LOG, encoding="utf-8-sig", newline="") as f:
+                seen = {(r.get("date"), str(r.get("code", "")).zfill(6)) for r in csv.DictReader(f)}
+        except Exception:
+            pass
+    items = [x for x in items if (day, str(x["code"]).zfill(6)) not in seen]
+    if not items:
+        return
+    new = not os.path.exists(DISC_SKIP_LOG)
+    try:
+        os.makedirs(os.path.dirname(DISC_SKIP_LOG), exist_ok=True)
+        with open(DISC_SKIP_LOG, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["date", "signal_date", "code", "name", "strategy", "close", "categories", "disc_dates", "titles"])
+            for x in items:
+                w.writerow([day, x["signal_date"], x["code"], x["name"], x["strategy"], x["close"],
+                            "|".join(x["cats"]), "|".join(x["dates"]), " | ".join(x["titles"])[:300]])
+    except Exception as e:
+        print(f"    [warn] 공시 제외 기록 실패: {e}")
+    try:
+        import notifier
+        notifier.safe_send_once(f"📢 [{LABEL}] 매수 전 공시({'·'.join(DISC_SKIP_CATS)})로 오늘 안 산 신호: "
+                                + ", ".join(f"{x['name']}({x['code']}) {'·'.join(x['cats'])} {x['dates'][-1][4:6]}/{x['dates'][-1][6:]}"
+                                            for x in items)
+                                + " — 본계좌만 제외, 가상 매매는 그대로(§167)", f"real_disc_skip:{day}")
+    except Exception:
+        pass
+
+
 def _real_limit_price(prev_close, upper=0):
     """[§143] 전일 종가 → 지정가(전일 종가 + REAL_BUY_TICKS 호가, 상한가 넘지 않게)."""
     px = _ticks_up(float(prev_close), REAL_BUY_TICKS)
@@ -1737,6 +1845,7 @@ def cmd_buy():
     buy_failures = []      # [(code, name, msg)]
     cash_short = []        # [2026-12-02] 본계좌: 잔액이 모자라 주문 전에 건너뛴 후보 [(code, name, 사유)]
     am_skips = []          # [§155] 본계좌: 애프터마켓 급락으로 뺀 신호
+    disc_skips = []        # [§167] 본계좌: 매수 전 공시(유상증자·결정 철회·전환청구권 행사)로 뺀 신호
     # [§96.6] 전략 총액 상한용 — 이미 산 금액(프로그램 몫, 매입가 기준)과 이번 실행에서 주문한 금액
     invested, spent = {}, {}
     if STRATEGY_CAP:
@@ -1810,6 +1919,19 @@ def cmd_buy():
                     budget = min(remaining_dep, room / max(1, slot_avail[strat] - placed_per_strat[strat]))
             _lim_msg = ""
             if REAL:   # [§96] 현재가 +2% 지정가 — 수량은 지정가 기준(현금 100%, 미수 없음). 가격을 모르면 사지 않는다.
+                # [§167] 매수 전 공시 — 시세 조회 전에 거른다(빼는 종목은 조회할 필요 없음)
+                try:
+                    _dh = _disc_hits(code, sig.get("signal_date"))
+                except Exception as _e:
+                    _dh = []
+                    print(f"    [warn] {code} 공시 확인 실패 — 빼지 않음: {str(_e)[:80]}")
+                if _dh:
+                    _cats = sorted({c for _, c, _ in _dh})
+                    print(f"    [skip] {code} {name} — 매수 전 공시 {'·'.join(_cats)}({_dh[-1][0]}) → 본계좌 제외(§167)")
+                    disc_skips.append({"code": code, "name": name, "strategy": strat, "close": close, "cats": _cats,
+                                       "dates": sorted({d for d, _, _ in _dh}), "titles": [t for _, _, t in _dh],
+                                       "signal_date": str(sig.get("signal_date", ""))})
+                    continue
                 _q = _quote(api, code)
                 if not _q:
                     buy_failures.append((code, name, "현재가 조회 실패 — 주문 안 함"))
@@ -1931,9 +2053,13 @@ def cmd_buy():
         _PLAN["slot_full"] = _sf
         _PLAN["am_skip"] = [{"code": x["code"], "name": x["name"], "strategy": x["strategy"],
                              "am_chg": round(x["am_chg"], 2), "src": x["src"]} for x in am_skips]
+        _PLAN["disc_skip"] = [{"code": x["code"], "name": x["name"], "strategy": x["strategy"], "cats": x["cats"],
+                               "dates": x["dates"], "titles": x["titles"][:3]} for x in disc_skips]
         return
     if REAL and am_skips:
         _record_am_skips(am_skips)
+    if REAL and disc_skips:
+        _record_disc_skips(disc_skips)
     if REAL and _sf:                       # [§122] 칸이 차서 못 산 신호 — 기록 + 하루 한 번 알림
         _record_slot_full(_sf, n_placed)
     if buy_failures:
@@ -2882,7 +3008,7 @@ def _run_plan(kind):
         out.update(ok=False, error=f"중단(exit {e.code})")
     except Exception as e:
         out.update(ok=False, error=f"{type(e).__name__}: {str(e)[:200]}")
-    out.update({k: _PLAN.get(k, []) for k in ("buys", "sells", "notes", "short", "failed", "slot_full", "am_skip")},
+    out.update({k: _PLAN.get(k, []) for k in ("buys", "sells", "notes", "short", "failed", "slot_full", "am_skip", "disc_skip")},
                info=_PLAN["info"])   # [§155] slot_full 은 예고 파일에 안 실리던 것도 함께
     path = f"{ORDERS_DIR}/plan_{PLAN}.json"
     try:

@@ -182,6 +182,10 @@ def account_block(d, kind):
     for x in d.get("am_skip") or []:               # [§155] 본계좌 — 애프터마켓 급락이라 내일 안 삼
         lines.append(f"  🌙⚠ 애프터 급락으로 제외: {x.get('name')}({x.get('code')}) · {x.get('strategy')} · "
                      f"{float(x.get('am_chg') or 0):+.1f}% ({x.get('src')}) — 본계좌만 제외, 가상 매매는 그대로")
+    for x in d.get("disc_skip") or []:             # [§167] 본계좌 — 매수 전 공시(유상증자·결정 철회·전환청구권 행사)라 안 삼
+        _ds = x.get("dates") or [""]
+        lines.append(f"  📢⚠ 공시로 제외: {x.get('name')}({x.get('code')}) · {x.get('strategy')} · "
+                     f"{'·'.join(x.get('cats') or [])} ({str(_ds[-1])[4:6]}/{str(_ds[-1])[6:]}) — 본계좌만 제외, 가상 매매는 그대로")
     for x in d.get("short") or []:
         lines.append(f"  ⚠ 잔액 부족으로 못 삼: {x.get('name')}({x.get('code')}) — {x.get('why')}")
     for x in d.get("failed") or []:
