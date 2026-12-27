@@ -400,6 +400,24 @@ try {
         -Action $a23 -Trigger $t23 -Settings $s23 -Principal $principal -Force | Out-Null
     Write-Host "[OK] StockAI\FlowMap (weekdays 09:02-15:34 every 2 min, read-only)" -ForegroundColor Green
 
+    # 24-25. Toss Securities data collector (2026-12-27, system doc 161) - READ-ONLY, never places orders.
+    #     TossDaily 07:30: per-stock investor trading (foreign/institution 7-way/CFD) last 10 days (CFD posts T+1 dawn) + 90 min history backfill.
+    #     TossRank  15:40: Toss-user / market rankings snapshot (the API offers no history). Skips KRX holidays by itself.
+    Write-Host "[24] Registering Toss collector (07:30 daily update, 15:40 rankings, read-only)..."
+    $a24 = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_toss.bat" -Argument "daily auto"
+    $t24 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "07:30"
+    $s24 = New-ScheduledTaskSettingsSet @pw -MultipleInstances IgnoreNew -StartWhenAvailable `
+               -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    Register-ScheduledTask -TaskName "StockAI\TossDaily" `
+        -Action $a24 -Trigger $t24 -Settings $s24 -Principal $principal -Force | Out-Null
+    $a25 = New-ScheduledTaskAction -Execute "C:\fin\outputs\run_toss.bat" -Argument "rank auto"
+    $t25 = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "15:40"
+    $s25 = New-ScheduledTaskSettingsSet @pw -MultipleInstances IgnoreNew `
+               -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+    Register-ScheduledTask -TaskName "StockAI\TossRank" `
+        -Action $a25 -Trigger $t25 -Settings $s25 -Principal $principal -Force | Out-Null
+    Write-Host "[OK] StockAI\TossDaily (weekdays 07:30) / StockAI\TossRank (weekdays 15:40), read-only" -ForegroundColor Green
+
     Write-Host ""
     Write-Host "=== Registered Tasks ===" -ForegroundColor Cyan
     Get-ScheduledTask -TaskPath "\StockAI\" | Format-Table TaskName, State -AutoSize
