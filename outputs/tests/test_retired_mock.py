@@ -31,7 +31,8 @@ def test_retired_accounts():
 def test_mock_traders_exit_without_doing_anything(script, args, env, tmp_path):
     """모의 트레이더는 실행하자마자 끝(증권사 호출·주문 없음, 종료코드 0)."""
     r = subprocess.run([sys.executable, os.path.join(OUTPUTS, script)] + args, cwd=str(tmp_path),
-                       env=dict(ENV, **env), capture_output=True, text=True, timeout=60)
+                       env=dict(ENV, **env), capture_output=True, text=True, timeout=60,
+                       encoding="utf-8", errors="replace")   # [§164] Windows 기본 cp949 로 읽다 깨져 stdout=None
     assert r.returncode == 0, r.stderr[-500:]
     assert "그만둔 계좌" in r.stdout and "토큰" not in r.stdout
 
