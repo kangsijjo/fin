@@ -133,3 +133,27 @@ def test_daily_collector_page_cap_raised():
     import inspect
     import dart_collector as DC
     assert inspect.signature(DC.fetch_disclosures).parameters["max_pages"].default >= 100
+
+
+def test_corporate_action_window_is_blanked():
+    """[§163] 무상증자 등 권리락(원시 가격 급락)이 15일 창에 끼면 수익률을 비운다."""
+    px = _px().assign(change_pct=0.0)
+    m = (px["code"] == "000002") & (px["date"] >= "20260110")
+    px.loc[m, ["open", "close"]] = 50.0                            # 10일 권리락: 원시 가격 반토막
+    px["change_pct"] = px.groupby("code")["close"].pct_change().fillna(0) * 100
+    px.loc[(px["code"] == "000002") & (px["date"] == "20260110"), "change_pct"] = 0.0   # KRX 등락률은 0(기준가 조정)
+    ev = DS.attach_returns(DS.build_events(pd.DataFrame([
+        {"code": "000002", "date": "20260105", "report_nm": "무상증자결정", "rcept_no": "1", "corp_cls": "K"},
+        {"code": "000002", "date": "20260112", "report_nm": "무상증자결정", "rcept_no": "2", "corp_cls": "K"}])), px)
+    a, b = ev.iloc[0], ev.iloc[1]
+    assert bool(a["ca_window"]) and np.isnan(a["buy15"]) and np.isnan(a["d5"])
+    assert not bool(b["ca_window"]) and b["d5"] == pytest.approx(0.0, abs=1e-6)       # 권리락 뒤 공시는 정상 계산
+
+
+def test_subsidiary_and_withdrawal_categories():
+    """[§165] 자회사 공시는 '(자회사)' 유형으로 따로, '…결정철회' 는 철회로."""
+    ev = DS.build_events(pd.DataFrame([
+        {"code": "000001", "date": "20260105", "report_nm": "유상증자결정(자회사의 주요경영사항)", "rcept_no": "1", "corp_cls": "K"},
+        {"code": "000001", "date": "20260105", "report_nm": "유상증자결정", "rcept_no": "2", "corp_cls": "K"},
+        {"code": "000002", "date": "20260105", "report_nm": "기타주요경영사항(제3자배정유상증자결정철회)", "rcept_no": "3", "corp_cls": "K"}]))
+    assert sorted(ev["category"]) == ["결정 철회", "유상증자", "유상증자 (자회사)"]

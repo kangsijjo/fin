@@ -38,6 +38,7 @@ MIN_NAME_N = 50
 
 # (유형, 제목에 들어 있으면 해당하는 문구들) — 위에서부터 먼저 맞는 것
 CATEGORIES = [
+    ("결정 철회", ["철회"]),                      # [§165] '기타주요경영사항(제3자배정유상증자결정철회)' 가 유상증자로 잡히던 것
     ("유무상증자", ["유무상증자결정"]),
     ("무상증자", ["무상증자결정"]),
     ("유상증자", ["유상증자결정"]),
@@ -119,18 +120,23 @@ def load_disclosures(dirs=DART_DIRS):
             seen.update(df["rcept_no"])
             frames.append(df)
     if not frames:
-        return pd.DataFrame(columns=["code", "date", "report_nm", "rcept_no", "corp_cls"])
+        return pd.DataFrame(columns=["code", "date", "report_nm", "rcept_no", "corp_cls", "corp_code"])
     df = pd.concat(frames, ignore_index=True)
     df = df[df.get("corp_cls", "").isin(["Y", "K"]) & (df["stock_code"].str.len() == 6)]
     df = df.rename(columns={"stock_code": "code", "rcept_dt": "date"})
-    return df[["code", "date", "report_nm", "rcept_no", "corp_cls"]].reset_index(drop=True)
+    if "corp_code" not in df:
+        df["corp_code"] = ""
+    return df[["code", "date", "report_nm", "rcept_no", "corp_cls", "corp_code"]].reset_index(drop=True)
 
 
 def build_events(disc):
     norm = disc["report_nm"].map(normalize)
     disc = disc.assign(norm=[n[0] for n in norm], corr=[n[1] for n in norm], sub=[n[2] for n in norm])
     disc = disc[~disc["corr"]]
-    disc = disc.assign(category=disc["norm"].map(categorize))
+    cat = disc["norm"].map(categorize)
+    # [§165] 자회사 공시(모회사가 대신 낸 '…(자회사의 주요경영사항)')는 따로 센다 — 1차에선 유상증자 4,581건 중 1,558건이 자회사 증자였다
+    cat = np.where(disc["sub"] & (cat != "기타"), cat + " (자회사)", cat)
+    disc = disc.assign(category=cat)
     return disc.drop_duplicates(["code", "date", "category", "norm"]).reset_index(drop=True)
 
 
@@ -171,14 +177,42 @@ def attach_returns(ev, px):
     ev = ev[ok].copy()
     pos, col = pos[ok], col[ok].astype(int).to_numpy()
     is_td = di[pos] == ev["date"].to_numpy()
+    # [§163] 일봉은 수정주가가 아닌 원시 가격 — 무상증자·분할·병합·감자 권리락이 창 안에 끼면 가짜 급락/급등이 된다
+    #   (1차 결과 무상증자 buy15 -33%, 승률 12%). 전략 백테스트와 같은 감지(KRX 등락률 vs 원시 종가 괴리)로 그 공시는 비운다.
+    ca_base, ca_win = _ca_flags(px, di, pos, ev["code"].to_numpy())
     for k, a in R.items():
         v = a[pos, col]
         if k == "same":
-            v = np.where(is_td, v, np.nan)
+            v = np.where(is_td & ~ca_base, v, np.nan)
+        else:
+            v = np.where(ca_win, np.nan, v)
         ev[k] = v
         ev["ex_" + k] = v - bench[k][pos]
     ev["base_date"] = di[pos]
+    ev["ca_window"] = ca_win
     return ev.reset_index(drop=True)
+
+
+def _ca_flags(px, di, pos, codes, horizon=15):
+    """→ (기준일 당일 기업행위, 기준일 다음날~+horizon 사이 기업행위) bool 배열. change_pct 가 없으면 전부 False."""
+    n = len(pos)
+    if "change_pct" not in px.columns:
+        return np.zeros(n, bool), np.zeros(n, bool)
+    from bisect import bisect_left, bisect_right
+    from strategies._swing_base import find_corporate_action_dates
+    ca = find_corporate_action_dates(px[["code", "date", "close", "change_pct"]])
+    end = di[np.minimum(pos + horizon, len(di) - 1)]
+    base = di[pos]
+    fb, fw = np.zeros(n, bool), np.zeros(n, bool)
+    for j in range(n):
+        lst = ca.get(str(codes[j]))
+        if not lst:
+            continue
+        b = base[j]
+        k = bisect_left(lst, b)
+        fb[j] = k < len(lst) and lst[k] == b
+        fw[j] = bisect_right(lst, end[j]) > bisect_right(lst, b)
+    return fb, fw
 
 
 def _summ(g):
@@ -222,7 +256,9 @@ def report_md(by_cat, ev):
     rel = by_cat[(by_cat["n"] >= 30)].copy()
     lines = [f"# 공시 유형별 주가 반응 (시장 대비, %) — {datetime.now():%Y-%m-%d %H:%M}",
              f"공시 {len(ev):,}건 · 기간 {ev['base_date'].min()}~{ev['base_date'].max()} · 유형 {len(by_cat)}개(30건 이상 {len(rel)}개)",
-             "", "buy15 = 다음 날 시가 매수 → 15거래일째 종가 (우리 매매 방식). t 는 평균이 0과 다른 정도(|t|≥2 면 우연 가능성 낮음).", ""]
+             f"기업행위(무상증자·분할·병합·감자 권리락)가 15일 창에 낀 {int(ev.get('ca_window', pd.Series(dtype=bool)).sum()):,}건은 수익률에서 제외(원시 가격 왜곡).",
+             "", "buy15 = 다음 날 시가 매수 → 15거래일째 종가 (우리 매매 방식). t 는 평균이 0과 다른 정도(|t|≥2 면 우연 가능성 낮음).",
+             "주의: 수익률 분포가 오른쪽으로 치우쳐 '시장 대비 평균'은 아무 공시나 +1% 안팎으로 나온다 → **중앙값·승률**과 '기타' 줄을 기준선으로 비교.", ""]
     cols = ["n", "ex_same_mean", "ex_gap_mean", "ex_d5_mean", "ex_buy15_mean", "ex_buy15_med", "win_buy15",
             "buy15_1st_half", "buy15_2nd_half", "t_buy15"]
     head = "| 유형 | 건수 | 당일 | 다음날 갭 | 5일 | buy15 평균 | buy15 중앙 | 승률 | 앞절반 | 뒤절반 | t |"
@@ -244,7 +280,7 @@ def run(px=None, disc=None, out_dir=None, log=print):
     ev = build_events(disc)
     if px is None:
         from strategies.daily_loader import load_macro_daily
-        px = load_macro_daily()[["code", "date", "open", "close"]]
+        px = load_macro_daily()[["code", "date", "open", "close", "change_pct", "market_cap"]]
     px = px.assign(code=px["code"].astype(str).str.zfill(6), date=px["date"].astype(str))
     ev = attach_returns(ev, px)
     log(f"[study] 가격 붙은 공시 {len(ev):,}건 · 유형 {ev['category'].nunique()}개")
