@@ -48,7 +48,7 @@ def _check_api_key():
 
 
 def fetch_disclosures(begin_date, end_date=None, corp_code=None,
-                      page_count=100, max_pages=10):
+                      page_count=100, max_pages=100):   # [§162] 10쪽(1,000건)에서 잘려 공시 많은 날 일부가 빠졌다(12-11 정확히 1,000건)
     """DART 공시검색 API 호출. 페이징 처리하여 모든 공시 반환."""
     _check_api_key()
     if end_date is None:
