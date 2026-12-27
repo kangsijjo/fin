@@ -186,3 +186,33 @@ def test_dashboard_api_and_tab(monkeypatch, tmp_path):
 def test_register_task():
     s = open(os.path.join(os.path.dirname(FM.__file__), "register_tasks.ps1"), encoding="utf-8").read()
     assert "StockAI\\FlowMap" in s and "run_flow.bat" in s and "-Minutes 2" in s
+
+
+def test_client_renews_invalid_token_once(tmp_path):
+    """[§159] 저장한 토큰이 서버에서 무효(8005)면 새로 받아 한 번만 다시 부른다 — 계속 무효면 오류."""
+    import json as _j
+    tok = tmp_path / "tok.json"
+    tok.write_text(_j.dumps({"token": "OLD", "expires_dt": "20991231235959"}), encoding="utf-8")
+    calls = []
+
+    class S:
+        def __init__(self, always_bad=False):
+            self.always_bad = always_bad
+
+        def post(self, url, json=None, headers=None, timeout=None):
+            calls.append((url, headers))
+            if url.endswith("/oauth2/token"):
+                return _Resp({"token": "NEW", "expires_dt": "20991231235959"})
+            if self.always_bad or headers["authorization"] == "Bearer OLD":
+                return _Resp({"return_code": 3, "return_msg": "[8005:Token이 유효하지 않습니다]"})
+            return _Resp({"return_code": 0, "lst": [{"a": 1}]})
+    FM.GAP = 0
+    c = FM.Client("k", "s", session=S(), token_path=str(tok))
+    rows, _ = c.post("/api/dostk/mrkcond", "ka10063", {}, "lst")
+    assert rows == [{"a": 1}]
+    assert sum(1 for u, _ in calls if u.endswith("/oauth2/token")) == 1
+    assert _j.loads(tok.read_text(encoding="utf-8"))["token"] == "NEW"       # 새 토큰을 저장
+    c2 = FM.Client("k", "s", session=S(always_bad=True), token_path=str(tmp_path / "t2.json"))
+    with pytest.raises(RuntimeError):
+        c2.post("/x", "ka1", {}, "lst")                                     # 무한 반복 없이 오류
+    assert not FM._token_invalid({"return_code": 1504, "return_msg": "지원하지 않는 API"})

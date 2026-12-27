@@ -80,6 +80,14 @@ def app_keys():
     raise RuntimeError("키움 실서버 앱키 없음(.env KIWOOM_DATA_APP_KEY/SECRET)")
 
 
+def _token_invalid(j):
+    """키움 응답이 '토큰 무효(8005)'인지."""
+    if str(j.get("return_code", 0)) in ("0", ""):
+        return False
+    m = str(j.get("return_msg") or "")
+    return "8005" in m or "token" in m.lower() or "토큰" in m
+
+
 class Client:
     """키움 REST 최소 클라이언트 — 토큰은 파일에 캐시(만료 10분 전까지 재사용), 연속조회 처리."""
 
@@ -91,6 +99,14 @@ class Client:
         self.token_path = token_path or os.path.join(OUT_DIR, f".token_{tag}.json")
         self._tok = None
         self.calls = 0
+
+    def reset_token(self):
+        """[§159] 저장한 토큰이 서버에서 무효(8005)가 됐을 때 — 버리고 다음 호출에서 새로 받는다."""
+        self._tok = None
+        try:
+            os.remove(self.token_path)
+        except OSError:
+            pass
 
     def token(self):
         if self._tok:
@@ -117,20 +133,29 @@ class Client:
     def post(self, path, api_id, body, list_key, max_pages=MAX_PAGES):
         """→ (행 목록, 첫 응답 본문). 연속조회(cont-yn/next-key)를 max_pages 까지."""
         rows, first, cont, nk = [], None, "N", ""
+        renewed = False
         for _ in range(max_pages):
-            h = {"api-id": api_id, "authorization": "Bearer " + self.token(),
-                 "Content-Type": "application/json;charset=UTF-8"}
-            if cont == "Y":
-                h["cont-yn"], h["next-key"] = "Y", nk
-            for attempt in range(3):
-                time.sleep(GAP)
-                r = self.s.post(BASE_URL + path, headers=h, json=body, timeout=20)
-                self.calls += 1
-                if r.status_code == 429:
-                    time.sleep(1.5 * (attempt + 1))
+            while True:
+                h = {"api-id": api_id, "authorization": "Bearer " + self.token(),
+                     "Content-Type": "application/json;charset=UTF-8"}
+                if cont == "Y":
+                    h["cont-yn"], h["next-key"] = "Y", nk
+                for attempt in range(3):
+                    time.sleep(GAP)
+                    r = self.s.post(BASE_URL + path, headers=h, json=body, timeout=20)
+                    self.calls += 1
+                    if r.status_code == 429:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    break
+                j = r.json()
+                # [§159] 같은 키로 다른 프로그램이 토큰을 새로 받으면 저장한 토큰이 만료 전에 무효(8005)가 된다
+                #   (12-24 15:06~ 장 마감까지 매번 실패). 한 번만 새 토큰으로 다시 부른다.
+                if not renewed and _token_invalid(j):
+                    renewed = True
+                    self.reset_token()
                     continue
                 break
-            j = r.json()
             if str(j.get("return_code", 0)) not in ("0", ""):
                 raise RuntimeError(f"{api_id}: {j.get('return_msg')}")
             first = first or j
