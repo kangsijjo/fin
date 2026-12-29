@@ -299,3 +299,35 @@ def test_scheduler_and_dashboard_wiring():
     assert D._RUN_TASKS["trade_plan_preclose"][-1] == "preclose"
     srv = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
     assert "runTask('trade_plan_evening'" in srv and "runTask('trade_plan_preclose'" in srv
+
+
+def test_real_plan_next_lists_tomorrows_expiry_sells(real_kt, keep_notifier, monkeypatch):
+    """[§173] 본계좌 저녁 예고에 '내일 15:21 만기 매도'가 나온다(매도일 전날 텔레그램) — 주문·원장 변경 없음."""
+    kt, RA, tmp = real_kt
+    kt.MODE, kt.DRY = "live", False
+    kt.save_kiwoom_position("444444", 1_000, "high_500d_filt", "20200102", 20, qty=5)
+    kt.save_kiwoom_position("333333", 1_000, "high_500d_filt", "20200102", 20, qty=4)
+    api = FakeApi(pages=[[_item("444444", 5, 1_100, 1_000, name="내일만기"), _item("333333", 4, 900, 1_000),
+                          _item("999999", 3, 100, 1_000)]], deposit=3_000_000, quotes={"111111": (10_000, 13_000)})
+    kt._API_BUNDLE = api
+    asked = []
+    monkeypatch.setattr(kt, "codes_due_for_exit", lambda today=None: (asked.append(today) or {"444444", "999999"}))
+    monkeypatch.setattr(kt, "_next_trading_day", lambda d=None: "20261229")
+    _real_signals(tmp, [("111111", "high_500d_filt", 10_000)], TODAY)
+    assert kt._run_plan("plan-next") == 0
+    assert api.orders == [] and asked == ["20261229"]
+    p = json.load(open(tmp / "db" / "kiwoom_real" / "plan_next.json", encoding="utf-8"))
+    assert [r["code"] for r in p["sells"]] == ["444444"], "사용자 종목·내일 만기 아닌 종목은 안 나온다"
+    assert p["sells"][0]["why"].startswith("만기 — 12/29 15:21") and p["sells"][0]["qty"] == 5
+    import trade_plan as TP
+    txt = TP.account_block(dict(p, _label="본계좌"), "evening")
+    assert "🔴 매도 1건 (내일 15:21 마감 동시호가" in txt and "내일만기(444444)" in txt
+
+
+def test_next_trading_day_skips_weekend_and_holiday(monkeypatch):
+    import kiwoom_trader as K
+    import market_calendar as MC
+    from datetime import date
+    monkeypatch.setattr(MC, "is_trading_day", lambda d=None, holidays=None: d.weekday() < 5 and d != date(2026, 12, 31))
+    assert K._next_trading_day(date(2026, 12, 30)) == "20270101"                   # 12/31 휴장
+    assert K._next_trading_day(date(2026, 12, 26)) == "20261228"

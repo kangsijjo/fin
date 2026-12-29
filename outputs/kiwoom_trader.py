@@ -2664,7 +2664,7 @@ def _expiry_due(ds, signal_date, holding, today):
     return (exit_i - (len(ds) - 1)) == 1 and today > ds[-1]
 
 
-def codes_due_for_exit():
+def codes_due_for_exit(today=None):
     """만기 도달 종목 반환 — 진입가 원장(kiwoom_positions.csv) 우선, 신호CSV 폴백.
 
     [2026-07-07 변경] 판정 기준을 '신호CSV 전 이력 스캔' → '원장 우선'으로 교체.
@@ -2684,7 +2684,7 @@ def codes_due_for_exit():
     # ds(load_macro_daily date)·signal_date 와 동일한 대시 없는 'YYYYMMDD'.
     # (과거 '%Y-%m-%d' 대시형이라 ds[exit_i] <= today 가 위치4 '숫자 vs -'로 항상 False →
     #  키움 만기청산이 영영 미발동(보유일 초과해도 매도 안 됨). 2026-06-29 수정.)
-    today = datetime.today().strftime("%Y%m%d")
+    today = today or datetime.today().strftime("%Y%m%d")   # [§173] 저녁 예고는 '다음 거래일'로 물어 내일 만기를 미리 안다
     due = set()
     ledger_decided = set()   # 원장으로 판정 끝난 코드 — 신호CSV 폴백에서 제외
 
@@ -2976,6 +2976,44 @@ def _plan_sells(api):
     return rows
 
 
+def _next_trading_day(d=None):
+    """[§173] d(기본 오늘) 다음 거래일 YYYYMMDD — 휴장일 달력(market_calendar), 실패하면 주말만 건너뜀."""
+    d = d or datetime.now().date()
+    try:
+        import market_calendar as MC
+        is_td = MC.is_trading_day
+    except Exception:
+        is_td = lambda x: x.weekday() < 5  # noqa: E731
+    n = d + timedelta(days=1)
+    for _ in range(15):
+        if is_td(n):
+            break
+        n += timedelta(days=1)
+    return n.strftime("%Y%m%d")
+
+
+def _plan_sells_next(api):
+    """[§173] 본계좌 저녁 예고 — 다음 거래일 15:21 에 만기로 팔 종목(프로그램 몫만). 매도일 전날 텔레그램(20:30 예고)에 나간다.
+    손절·급락 청산은 내일 시세로 정해져 미리 알 수 없다(15:10 마감 전 예고에 나옴)."""
+    pos_all = get_positions(api)
+    pos = _own(pos_all)
+    nd = _next_trading_day()
+    due = codes_due_for_exit(nd)
+    smap = get_signal_strategy_map()
+    for _c, _v in load_kiwoom_positions().items():
+        if _v.get("strategy"):
+            smap[_c] = _v["strategy"]
+    rows = []
+    for code in sorted(due & set(pos.keys())):
+        p = pos[code]
+        cur, avg = float(p.get("price", 0) or 0), float(p.get("avg_price", 0) or 0)
+        rows.append({"code": code, "name": str(p.get("name", "")), "strategy": smap.get(code, ""),
+                     "qty": _sell_qty(code, pos, pos_all), "price": cur,
+                     "pnl_pct": round((cur / avg - 1) * 100, 2) if cur > 0 and avg > 0 else None,
+                     "why": f"만기 — {nd[4:6]}/{nd[6:]} 15:21 매도"})
+    return rows
+
+
 def _run_plan(kind):
     """[§110] 매매 예고 실행 → {ORDERS_DIR}/plan_{next|close|now}.json. 주문·원장·알림 없음(알림은 trade_plan.py 가 묶어서)."""
     global PLAN
@@ -3003,6 +3041,11 @@ def _run_plan(kind):
                     else:
                         cmd_buy()
                 else:
+                    if PLAN == "next" and REAL:   # [§173] 내일 만기 매도도 전날 저녁에 알린다(09:00 매수 때는 아직 칸을 차지)
+                        try:
+                            _PLAN["sells"] = _plan_sells_next(get_api())
+                        except Exception as _e:
+                            _plan_note(f"내일 만기 매도 계산 실패: {type(_e).__name__}: {str(_e)[:120]}")
                     cmd_buy()
     except SystemExit as e:                # guard_mock_only 등 — 예고 실패로 기록
         out.update(ok=False, error=f"중단(exit {e.code})")
