@@ -5,6 +5,7 @@ disc_strategy_study.py — [§178] 공시로 전 전략 재평가: ① 매수 �
 
   python disc_strategy_study.py            # → db/dart_study/report6.md · disc_buy_*.csv · disc_sell_*.csv · disc_by_strategy.csv
   python disc_strategy_study.py --force    # 무거운 작업 시간 제한(§134) 무시
+  python disc_strategy_study.py --sell-only   # ②③만 다시(①은 지난 disc_buy_summary.csv 재사용)
 
 ① 매수 점수 — 전략마다 강도 v2 학습표(db/strength_v2/<엔진>_train.pkl: 엔진 백테스트 매매 + 신호일 지표)에 공시 지표를 더한다.
    공시 지표 = 신호일까지 7일(달력, [신호일−7, 신호일]) 안 그 유형 원공시 유무(DISC_CATS, 0/1) + 나쁜·좋은 묶음 건수.
@@ -192,8 +193,69 @@ def first_disc_during(trades, events, cats):
     return out.reset_index(drop=True)
 
 
+MAX_OFF = 60
+
+
+def placebo(T, skip_tids, Ov, Cv, di, col, cost_d):
+    """[§178 보정] 공시 없던 매매(같은 전략)로 '아무 날이나 조기 매도'·'아무 매매나 연장'한 평균 차이.
+    → ({전략: {매수 후 거래일 수: 평균 차이}}, {전략: {K: 평균 차이}}). 전략 자체가 보유 후반에 약하면 조기 매도가
+    공시와 무관하게 이득으로 보이므로(연장도 마찬가지), 공시 효과 = 차이 − 이 값."""
+    C0 = T.drop(index=[i for i in skip_tids if i in T.index])
+    if not len(C0):
+        return {}, {}, {}
+    ie = C0["entry_date"].map(di).to_numpy(float)
+    ix = C0["exit_date"].map(di).to_numpy(float)
+    j = C0["code"].astype(str).map(col).to_numpy(float)
+    ok = ~(np.isnan(ie) | np.isnan(ix) | np.isnan(j))
+    C0, ie, ix, j = C0[ok], ie[ok].astype(int), ix[ok].astype(int), j[ok].astype(int)
+    o_in, c_out = Ov[ie, j], Cv[ix, j]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        hold = (c_out / o_in - 1) * 100 - cost_d[ix]
+    good = (o_in > 0) & (c_out > 0) & (np.abs(hold - C0["net_pct"].to_numpy(float)) <= PRICE_TOL)
+    st = C0["strategy"].to_numpy()
+    E, EC, X = {}, {}, {}
+    n = len(Ov)
+    for s in np.unique(st[good]):
+        m = good & (st == s)
+        a, b, jj, hh, oi = ie[m], ix[m], j[m], hold[m], o_in[m]
+        E[s], EC[s] = {}, {}
+        for off in range(1, MAX_OFF + 1):
+            k = a + off
+            v = k < b
+            if v.sum() < 30:
+                if off > 1 and not v.any():
+                    break
+                continue
+            with np.errstate(invalid="ignore", divide="ignore"):
+                alt = (Ov[k[v], jj[v]] / oi[v] - 1) * 100 - cost_d[k[v]]
+                altc = (Cv[k[v], jj[v]] / oi[v] - 1) * 100 - cost_d[k[v]]
+            for tab, a2 in ((E, alt), (EC, altc)):
+                d = a2 - hh[v]
+                d = d[np.isfinite(d)]
+                if len(d) >= 30:
+                    tab[s][off] = float(d.mean())
+        X[s] = {}
+        for K in EXT_DAYS:
+            v = b + K < n
+            with np.errstate(invalid="ignore", divide="ignore"):
+                alt = (Cv[np.minimum(b + K, n - 1), jj] / oi - 1) * 100 - cost_d[np.minimum(b + K, n - 1)]
+            d = (alt - hh)[v]
+            d = d[np.isfinite(d)]
+            if len(d) >= 30:
+                X[s][K] = float(d.mean())
+    return E, X, EC
+
+
+def _near(tab, off):
+    if not tab:
+        return np.nan
+    ks = [k for k in tab if k <= off]
+    return tab[max(ks)] if ks else tab[min(tab)]
+
+
 def sell_study(trades, events, px_panel, cost_fn):
-    """→ 행마다 (전략·종목·유형·공시일·해·시총) + diff(%p): 나쁜 유형 = 조기 매도 − 보유, 좋은 유형 = 연장 K일 − 보유."""
+    """→ 행마다 (전략·종목·유형·공시일·해·시총) + diff(%p): 나쁜 유형 = 조기 매도 − 보유, 좋은 유형 = 연장 K일 − 보유.
+    [§178 보정] placebo = 같은 전략의 공시 없던 매매로 같은 걸 했을 때 평균 차이, adj = diff − placebo(판정에 쓰는 값)."""
     O, C, M = px_panel
     dates = O.index.to_numpy().astype(str)
     di = {d: i for i, d in enumerate(dates)}
@@ -202,6 +264,8 @@ def sell_study(trades, events, px_panel, cost_fn):
     Mv = M.to_numpy(float) if M is not None else None
     T = trades.reset_index(drop=True)
     hits = first_disc_during(T, events, list(set(SELL_CATS) | set(EXT_CATS)))
+    cost_d = np.array([cost_fn(d) for d in dates], float)
+    PE, PX, PC = placebo(T, set(hits["tid"].astype(int)) if len(hits) else set(), Ov, Cv, di, col, cost_d)
     rows, n_tol = [], 0
     for h in hits.itertuples(index=False):
         t = T.iloc[int(h.tid)]
@@ -223,42 +287,55 @@ def sell_study(trades, events, px_panel, cost_fn):
         if h.category in SELL_CATS and k < ix:
             o_k = Ov[k, j]
             if o_k > 0:
-                rows.append({**base, "kind": "조기 매도", "alt": round((o_k / o_in - 1) * 100 - cost_fn(dates[k]), 3)})
+                rows.append({**base, "kind": "조기 매도", "alt": round((o_k / o_in - 1) * 100 - cost_d[k], 3),
+                             "placebo": _near(PE.get(t["strategy"]), k - ie)})
+            c_k = Cv[k, j]                                       # [§179] 본계좌 매도 경로(다음 거래일 15:21 마감 동시호가 ≈ 종가)
+            if c_k > 0:
+                rows.append({**base, "kind": "조기 매도(다음날 종가)", "alt": round((c_k / o_in - 1) * 100 - cost_d[k], 3),
+                             "placebo": _near(PC.get(t["strategy"]), k - ie)})
         if h.category in EXT_CATS:
             for K in EXT_DAYS:
                 if ix + K < len(dates) and Cv[ix + K, j] > 0:
                     rows.append({**base, "kind": f"연장 {K}일",
-                                 "alt": round((Cv[ix + K, j] / o_in - 1) * 100 - cost_fn(dates[ix + K]), 3)})
+                                 "alt": round((Cv[ix + K, j] / o_in - 1) * 100 - cost_d[ix + K], 3),
+                                 "placebo": (PX.get(t["strategy"]) or {}).get(K, np.nan)})
     R = pd.DataFrame(rows)
     if len(R):
         R["diff"] = R["alt"] - R["hold"]
+        R["adj"] = R["diff"] - R["placebo"].fillna(0.0)
     R.attrs.update(n_hits=int(len(hits)), n_price_skip=n_tol)
     return R
 
 
 def sell_summary(R):
-    """유형·방식별: 매매 n · 고유 n · 평균 차이(전체·앞·뒤·시총 구간 안) · 판정."""
+    """유형·방식별 — 고유 (종목·공시일) 사건 평균. 판정 값 = adj(공시 없던 같은 전략 매매로 같은 걸 한 효과를 뺀 것).
+    [§178 고침] 시총 점검: 종전 '5분위 평균의 평균'은 전체 평균과 같아 점검이 안 됐다 → 5분위 중 이득인 구간 수(≥4/5).
+    판정: 고유 ≥ MIN_UNIQUE · adj 평균 > 0 · 앞·뒤 모두 > 0 · 시총 5구간 중 4↑ 이득 → '규칙 후보'."""
     out = []
     if R is None or not len(R):
         return pd.DataFrame()
+    if "adj" not in R:
+        R = R.assign(adj=R["diff"])
     for (cat, kind), g in R.groupby(["category", "kind"]):
-        u = g.drop_duplicates(["code", "d"])
-        ug = g.groupby(["code", "d"])["diff"].mean()              # 고유 사건별 평균(겹치는 전략 1건으로)
-        early = g[g["year"] < SPLIT_YEAR].groupby(["code", "d"])["diff"].mean()
-        late = g[g["year"] >= SPLIT_YEAR].groupby(["code", "d"])["diff"].mean()
-        within = np.nan
-        if g["mcap"].notna().sum() >= 50:
-            gu = g.groupby(["code", "d"]).agg(diff=("diff", "mean"), mcap=("mcap", "first")).dropna()
-            if len(gu) >= 50:
-                q = pd.qcut(gu["mcap"].rank(method="first"), 5, labels=False)
-                within = float(gu.groupby(q)["diff"].mean().mean())
-        r = {"유형": cat, "방식": kind, "매매": len(g), "고유": len(u), "평균차이": round(float(ug.mean()), 2),
-             "중앙차이": round(float(ug.median()), 2), "이득비율": round(float((ug > 0).mean() * 100), 1),
+        u = g.groupby(["code", "d"]).agg(diff=("diff", "mean"), adj=("adj", "mean"), mcap=("mcap", "first"),
+                                         year=("year", "first"))
+        early = u[u["year"] < SPLIT_YEAR]["adj"]
+        late = u[u["year"] >= SPLIT_YEAR]["adj"]
+        qpos, qn = np.nan, 0
+        uq = u.dropna(subset=["mcap"])
+        if len(uq) >= 50:
+            q = pd.qcut(uq["mcap"].rank(method="first"), 5, labels=False)
+            qm = uq.groupby(q)["adj"].mean()
+            qpos, qn = int((qm > 0).sum()), len(qm)
+        yr = u.groupby("year")["adj"].mean()
+        r = {"유형": cat, "방식": kind, "매매": len(g), "고유": len(u),
+             "차이(원래)": round(float(u["diff"].mean()), 2), "보정차이": round(float(u["adj"].mean()), 2),
+             "보정중앙": round(float(u["adj"].median()), 2), "이득비율": round(float((u["adj"] > 0).mean() * 100), 1),
              "앞(~2022)": round(float(early.mean()), 2) if len(early) >= 10 else np.nan,
              "뒤(2023~)": round(float(late.mean()), 2) if len(late) >= 10 else np.nan,
-             "시총구간안": round(within, 2) if within == within else np.nan}
-        signs = [r["앞(~2022)"], r["뒤(2023~)"], r["시총구간안"], r["평균차이"]]
-        ok = r["고유"] >= MIN_UNIQUE and all(v == v and v > 0 for v in signs)
+             "시총구간이득": f"{qpos}/{qn}" if qn else "-", "이득인해": f"{int((yr > 0).sum())}/{len(yr)}"}
+        ok = (r["고유"] >= MIN_UNIQUE and r["보정차이"] > 0 and all(v == v and v > 0 for v in (r["앞(~2022)"], r["뒤(2023~)"]))
+              and qn and qpos >= 4)
         r["판정"] = "규칙 후보" if ok else "근거 부족"
         out.append(r)
     return pd.DataFrame(out).sort_values(["판정", "고유"], ascending=[False, False])
@@ -292,7 +369,23 @@ def _md(df, cols):
     return L
 
 
-def run(tables=None, events=None, px=None, real=None, out_dir=None, log=print):
+def _load_buy_summary(out_dir):
+    import ast
+    p = os.path.join(out_dir, "disc_buy_summary.csv")
+    if not os.path.exists(p):
+        return pd.DataFrame(), []
+    BS = pd.read_csv(p)
+    summ = []
+    for r in BS.to_dict("records"):
+        try:
+            r["kept"] = ast.literal_eval(r.get("kept") or "{}")
+        except Exception:
+            r["kept"] = {}
+        summ.append(r)
+    return BS, summ
+
+
+def run(tables=None, events=None, px=None, real=None, out_dir=None, log=print, sell_only=False):
     import dart_event_study as DS
     import dart_trade_check as TC
     import strategy_engine as E
@@ -314,7 +407,10 @@ def run(tables=None, events=None, px=None, real=None, out_dir=None, log=print):
     log(f"[disc] 전략 {len(tables)}개 · 공시 {len(events):,}건")
     # ①
     yr, summ = [], []
-    for i, (e, T) in enumerate(tables.items(), 1):
+    if sell_only:
+        BS, summ = _load_buy_summary(out_dir)
+        log(f"  ① 건너뜀(--sell-only) — 지난 결과 {len(summ)}개 전략 재사용")
+    for i, (e, T) in enumerate([] if sell_only else tables.items(), 1):
         try:
             R, s = buy_study(e, T, events)
         except Exception as ex:
@@ -323,11 +419,12 @@ def run(tables=None, events=None, px=None, real=None, out_dir=None, log=print):
         summ.append(s)
         log(f"  ① ({i}/{len(tables)}) {e}: {s.get('verdict')} · 상위30% {s.get('top_base')}→{s.get('top_aug')} · "
             f"나아진 해 {s.get('win_years')}/{s.get('years')} · 남은 공시 지표 {s.get('kept')}")
-    BY = pd.concat([r for r in yr if len(r)], ignore_index=True) if any(len(r) for r in yr) else pd.DataFrame()
-    BS = pd.DataFrame(summ)
-    BY.to_csv(os.path.join(out_dir, "disc_buy_years.csv"), index=False, encoding="utf-8-sig")
-    BS.assign(kept=BS.get("kept", pd.Series(dtype=object)).astype(str)).to_csv(
-        os.path.join(out_dir, "disc_buy_summary.csv"), index=False, encoding="utf-8-sig")
+    if not sell_only:
+        BY = pd.concat([r for r in yr if len(r)], ignore_index=True) if any(len(r) for r in yr) else pd.DataFrame()
+        BS = pd.DataFrame(summ)
+        BY.to_csv(os.path.join(out_dir, "disc_buy_years.csv"), index=False, encoding="utf-8-sig")
+        BS.assign(kept=BS.get("kept", pd.Series(dtype=object)).astype(str)).to_csv(
+            os.path.join(out_dir, "disc_buy_summary.csv"), index=False, encoding="utf-8-sig")
     # ②
     allT = pd.concat([T.assign(strategy=e)[["strategy", "code", "entry_date", "exit_date", "net_pct"]]
                       for e, T in tables.items()], ignore_index=True) if tables else pd.DataFrame()
@@ -349,7 +446,7 @@ def run(tables=None, events=None, px=None, real=None, out_dir=None, log=print):
         for (cat, kind) in cand:
             x = g[(g["category"] == cat) & (g["kind"] == kind)] if len(g) else pd.DataFrame()
             if len(x):
-                eff[f"{cat}·{kind}"] = round(float(x["diff"].sum() / max(n_tr, 1)), 3)
+                eff[f"{cat}·{kind}"] = round(float(x["adj"].sum() / max(n_tr, 1)), 3)
         rows.append({"전략": e, "본계좌": e in real, "매매": n_tr, "①판정": s.get("verdict"),
                      "①상위30%_지금": s.get("top_base"), "①상위30%_공시더함": s.get("top_aug"),
                      "①나아진해": f"{s.get('win_years', 0)}/{s.get('years', 0)}",
@@ -371,7 +468,9 @@ def run(tables=None, events=None, px=None, real=None, out_dir=None, log=print):
         L += _md(BS.assign(engine=[f"**{x}**" if x in real else x for x in BS["engine"]]),
                  [c for c in cols if c in BS.columns]) + [""]
     L += ["## ② 보유 중 공시 — 나쁜 유형은 '다음 거래일 시가 매도', 좋은 유형은 '매도일 연장' vs 원래대로",
-          f"차이(%p) = 바꾼 방식 − 원래대로, 고유 (종목·공시일) 사건 평균. 판정: 고유 ≥ {MIN_UNIQUE}건 · 앞·뒤·시총 구간 안·전체 모두 이득 → '규칙 후보'.",
+          f"차이(%p) = 바꾼 방식 − 원래대로, 고유 (종목·공시일) 사건 평균. 보정차이 = 차이 − 같은 전략의 공시 없던 매매로 같은 걸 했을 때 평균"
+          f"(전략 자체가 보유 후반에 약하면 아무 때나 팔아도 이득으로 보이므로).",
+          f"판정: 고유 ≥ {MIN_UNIQUE}건 · 보정차이 > 0 · 앞·뒤 모두 > 0 · 시총 5구간 중 4구간↑ 이득 → '규칙 후보'.",
           f"보유 중 공시 {SR.attrs.get('n_hits', 0):,}건 중 손절 등 다른 청산이라 뺀 것 {SR.attrs.get('n_price_skip', 0):,}건.", ""]
     if len(SS):
         L += _md(SS, list(SS.columns)) + [""]
@@ -399,7 +498,7 @@ def main(argv=None):
         except Exception:
             pass
     try:
-        run()
+        run(sell_only="--sell-only" in argv)
     except Exception as e:
         print(f"[ERROR] {type(e).__name__}: {e}")
         return 1

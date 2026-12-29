@@ -631,6 +631,17 @@ DISC_LOOKBACK_DAYS = 7
 DISC_MAX_AFTER_DAYS = 5          # 신호일 뒤로는 최대 5일까지만(옛 신호를 늦게 사는 경우에도 창이 끝없이 길어지지 않게)
 DISC_DIRS = ("./db/dart", "./db/dart_hist")
 DISC_SKIP_LOG = "./db/kiwoom_real/disc_skip.csv"
+# [§179] 본계좌만: 보유 중에 '전환청구권 행사·최대주주 변경·결정 철회' 원공시가 나오면 다음 거래일 15:21 마감 동시호가에 판다(만기 전이라도).
+#   근거(§178 보정 후, 고유 사건): 전환청구 +1.9%p(4,747건)·최대주주 변경 +2.5%p(1,648)·결정 철회 +3.4%p(300) —
+#   시총 5구간 모두·해 7~8/9 이득, 같은 전략의 공시 없던 매매로 같은 날 판 효과를 빼고도. 3전략 똑같이(전략별로 쪼개면 건수가 작아 우연).
+#   창 = 신호일 다음 날 ~ 매도일 전날(저녁 예고는 오늘 공시까지 → 내일 매도). 파일이 없으면 팔지 않는다(그대로 보유).
+DISC_EXIT_ON = True
+DISC_EXIT_CATS = ("전환청구권 행사", "최대주주 변경", "결정 철회")
+DISC_SHADOW_CATS = ("자사주 취득",)      # [§179] 만기 때 보유 중 자사주 취득이 있었으면 '10일 더 들었다면' 기록만(성적표 §177)
+DISC_EXIT_MAX_DAYS = 90
+DISC_EXIT_LOG = "./db/kiwoom_real/disc_exit.csv"
+EXT_SHADOW_LOG = "./db/kiwoom_real/ext_shadow.csv"
+_DISC_CATS_ALL = tuple(dict.fromkeys(DISC_SKIP_CATS + DISC_EXIT_CATS + DISC_SHADOW_CATS))
 _DISC_DAY = {}
 
 
@@ -664,7 +675,7 @@ def _disc_day(day):
                     if corr or sub:
                         continue
                     cat = DS.categorize(norm)
-                    if cat in DISC_SKIP_CATS:
+                    if cat in _DISC_CATS_ALL:            # [§179] 매수 전 거르기 + 보유 중 매도 + 자사주 기록 유형
                         rows.append((code, cat, str(r.get("report_nm") or "")))
         except Exception as e:
             print(f"    [warn] 공시 파일 읽기 실패({p}): {str(e)[:100]}")
@@ -686,10 +697,82 @@ def _disc_hits(code, signal_date, now=None):
     while d.date() <= end.date():
         k = d.strftime("%Y%m%d")
         for c, cat, title in (_disc_day(k) or []):
-            if c == code:
+            if c == code and cat in DISC_SKIP_CATS:
                 hits.append((k, cat, title))
         d += timedelta(days=1)
     return hits
+
+
+def _disc_between(code, after, through, cats):
+    """[§179] 종목의 (after, through] 접수 원공시 중 cats 유형 → [(접수일, 유형, 제목)] (달력일, 최대 DISC_EXIT_MAX_DAYS 일)."""
+    try:
+        a = datetime.strptime(str(after)[:8], "%Y%m%d")
+        b = datetime.strptime(str(through)[:8], "%Y%m%d")
+    except (TypeError, ValueError):
+        return []
+    a = max(a, b - timedelta(days=DISC_EXIT_MAX_DAYS))
+    d, hits, code = a + timedelta(days=1), [], str(code).zfill(6)
+    while d.date() <= b.date():
+        k = d.strftime("%Y%m%d")
+        for c, cat, title in (_disc_day(k) or []):
+            if c == code and cat in cats:
+                hits.append((k, cat, title))
+        d += timedelta(days=1)
+    return hits
+
+
+def _disc_exit_codes(pos, through=None):
+    """[§179] 본계좌 프로그램 종목 중 보유 중 '매도 유형' 공시가 난 것 → {code: (접수일, 유형, 제목)}(첫 공시).
+    through = 볼 마지막 접수일 — 실제 매도(15:21)·마감 전 예고는 어제, 저녁 예고(내일 매도)는 오늘."""
+    if not (REAL and DISC_EXIT_ON):
+        return {}
+    if through is None:
+        through = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
+    out = {}
+    for code, info in load_kiwoom_positions().items():
+        if code not in pos:
+            continue
+        sd = str(info.get("signal_date") or "")
+        if len(sd) < 8:
+            continue
+        h = _disc_between(code, sd, through, DISC_EXIT_CATS)
+        if h:
+            out[code] = sorted(h)[0]
+    return out
+
+
+def _record_disc_exit(code, name, strat, hit, qty, ref_px, info):
+    """[§179] 공시 매도 기록 — 성적표(§177)가 '만기까지 들었다면'과 비교한다."""
+    try:
+        new = not os.path.exists(DISC_EXIT_LOG)
+        os.makedirs(os.path.dirname(DISC_EXIT_LOG), exist_ok=True)
+        with open(DISC_EXIT_LOG, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["date", "code", "name", "strategy", "category", "disc_date", "signal_date", "holding_days",
+                            "entry_px", "qty", "ref_px", "title"])
+            w.writerow([datetime.now().strftime("%Y%m%d"), code, name, strat, hit[1], hit[0], info.get("signal_date", ""),
+                        info.get("holding_days", ""), info.get("entry_px", ""), qty, ref_px, str(hit[2])[:120]])
+    except Exception as e:
+        print(f"    [warn] 공시 매도 기록 실패: {e}")
+
+
+def _record_ext_shadow(code, name, strat, info, ref_px):
+    """[§179] 만기 매도 종목에 보유 중 자사주 취득 공시가 있었으면 기록만(10일 더 들었다면 — 성적표 채점, 주문 없음)."""
+    sd = str(info.get("signal_date") or "")
+    h = _disc_between(code, sd, datetime.now().strftime("%Y%m%d"), DISC_SHADOW_CATS) if len(sd) >= 8 else []
+    if not h:
+        return
+    try:
+        new = not os.path.exists(EXT_SHADOW_LOG)
+        os.makedirs(os.path.dirname(EXT_SHADOW_LOG), exist_ok=True)
+        with open(EXT_SHADOW_LOG, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["date", "code", "name", "strategy", "category", "disc_date", "entry_px", "ref_px"])
+            w.writerow([datetime.now().strftime("%Y%m%d"), code, name, strat, h[0][1], h[0][0], info.get("entry_px", ""), ref_px])
+    except Exception as e:
+        print(f"    [warn] 자사주 연장 기록 실패: {e}")
 
 
 def _record_disc_skips(items):
@@ -2802,7 +2885,12 @@ def cmd_sell():
     sl = {c: v for c, v in _strategy_stop_codes(pos, _smap0).items() if c not in cb}   # [2026-10-21] 전략별 손절
     for c, v in sl.items():
         cb.setdefault(c, v)        # 같은 청산 경로(시장가)를 쓴다 — 사유 문구만 구분
-    if not due and not cb:
+    try:
+        dx = _disc_exit_codes(pos)  # [§179] 보유 중 매도 유형 공시(어제까지 접수) — 오늘 15:21 매도
+    except Exception as e:
+        print(f"[sell] 공시 매도 확인 실패(무시 — 만기·손절은 그대로): {str(e)[:120]}")
+        dx = {}
+    if not due and not cb and not dx:
         print("[sell] 청산 대상 없음 — 종료")
         try:
             import notifier
@@ -2813,7 +2901,7 @@ def cmd_sell():
     already = today_ordered_codes("sell")
     if REAL and "__unreadable__" in already:
         msg = (f"🚨 [{LABEL}] 오늘 주문 기록을 읽지 못해 매도를 보류했습니다(중복 매도 위험) — "
-               f"만기·손절 대상 {sorted((due | set(cb)) & set(pos))}. 파일 확인 후 직접 처리하거나 다음 실행을 기다리세요.")
+               f"만기·손절·공시 대상 {sorted((due | set(cb) | set(dx)) & set(pos))}. 파일 확인 후 직접 처리하거나 다음 실행을 기다리세요.")
         print(msg)
         try:
             import notifier
@@ -2829,7 +2917,7 @@ def cmd_sell():
         if _v.get("strategy"):
             strategy_map[_c] = _v["strategy"]
     bought_today = today_ordered_codes("buy")
-    targets = (due | set(cb)) & set(pos.keys()) - already - bought_today
+    targets = (due | set(cb) | set(dx)) & set(pos.keys()) - already - bought_today
     if (due | set(cb)) & bought_today:
         # 옛 신호의 만기와 '오늘 새 신호 매수'가 같은 코드에 겹치면, 코드 전량 매도가
         # 오늘 산 물량까지 당일 청산해버림(2026-07-06 CJ ENM 실사례) → 당일 매수 코드는
@@ -2840,6 +2928,15 @@ def cmd_sell():
     # 실제 의미(청산 후보 목록 vs 실보유 교집합)를 문구에 드러낸다.
     print(f"[sell] 만기 경과 코드 {len(due)}개(신호이력 누계) + 서킷브레이커 {len(cb)}개 "
           f"→ 그중 실제 보유 = 청산 대상 {len(targets)}종목")
+    _dx = {c: v for c, v in dx.items() if c in targets}
+    if _dx:
+        try:
+            import notifier
+            notifier.safe_send(f"📢 [{LABEL}] 보유 중 공시로 매도(§179): "
+                               + ", ".join(f"{pos[c]['name']}({c}) {v[1]} {v[0][4:6]}/{v[0][6:]}" for c, v in _dx.items())
+                               + " — 15:21 마감 동시호가" + (" (드라이런 — 실제 주문 안 함)" if DRY else ""))
+        except Exception:
+            pass
     if cb:
         try:
             import notifier
@@ -2859,7 +2956,8 @@ def cmd_sell():
         _cp = close_map.get(code, 0)
         ref_px = int(_cp) if (_cp and _cp == _cp) else 0   # NaN(자기비교 False) 크래시 방어
         reason = (f"stop({cb[code]:+.1f}% ≤ {STRATEGY_STOP.get(strat, 0) * 100:.0f}%)" if code in sl
-                  else f"circuit_breaker({cb[code]:+.1f}%)" if code in cb else "")
+                  else f"circuit_breaker({cb[code]:+.1f}%)" if code in cb
+                  else f"공시({dx[code][1]} {dx[code][0]})" if (code in dx and code not in due) else "")
         if extra > 0:
             reason = (reason + " | " if reason else "") + f"전량(직접 산 {extra}주 포함)"
         if DRY:                    # [§96] 본계좌 드라이런 — 취소·매도·원장 변경 없음
@@ -2885,6 +2983,14 @@ def cmd_sell():
             ono = _pick(r, "ord_no", "odno", default="")
             print(f"  [매도주문] {code} {name} {qty}주 ref:{ref_px:,}"
                   + (f"  사유:{reason}" if reason else "") + f" → {ono}")
+            _led = load_kiwoom_positions().get(str(code).zfill(6), {}) if REAL else {}
+            if code in dx and code not in due and code not in cb:      # [§179] 공시 매도 기록(성적표 채점)
+                _record_disc_exit(code, name, strat, dx[code], qty, ref_px, _led)
+            elif REAL and code in due and code not in cb:               # [§179] 만기 — 보유 중 자사주 취득이면 '연장했다면' 기록만
+                try:
+                    _record_ext_shadow(code, name, strat, _led, ref_px)
+                except Exception:
+                    pass
             try:
                 remove_kiwoom_position(code)   # 진입가 원장에서 제거
             except Exception:
@@ -2967,15 +3073,18 @@ def _plan_sells(api):
         if _v.get("strategy"):
             smap[_c] = _v["strategy"]
     sl = {c: v for c, v in _strategy_stop_codes(pos, smap).items() if c not in cb}
+    dx = _disc_exit_codes(pos)                    # [§179] 보유 중 매도 유형 공시(어제까지)
     skip = today_ordered_codes("sell") | today_ordered_codes("buy")
     rows = []
-    for code in sorted((due | set(cb) | set(sl)) & set(pos.keys())):
+    for code in sorted((due | set(cb) | set(sl) | set(dx)) & set(pos.keys())):
         if code in skip:
             continue
         p = pos[code]
         cur, avg = float(p.get("price", 0) or 0), float(p.get("avg_price", 0) or 0)
         pnl = round((cur / avg - 1) * 100, 2) if cur > 0 and avg > 0 else None
-        why = ("만기" if code in due else "") or (f"전략 손절({sl[code]:+.1f}%)" if code in sl else f"급락 청산({cb[code]:+.1f}%)")
+        why = (("만기" if code in due else "") or (f"전략 손절({sl[code]:+.1f}%)" if code in sl else "")
+               or (f"급락 청산({cb[code]:+.1f}%)" if code in cb else "")
+               or f"공시 매도 — {dx[code][1]}({dx[code][0][4:6]}/{dx[code][0][6:]})")
         rows.append({"code": code, "name": str(p.get("name", "")), "strategy": smap.get(code, ""), "qty": _sell_qty(code, pos, pos_all),
                      "price": cur, "pnl_pct": pnl, "why": why})
     return rows
@@ -3102,14 +3211,20 @@ def _plan_sells_next(api):
     for _c, _v in load_kiwoom_positions().items():
         if _v.get("strategy"):
             smap[_c] = _v["strategy"]
+    try:
+        dx = _disc_exit_codes(pos, through=datetime.now().strftime("%Y%m%d"))   # [§179] 오늘 공시까지 → 내일 15:21 매도
+    except Exception as e:
+        print(f"[plan] 공시 매도 확인 실패(무시): {str(e)[:120]}")
+        dx = {}
     rows = []
-    for code in sorted(due & set(pos.keys())):
+    for code in sorted((due | set(dx)) & set(pos.keys())):
         p = pos[code]
         cur, avg = float(p.get("price", 0) or 0), float(p.get("avg_price", 0) or 0)
+        why = (f"만기 — {nd[4:6]}/{nd[6:]} 15:21 매도" if code in due else
+               f"공시 매도 — {dx[code][1]}({dx[code][0][4:6]}/{dx[code][0][6:]}) · {nd[4:6]}/{nd[6:]} 15:21 매도")
         rows.append({"code": code, "name": str(p.get("name", "")), "strategy": smap.get(code, ""),
                      "qty": _sell_qty(code, pos, pos_all), "price": cur,
-                     "pnl_pct": round((cur / avg - 1) * 100, 2) if cur > 0 and avg > 0 else None,
-                     "why": f"만기 — {nd[4:6]}/{nd[6:]} 15:21 매도"})
+                     "pnl_pct": round((cur / avg - 1) * 100, 2) if cur > 0 and avg > 0 else None, "why": why})
     return rows
 
 

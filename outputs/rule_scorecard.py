@@ -52,6 +52,12 @@ RULES = [
     {"id": "disc_skip", "sec": "§167", "name": "매수 전 나쁜 공시 제외", "log": "disc_skip.csv", "since": "20261228",
      "min_n": 20, "keep_if": -1.0},
 ]
+# [§179] 보유 중 공시 매도 — 판 날 종가 vs 만기까지 들었다면(만기일 종가), 매입가 대비 %p. 2026-12-29 정함.
+DISC_EXIT = {"id": "disc_exit", "sec": "§179", "name": "보유 중 공시 매도", "log": "disc_exit.csv", "since": "20261230",
+             "min_n": 10, "keep_if": 1.0}
+# [§179] 자사주 취득 후 10일 더 보유 — 주문 없이 기록만. 만기 매도일 종가 vs 10거래일 뒤 종가, 매입가 대비 %p.
+EXT_SHADOW = {"id": "ext_shadow", "sec": "§179", "name": "자사주 취득 → 10일 더 보유(기록만)", "log": "ext_shadow.csv",
+              "since": "20261230", "days": 10, "min_n": 20, "adopt_if": 1.0}
 BUYBACK = {"sec": "§170", "name": "자사주 가상 장부", "since": "20261228", "decide_after": "20270329",
            "min_closed": 20, "promote_if": 0.0, "stop_if": -1.0, "floor": -15.0}
 
@@ -175,6 +181,91 @@ def score_rules(px, sig=None, logs=None, hold_of=None, rules=None):
     return res
 
 
+def _dates_close(px):
+    dates = np.array(sorted(px["date"].unique())) if px is not None and len(px) else np.array([])
+    C = px.pivot_table(index="date", columns="code", values="close", aggfunc="last") if len(dates) else pd.DataFrame()
+    return dates, C
+
+
+def _cl(C, d, code):
+    try:
+        v = float(C.at[d, code])
+        return v if v > 0 else np.nan
+    except Exception:
+        return np.nan
+
+
+def score_disc_exit(px, log_df=None):
+    """[§179] 공시로 판 매매: 판 날 종가 − 만기일 종가(매입가 대비 %p). 양수 = 판 게 이득. 만기일 = 신호 다음 거래일부터 보유일째."""
+    r = DISC_EXIT
+    L = _read_csv(os.path.join(REAL_DIR, r["log"])) if log_df is None else log_df
+    base = {"id": r["id"], "sec": r["sec"], "name": r["name"], "since": r["since"], "min_n": r["min_n"], "keep_if": r["keep_if"]}
+    if L is None or not len(L):
+        return {**base, "verdict": "자료 쌓는 중", "why": "공시 매도 기록 없음", "sold": _st([]), "n_open": 0}
+    dates, C = _dates_close(px)
+    vals, n_open = [], 0
+    for x in L.to_dict("records"):
+        code, sd = str(x.get("code", "")).zfill(6), str(x.get("signal_date", ""))
+        try:
+            h, ep = int(float(x.get("holding_days") or 0)), float(x.get("entry_px") or 0)
+        except ValueError:
+            continue
+        i = int(np.searchsorted(dates, sd, side="right"))
+        j = i + h - 1
+        if h <= 0 or ep <= 0 or i >= len(dates):
+            continue
+        if j >= len(dates):
+            n_open += 1
+            continue
+        cs, ce = _cl(C, str(x.get("date")), code), _cl(C, dates[j], code)
+        if cs == cs and ce == ce:
+            vals.append((cs - ce) / ep * 100)
+    m = float(np.mean(vals)) if vals else 0.0
+    if len(vals) >= r["min_n"]:
+        v, why = (("끄기 검토", f"판 게 만기까지 든 것보다 {m:+.2f}%p — 이득 없음") if m <= 0 else
+                  ("효과 확인 — 유지", f"판 게 {m:+.2f}%p 이득") if m >= r["keep_if"] else
+                  ("판단 보류", f"{m:+.2f}%p — +{r['keep_if']:g}%p 안쪽이라 더 쌓기"))
+    else:
+        v, why = "자료 쌓는 중", f"만기 지난 공시 매도 {len(vals)}/{r['min_n']}건"
+    return {**base, "verdict": v, "why": why, "sold": _st(vals), "n_open": n_open}
+
+
+def score_ext_shadow(px, log_df=None):
+    """[§179] 자사주 취득 뒤 만기 매도한 종목을 10거래일 더 들었다면: (10일 뒤 종가 − 판 날 종가) / 매입가 %p."""
+    r = EXT_SHADOW
+    L = _read_csv(os.path.join(REAL_DIR, r["log"])) if log_df is None else log_df
+    base = {"id": r["id"], "sec": r["sec"], "name": r["name"], "since": r["since"], "min_n": r["min_n"]}
+    if L is None or not len(L):
+        return {**base, "verdict": "자료 쌓는 중", "why": "기록 없음", "ext": _st([]), "n_open": 0}
+    dates, C = _dates_close(px)
+    vals, n_open = [], 0
+    for x in L.to_dict("records"):
+        code, d = str(x.get("code", "")).zfill(6), str(x.get("date", ""))
+        try:
+            ep = float(x.get("entry_px") or 0)
+        except ValueError:
+            continue
+        i = int(np.searchsorted(dates, d, side="left"))
+        if ep <= 0 or i >= len(dates):
+            continue
+        if i + r["days"] >= len(dates):
+            n_open += 1
+            continue
+        c0, c1 = _cl(C, dates[i], code), _cl(C, dates[i + r["days"]], code)
+        if c0 == c0 and c1 == c1:
+            vals.append((c1 - c0) / ep * 100)
+    m = float(np.mean(vals)) if vals else 0.0
+    if len(vals) < r["min_n"]:
+        v, why = "자료 쌓는 중", f"10일 지난 기록 {len(vals)}/{r['min_n']}건"
+    elif m >= r["adopt_if"]:
+        v, why = "도입 검토", f"10일 더 들었다면 {m:+.2f}%p"
+    elif m <= 0:
+        v, why = "도입 안 함", f"10일 더 들었다면 {m:+.2f}%p"
+    else:
+        v, why = "판단 보류", f"{m:+.2f}%p — +{r['adopt_if']:g}%p 안쪽"
+    return {**base, "verdict": v, "why": why, "ext": _st(vals), "n_open": n_open}
+
+
 def score_buyback(book=None, today=None):
     b = BUYBACK
     today = today or datetime.now().strftime("%Y%m%d")
@@ -212,7 +303,7 @@ def _f(s):
     return "-" if not s or not s.get("n") else f"{s['n']}건 평균 {s['mean']:+.2f}% · 승률 {s['win']}%"
 
 
-def report(rules, bb, mth):
+def report(rules, bb, mth, extra=None):
     L = [f"# 규칙 성적표 — {datetime.now():%Y-%m-%d %H:%M}", "",
          f"판정 기준은 {CRITERIA_DATE} 에 미리 정함(결과를 보고 바꾸지 않음). 수익 = 매수일 시가 → 본계좌 보유일째 종가, 비용 뺀 %.",
          "비교 = 같은 신호일·같은 전략의 다른 신호(어느 규칙에도 안 빠진 것, 실제로 샀는지와 무관). 판정은 만기 지난 매매만.", ""]
@@ -222,6 +313,10 @@ def report(rules, bb, mth):
               f"- 만기 지난 것: 뺀 신호 {_f(r.get('skipped'))} / 비교 {_f(r.get('compare'))}",
               f"- 진행 중 포함: 뺀 신호 {_f(r.get('skipped_all'))} / 비교 {_f(r.get('compare_all'))}",
               f"- 1일째(시가→종가, 비용 전): 뺀 신호 {_f(r.get('skipped_day1'))} / 비교 {_f(r.get('compare_day1'))}", ""]
+    for x in extra or []:
+        st = x.get("sold") or x.get("ext")
+        L += [f"## {x['sec']} {x['name']} — **{x['verdict']}**", f"- {x['why']} · 진행 중 {x.get('n_open', 0)}건",
+              f"- {_f(st)}", ""]
     L += [f"## {bb['sec']} {bb['name']} — **{bb['verdict']}**", f"- {bb['why']}",
           f"- 청산 {_f(bb.get('closed'))} · 장부 수익 {bb.get('ret_pct')}% · 보유 {bb.get('holding_n', 0)}종목",
           f"- 기준: {BUYBACK['decide_after']} 이후 청산 {BUYBACK['min_closed']}건↑ — 평균 > {BUYBACK['promote_if']:+g}% 이고 장부 > "
@@ -232,8 +327,8 @@ def report(rules, bb, mth):
     return "\n".join(L)
 
 
-def telegram_text(rules, bb, mth):
-    parts = [f"{r['sec']} {r['name']}: {r['verdict']} ({r['why']})" for r in rules]
+def telegram_text(rules, bb, mth, extra=None):
+    parts = [f"{r['sec']} {r['name']}: {r['verdict']} ({r['why']})" for r in list(rules) + list(extra or [])]
     parts.append(f"{bb['sec']} {bb['name']}: {bb['verdict']} ({bb['why']})")
     if mth:
         parts.append(f"§175 추천 방법 승률 {mth.get('share')}% — {mth.get('verdict')}")
@@ -250,7 +345,8 @@ def run(px=None, notify=False, out_dir=None, log=print, today=None):
     out_dir = out_dir or OUT_DIR
     os.makedirs(out_dir, exist_ok=True)
     if px is None:
-        since = min(r["since"] for r in RULES)
+        from datetime import timedelta
+        since = min([r["since"] for r in RULES] + [(datetime.now() - timedelta(days=150)).strftime("%Y%m%d")])   # [§179] 공시 매도는 신호일부터
         try:
             from market_calendar import prev_trading_day
             since = prev_trading_day(datetime.strptime(since, "%Y%m%d").date()).strftime("%Y%m%d")
@@ -258,20 +354,21 @@ def run(px=None, notify=False, out_dir=None, log=print, today=None):
             pass
         px = _load_px(since)
     rules = score_rules(px)
+    extra = [score_disc_exit(px), score_ext_shadow(px)]          # [§179]
     bb = score_buyback(today=today)
     mth = exit_method()
-    md = report(rules, bb, mth)
+    md = report(rules, bb, mth, extra)
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
         f.write(md)
     with open(os.path.join(out_dir, "scorecard.json.tmp"), "w", encoding="utf-8") as f:
         json.dump({"made": datetime.now().strftime("%Y-%m-%d %H:%M"), "criteria_date": CRITERIA_DATE,
-                   "rules": rules, "buyback": bb, "exit_method": mth}, f, ensure_ascii=False, indent=1, default=str)
+                   "rules": rules, "exit_rules": extra, "buyback": bb, "exit_method": mth}, f, ensure_ascii=False, indent=1, default=str)
     os.replace(os.path.join(out_dir, "scorecard.json.tmp"), os.path.join(out_dir, "scorecard.json"))
     log(md)
     if notify:
         try:
             from notifier import safe_send
-            safe_send(telegram_text(rules, bb, mth))
+            safe_send(telegram_text(rules, bb, mth, extra))
         except Exception:
             pass
     return rules, bb, mth

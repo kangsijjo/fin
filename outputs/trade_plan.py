@@ -169,7 +169,7 @@ def account_block(d, kind):
         lines.append("  " + sl)
     sells = d.get("sells") or []
     if sells:
-        when = (("내일 15:21 마감 동시호가 · 만기만(손절·급락은 내일 시세로)" if d.get("real") else
+        when = (("내일 15:21 마감 동시호가 · 만기·공시 매도(손절·급락은 내일 시세로)" if d.get("real") else
                  "09:01 시가" if d.get("account") == "kis" else "") if kind == "evening" else "15:21 마감 동시호가")
         lines.append(f"  🔴 매도 {len(sells)}건{(' (' + when + ')') if when else ''}")
         for r in sells:

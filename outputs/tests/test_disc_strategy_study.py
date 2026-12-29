@@ -79,6 +79,8 @@ def test_sell_study_early_exit_and_extension():
     R = DS.sell_study(tr, ev, DS.price_panel(px), cost)
     e = R[R["kind"] == "조기 매도"]
     assert len(e) == 1 and e.iloc[0]["diff"] > 0, "악재 다음 날 시가에 팔면 나았다"
+    ec = R[R["kind"] == "조기 매도(다음날 종가)"]
+    assert len(ec) == 1 and 0 < ec.iloc[0]["diff"] <= e.iloc[0]["diff"], "[§179] 다음날 종가 매도 — 시가보다 같거나 덜 피함"
     x = R[R["kind"] == "연장 5일"]
     assert len(x) == 1 and x.iloc[0]["diff"] > 0
     assert R.attrs["n_price_skip"] == 1
@@ -94,7 +96,7 @@ def test_sell_summary_needs_unique_and_all_splits():
     R = pd.DataFrame(rows)
     R["diff"] = R["alt"] - R["hold"]
     S = DS.sell_summary(R)
-    assert S.iloc[0]["판정"] == "규칙 후보" and S.iloc[0]["고유"] == 80
+    assert S.iloc[0]["판정"] == "규칙 후보" and S.iloc[0]["고유"] == 80 and S.iloc[0]["시총구간이득"] == "5/5"
     S2 = DS.sell_summary(R.iloc[:20].assign(diff=2.0))
     assert S2.iloc[0]["판정"] == "근거 부족", "고유 30건 미만"
     R3 = R.copy()
@@ -111,3 +113,38 @@ def test_run_writes_report(tmp_path):
     assert "## ① 매수 점수" in md and "## ② 보유 중 공시" in md and "## ③ 전략별" in md and "**eng**" in md
     for f in ("disc_buy_years.csv", "disc_buy_summary.csv", "disc_sell_summary.csv", "disc_by_strategy.csv"):
         assert (tmp_path / f).exists()
+
+
+def test_placebo_removes_strategy_wide_late_weakness():
+    """[§178 보정] 전략 매매가 공시와 무관하게 다 보유 후반에 빠지면, 공시 뒤 조기 매도 '이득'은 보정 후 0 근처."""
+    codes = [f"{i:06d}" for i in range(40)]
+    px, ds = _px(codes, path={c: (lambda i: 100.0 - max(0, i - 5) * 2) for c in codes})
+    tr = pd.DataFrame([{"strategy": "s", "code": c, "entry_date": ds[2], "exit_date": ds[12],
+                        "net_pct": (86 / 100 - 1) * 100} for c in codes])
+    ev = pd.DataFrame([{"code": "000000", "date": ds[4], "category": "유상증자"}])
+    R = DS.sell_study(tr, ev, DS.price_panel(px), lambda d: 0.0)
+    r = R[R["kind"] == "조기 매도"].iloc[0]
+    assert r["diff"] > 10 and abs(r["adj"]) < 0.5 and abs(r["placebo"] - r["diff"]) < 0.5
+
+
+def test_size_check_counts_quintiles():
+    rng = np.random.default_rng(4)
+    rows = []
+    for i in range(100):
+        y = "2021" if i % 2 else "2024"
+        m = float(i)
+        rows.append({"strategy": "s", "code": f"{i:06d}", "category": "유상증자", "kind": "조기 매도", "d": f"{y}0601",
+                     "year": y, "mcap": m, "hold": 0.0, "alt": 0.0, "diff": 5.0 if m >= 60 else -0.5})
+    S = DS.sell_summary(pd.DataFrame(rows))
+    assert S.iloc[0]["보정차이"] > 0 and S.iloc[0]["시총구간이득"] == "2/5" and S.iloc[0]["판정"] == "근거 부족", \
+        "큰 종목 2구간만 이득이면 평균이 플러스여도 후보 아님"
+
+
+def test_sell_only_reuses_buy_summary(tmp_path):
+    T, ev = _table(n=3000)
+    px, _ = _px(["000001"])
+    DS.run(tables={"eng": T}, events=ev, px=px, real=set(), out_dir=str(tmp_path), log=lambda *a: None)
+    before = (tmp_path / "disc_buy_summary.csv").read_bytes()
+    BS, SS, ST = DS.run(tables={"eng": T}, events=ev, px=px, real=set(), out_dir=str(tmp_path), log=lambda *a: None,
+                        sell_only=True)
+    assert (tmp_path / "disc_buy_summary.csv").read_bytes() == before and ST.iloc[0]["①판정"] in ("공시 지표 도움", "차이 없음·나빠짐")

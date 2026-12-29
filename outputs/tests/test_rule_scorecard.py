@@ -89,3 +89,18 @@ def test_weekly_bat_runs_scorecard_after_sweep():
     bat = open(p, "rb").read().decode("ascii")
     assert "\r\n" in bat and bat.index("real_exit_sweep.py --all") < bat.index("rule_scorecard.py --notify")
     assert "exit /b %RC%" in bat, "종료 코드는 추천 계산 것 그대로"
+
+
+def test_disc_exit_and_ext_shadow_scoring():
+    """[§179] 공시 매도: 판 날 종가 − 만기일 종가(매입가 대비). 자사주 연장 기록: 10일 뒤 종가 − 판 날 종가."""
+    px = _px(["000001"], {"000001": -0.01})                # 계속 내림 → 일찍 판 게 이득, 더 들면 손해
+    L = pd.DataFrame([{"date": DATES[3], "code": "000001", "signal_date": DATES[0], "holding_days": 10, "entry_px": 1000}] * 10)
+    r = RS.score_disc_exit(px, L)
+    assert r["verdict"] == "효과 확인 — 유지" and r["sold"]["mean"] > 1
+    r2 = RS.score_disc_exit(px, L.iloc[:3])
+    assert r2["verdict"] == "자료 쌓는 중"
+    S = pd.DataFrame([{"date": DATES[2], "code": "000001", "entry_px": 1000}] * 20)
+    e = RS.score_ext_shadow(px, S)
+    assert e["verdict"] == "도입 안 함" and e["ext"]["mean"] < 0
+    late = pd.DataFrame([{"date": DATES[-3], "code": "000001", "entry_px": 1000}])
+    assert RS.score_ext_shadow(px, late)["n_open"] == 1, "10일 안 지났으면 진행 중"
