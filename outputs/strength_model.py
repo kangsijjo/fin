@@ -48,10 +48,11 @@ def _feats():
     return [x for x in f if x not in MKT_FEATURES], cov
 
 
-def fit(T):
-    """학습 표본(T: net_pct·year·피처 열) → 모델 dict {ic, ref(1001분위), n, years} 또는 None(표본 부족)."""
+def fit(T, feats=None):
+    """학습 표본(T: net_pct·year·피처 열) → 모델 dict {ic, ref(1001분위), n, years} 또는 None(표본 부족).
+    [§178] feats 를 주면 그 지표 목록으로(공시 지표를 더한 비교 연구용) — 기본은 지금 그대로."""
     from scipy.stats import spearmanr
-    feats, _ = _feats()
+    feats = _feats()[0] if feats is None else list(feats)
     T = T[T["net_pct"].notna()]
     n = len(T)
     if n < MIN_TRAIN:

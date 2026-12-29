@@ -265,7 +265,10 @@ def score_rows(X, ic, ref, min_cov):
         if not ok.any():
             continue
         sv = ref[f]
-        pct = np.searchsorted(sv, col[ok], side="left") / len(sv)
+        if f.startswith("disc_"):              # [§178] 공시 지표(0/1·건수)는 동점이 대부분 — 가운데 순위(0 = 보통 근처)
+            pct = (np.searchsorted(sv, col[ok], side="left") + np.searchsorted(sv, col[ok], side="right")) / (2 * len(sv))
+        else:
+            pct = np.searchsorted(sv, col[ok], side="left") / len(sv)
         raw[ok] += v * (pct - 0.5)
         avail[ok] += abs(v) * 0.5
     cov = np.divide(avail, full, out=np.zeros_like(avail), where=full > 0)
