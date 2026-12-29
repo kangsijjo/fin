@@ -1236,6 +1236,11 @@ def cmd_status(light=False):
                 f.write(f"{snap['date']},{snap['time']},{dep},{len(pos)}\n")
     except Exception as e:
         print(f"[warn] 스냅샷 저장 실패: {e}")
+    if REAL and not DRY:        # [§176] 직접 산 종목이 최근 본계좌 신호 종목이면 '편입할까요?' 알림만(편입·주문 없음)
+        try:
+            _suggest_adopt(pos)
+        except Exception as e:
+            print(f"[warn] 편입 제안 확인 실패(무시): {str(e)[:120]}")
     if REAL and not light:      # [§121] 투자 원금(입금−출금) — 실패해도 잔고 조회는 그대로
         try:
             _real_cashflow(api)
@@ -2976,6 +2981,100 @@ def _plan_sells(api):
     return rows
 
 
+ADOPT_SUGGEST_DAYS = 5          # [§176] 직접 매수 종목과 맞춰 볼 본계좌 신호 — 최근 5거래일
+
+
+def _adopt_suggest_path():
+    return f"{ORDERS_DIR}/adopt_suggest.json"
+
+
+def _nth_trading_day(start, n):
+    """[§176] start(YYYYMMDD, 거래일)를 1일째로 센 n번째 거래일."""
+    d = start
+    for _ in range(max(int(n) - 1, 0)):
+        d = _next_trading_day(datetime.strptime(d, "%Y%m%d").date())
+    return d
+
+
+def _trading_days_back(today, n):
+    """[§176] today 부터 n 거래일 전 YYYYMMDD(휴장 달력, 실패하면 달력일 ×1.5)."""
+    try:
+        import market_calendar as MC
+        d = datetime.strptime(today, "%Y%m%d").date()
+        for _ in range(int(n)):
+            d = MC.prev_trading_day(d)
+        return d.strftime("%Y%m%d")
+    except Exception:
+        return (datetime.strptime(today, "%Y%m%d") - timedelta(days=int(n * 1.5) + 1)).strftime("%Y%m%d")
+
+
+def _suggest_adopt(pos, today=None):
+    """[§176] 본계좌 — 사용자가 직접 산 종목(원장에 없는 잔고)이 최근 ADOPT_SUGGEST_DAYS 거래일 안 본계좌 전략 신호 종목이면
+    '이 전략으로 편입할까요?' 텔레그램만 보낸다. 편입·주문은 안 한다(편입은 대시보드 보유 종목 '구분'에서 — §156).
+    종목·신호일마다 한 번(db/kiwoom_real/adopt_suggest.json). 판 종목은 기록에서 지워 다시 사면 다시 묻는다.
+    같은 날 두 전략 신호면 본계좌 우선순위 순서로 함께 적는다. 돌려줌: 알린 종목 목록."""
+    if not REAL:
+        return []
+    import json
+    today = today or datetime.today().strftime("%Y%m%d")
+    own = _own(pos)
+    direct = {str(c).zfill(6): p for c, p in pos.items()
+              if _to_int(p.get("qty", 0)) > 0 and c not in own and str(c).zfill(6) not in own}
+    path = _adopt_suggest_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    st0 = dict(st)
+    st = {c: v for c, v in st.items() if c in direct}
+    sent = []
+    if direct and os.path.exists(SIGNALS_CSV):
+        s = pd.read_csv(SIGNALS_CSV, dtype=str).fillna("")
+        if {"code", "signal_date", "strategy"}.issubset(s.columns):
+            s["code"] = s["code"].astype(str).str.zfill(6)
+            s["signal_date"] = s["signal_date"].astype(str).str.replace("-", "", regex=False)
+            lo = _trading_days_back(today, ADOPT_SUGGEST_DAYS)
+            s = s[(s["signal_date"] >= lo) & (s["signal_date"] <= today) & s["code"].isin(list(direct))
+                  & s["strategy"].isin(STRATEGY_PRIORITY)]
+            for code, g in s.groupby("code"):
+                sd = g["signal_date"].max()
+                if st.get(code) == sd:
+                    continue
+                have = set(g.loc[g["signal_date"] == sd, "strategy"])
+                strats = [k for k in STRATEGY_PRIORITY if k in have]
+                p = direct[code]
+                lines = []
+                for k in strats:
+                    h = int(_ACC["holding"].get(k) or 20)
+                    stp, tk = _ACC["stop"].get(k), _ACC["take"].get(k)
+                    rule = f"보유 {h}일 · 손절 {'없음' if stp is None else f'{stp * 100:+g}%'} · 익절 {'없음' if tk is None else f'{tk * 100:+g}%'}"
+                    try:
+                        exp = _nth_trading_day(today, h)
+                        exp_txt = f"오늘 산 것으로 보면 만기 {exp[4:6]}/{exp[6:]} 15:21"
+                    except Exception:
+                        exp_txt = "만기는 편입 때 매수일로 계산"
+                    lines.append(f"  · {k}: {rule} — {exp_txt}")
+                msg = (f"📌 [{LABEL}] 직접 산 {p.get('name', '')}({code}) {_to_int(p.get('qty', 0)):,}주는 "
+                       f"{'·'.join(strats)} 신호({sd[4:6]}/{sd[6:]}) 종목입니다 — 편입할까요?\n" + "\n".join(lines) +
+                       "\n편입하면 그 전략 규칙(만기·손절·익절)으로 자동 매도·전날 저녁 예고. "
+                       "대시보드 본계좌 '보유 종목' 구분 → 전략(실제 매수일 확인). 그냥 두면 직접 보유 그대로(이 알림은 한 번만).")
+                try:
+                    import notifier
+                    r = notifier.safe_send(msg)
+                except Exception:
+                    r = (False, "오류")
+                if not isinstance(r, tuple) or r[0]:          # 보내기 실패면 다음 조회 때 다시
+                    st[code] = sd
+                    sent.append(code)
+    if st != st0:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(path + ".tmp", path)
+    return sent
+
+
 def _next_trading_day(d=None):
     """[§173] d(기본 오늘) 다음 거래일 YYYYMMDD — 휴장일 달력(market_calendar), 실패하면 주말만 건너뜀."""
     d = d or datetime.now().date()
@@ -3014,6 +3113,62 @@ def _plan_sells_next(api):
     return rows
 
 
+def preflight_check(buys, sells, pos_all, ledger, slots, max_hold, deposit, caps=None, slot_mode="slots"):
+    """[§177] 예고된 주문을 안전 규칙으로 검사 → 문제 목록(빈 목록이면 통과). 순수 함수(주문·파일 없음).
+    pos_all = 브로커 잔고 {code: {qty}} · ledger = 원장 {code: {strategy, qty}} · slots = {전략: 칸}."""
+    P = []
+    q = lambda v: _to_int(v, 0)                                             # noqa: E731
+    own = {c: q(v.get("qty")) or q((pos_all.get(c) or {}).get("qty")) for c, v in (ledger or {}).items() if c in pos_all}
+    sc = [str(x.get("code", "")).zfill(6) for x in sells or []]
+    bc = [str(x.get("code", "")).zfill(6) for x in buys or []]
+    for x, c in zip(sells or [], sc):
+        n = q(x.get("qty"))
+        if c not in ledger:
+            P.append(f"매도 {x.get('name')}({c}) — 프로그램이 산 종목이 아님(직접 보유)")
+        elif n <= 0:
+            P.append(f"매도 {x.get('name')}({c}) — 수량 {n}")
+        elif n > min(own.get(c, 0), q((pos_all.get(c) or {}).get("qty"))):
+            P.append(f"매도 {x.get('name')}({c}) {n}주 — 프로그램 몫 {own.get(c, 0)}주·잔고 {q((pos_all.get(c) or {}).get('qty'))}주보다 많음")
+    for c in {c for c in sc if sc.count(c) > 1}:
+        P.append(f"매도 {c} — 같은 종목 매도가 두 번")
+    for x, c in zip(buys or [], bc):
+        n, px, amt = q(x.get("qty")), float(x.get("price") or 0), float(x.get("amount") or 0)
+        if c in pos_all:
+            P.append(f"매수 {x.get('name')}({c}) — 이미 보유 중인 종목")
+        if c in sc:
+            P.append(f"매수 {x.get('name')}({c}) — 같은 종목 매도도 예정")
+        if n <= 0 or px <= 0:
+            P.append(f"매수 {x.get('name')}({c}) — 수량 {n}·가격 {px:g}")
+        elif amt and abs(n * px - amt) > max(px, amt * 0.02):
+            P.append(f"매수 {x.get('name')}({c}) — 수량×가격 {n * px:,.0f} ≠ 금액 {amt:,.0f}")
+    for c in {c for c in bc if bc.count(c) > 1}:
+        P.append(f"매수 {c} — 같은 종목 매수가 두 번")
+    held_by = {}
+    for c, v in (ledger or {}).items():
+        if c in pos_all:
+            held_by[v.get("strategy", "")] = held_by.get(v.get("strategy", ""), 0) + 1
+    buy_by, amt_by = {}, {}
+    for x in buys or []:
+        k = str(x.get("strategy", ""))
+        buy_by[k] = buy_by.get(k, 0) + 1
+        amt_by[k] = amt_by.get(k, 0.0) + float(x.get("amount") or 0)
+    if slot_mode != "pool":
+        for k, n in buy_by.items():
+            if k not in (slots or {}):
+                P.append(f"매수 전략 {k} — 본계좌가 쓰지 않는 전략")
+            elif held_by.get(k, 0) + n > int(slots[k]):
+                P.append(f"{k} 칸 초과 — 보유 {held_by.get(k, 0)} + 매수 {n} > 칸 {slots[k]}")
+    if max_hold and len(own) + len(bc) > int(max_hold):
+        P.append(f"최대 보유 수 초과 — 보유 {len(own)} + 매수 {len(bc)} > {max_hold}")
+    tot = sum(amt_by.values())
+    if deposit is not None and tot > float(deposit) + 1:
+        P.append(f"매수 합계 {tot:,.0f}원 > 주문가능 {float(deposit):,.0f}원")
+    for k, cap in (caps or {}).items():
+        if cap is not None and amt_by.get(k, 0) > float(cap) + 1:
+            P.append(f"{k} 금액 상한 초과 — {amt_by[k]:,.0f}원 > {float(cap):,.0f}원")
+    return P
+
+
 def _run_plan(kind):
     """[§110] 매매 예고 실행 → {ORDERS_DIR}/plan_{next|close|now}.json. 주문·원장·알림 없음(알림은 trade_plan.py 가 묶어서)."""
     global PLAN
@@ -3047,6 +3202,15 @@ def _run_plan(kind):
                         except Exception as _e:
                             _plan_note(f"내일 만기 매도 계산 실패: {type(_e).__name__}: {str(_e)[:120]}")
                     cmd_buy()
+                if REAL:                          # [§177] 예고된 주문을 안전 규칙으로 한 번 더 검사(경고만 — 주문은 그대로 계산)
+                    try:
+                        _pa = get_positions(get_api())
+                        _probs = preflight_check(_PLAN.get("buys"), _PLAN.get("sells"), _pa, load_kiwoom_positions(),
+                                                 STRATEGY_MAX_SLOTS, MAX_CONCURRENT, (_PLAN.get("info") or {}).get("deposit"),
+                                                 _ACC.get("cap"), SLOT_MODE)
+                        out["preflight"] = {"ok": not _probs, "problems": _probs}
+                    except Exception as _e:
+                        out["preflight"] = {"ok": None, "problems": [f"점검 자체 실패: {type(_e).__name__}: {str(_e)[:100]}"]}
     except SystemExit as e:                # guard_mock_only 등 — 예고 실패로 기록
         out.update(ok=False, error=f"중단(exit {e.code})")
     except Exception as e:

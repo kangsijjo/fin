@@ -158,6 +158,12 @@ def account_block(d, kind):
     if d.get("real"):
         head += f" [{MODE_LABEL.get(d.get('mode'), d.get('mode'))}]"
     lines = [head]
+    pf = d.get("preflight")                        # [§177] 본계좌 — 예고된 주문 안전 점검
+    if pf and pf.get("ok") is False:
+        lines.append(f"  🛑 주문 점검 실패 {len(pf.get('problems') or [])}건 — 확인 필요:")
+        lines += [f"   ! {x}" for x in (pf.get("problems") or [])[:8]]
+    elif pf and pf.get("ok") is None:
+        lines.append(f"  ⚠ 주문 점검을 못 함 — {'; '.join(pf.get('problems') or [])}")
     sl = _slot_line(d)
     if sl:
         lines.append("  " + sl)
@@ -198,6 +204,8 @@ def account_block(d, kind):
             + (f" 외 {len(sf) - 5}건" if len(sf) > 5 else ""))
     for x in d.get("notes") or []:
         lines.append(f"  ℹ {x}")
+    if pf and pf.get("ok") is True and (sells or buys):
+        lines.append("  🛡 주문 점검 통과(직접 보유 매도·수량·중복·칸·금액)")
     if not d.get("ok", True):
         lines.append(f"  🚨 예고 계산 실패: {d.get('error')}")
     return "\n".join(lines)

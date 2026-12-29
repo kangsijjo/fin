@@ -18,6 +18,8 @@ echo [%date% %time%] exit reco start >> "%LOG%"
 "%PYEXE%" -u real_exit_sweep.py --all >> "%LOG%" 2>&1
 set "RC=!ERRORLEVEL!"
 echo [%date% %time%] exit reco end rc=!RC! >> "%LOG%"
+REM [177] weekly rule scorecard (read-only, no orders) -> db\rule_scorecard + telegram. Does not change RC.
+"%PYEXE%" -u rule_scorecard.py --notify >> "%LOG%" 2>&1
 Forfiles /P "C:\fin\logs" /M exit_reco_*.log /D -60 /C "cmd /c del @file" 2>nul
 if /i not "%1"=="auto" ( echo. & type "%LOG%" & echo. & pause )
 endlocal & exit /b %RC%
