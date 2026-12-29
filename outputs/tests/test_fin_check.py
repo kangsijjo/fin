@@ -135,3 +135,28 @@ def test_dart_account_names_with_loss_suffix(tmp_path):
     pd.DataFrame(rows).to_csv(tmp_path / "2023_11011.csv", index=False, encoding="utf-8-sig")
     w = FC.load_fin(str(tmp_path))
     assert w.iloc[0]["ni"] == -6 and w.iloc[0]["op"] == -5
+
+
+def test_prefix_match_does_not_catch_neighbours(tmp_path):
+    """[§182] 핵심 이름으로 시작하면 받되, '영업비용'·'자본잉여금' 같은 이웃 계정은 안 잡는다."""
+    rows = _row(2023, "11011", "20240320", op=-5, ni=-6)
+    extra = dict(rows[0], account_nm="영업비용", thstrm_amount="777")
+    extra2 = dict(rows[0], account_nm="당기순이익(순손실)", thstrm_amount="-6")
+    rows = [r for r in rows if r["account_nm"] != "당기순이익"] + [extra, extra2]
+    pd.DataFrame(rows).to_csv(tmp_path / "2023_11011.csv", index=False, encoding="utf-8-sig")
+    w = FC.load_fin(str(tmp_path))
+    assert w.iloc[0]["op"] == -5 and w.iloc[0]["ni"] == -6
+
+
+def test_no_fin_split_by_listing_and_robust_unique():
+    """[§184] 재무 없음을 '상장 1년 안'과 그 밖으로 나누고, 점검표에 고유 (종목·신호일) 건수."""
+    m = pd.DataFrame({"code": ["000001", "000002", "000003"], "sig_date": ["20240601", "20240601", "20240601"],
+                      "equity": [np.nan, np.nan, 100.0], "ttm_op": [np.nan, np.nan, 5.0], "ttm_ni": [np.nan, np.nan, 3.0],
+                      "capital": [np.nan, np.nan, 50.0], "liab": [np.nan, np.nan, 50.0], "op_loss_2y": [False] * 3,
+                      "net_pct": [1.0, 2.0, 3.0],
+                      "_listed": pd.to_datetime(["2024-01-02", "2020-01-02", "2019-01-02"])})
+    L = FC.label(m.copy())
+    assert list(L["g_재무없음·상장1년안"]) == [True, False, False] and list(L["g_재무없음·상장1년넘음"]) == [False, True, False]
+    big = pd.concat([L.assign(strategy=s) for s in ("a", "b")] * 20, ignore_index=True)
+    r = FC.robust(big, "재무없음")
+    assert r["n"] == 80 and r["n_고유"] == 2

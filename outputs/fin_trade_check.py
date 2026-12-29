@@ -27,8 +27,9 @@ OUT_DIR = os.path.join(HERE, "db", "dart_study")
 Q = {"11013": 1, "11012": 2, "11014": 3, "11011": 4}
 STALE_DAYS = 456          # 15개월
 # [§182] DART 주요계정(fnlttMultiAcnt)의 이름은 '당기순이익(손실)'·'영업이익(손실)' — 종전엔 '당기순이익'만 찾아 순이익이 전부 비었다
-#   (TTM순손실·영업적자+순손실·PER·흑자 칸 0건). 괄호 붙은 이름도 받는다.
-ACC = {"rev": ("매출액",), "op": ("영업이익", "영업이익(손실)"), "ni": ("당기순이익", "당기순이익(손실)"), "asset": ("자산총계",),
+#   (TTM순손실·영업적자+순손실·PER·흑자 칸 0건). → 이름이 '핵심 이름으로 시작'하면 받는다(뒤에 붙는 (손실)·(순손실) 등 변형에 강함).
+#   앞 2~3글자만으로 찾지 않는 이유: '영업'은 영업비용, '자본'은 자본총계·자본금, '매출'은 매출원가까지 잡는다(2024 자료로 확인).
+ACC = {"rev": ("매출액",), "op": ("영업이익",), "ni": ("당기순이익",), "asset": ("자산총계",),
        "liab": ("부채총계",), "equity": ("자본총계",), "capital": ("자본금",)}
 IS_KEYS = ("rev", "op", "ni")
 
@@ -53,7 +54,7 @@ def load_fin(fin_dir=FIN_DIR):
     acc = d["account_nm"].str.replace(r"\s+", "", regex=True)
     d["key"] = None
     for k, names in ACC.items():
-        d.loc[acc.isin([n.replace(" ", "") for n in names]), "key"] = k
+        d.loc[acc.str.startswith(tuple(n.replace(" ", "") for n in names)), "key"] = k
     d = d[d["key"].notna()]
     # 손익은 누적: 사업보고서=당기, 분기·반기=누적(thstrm_add_amount)이 있으면 그것
     cum = _num(d.get("thstrm_add_amount", pd.Series("", index=d.index)))
@@ -140,6 +141,11 @@ def label(m):
     for lo, hi, nm in ((0, 5, "PER<5"), (5, 10, "PER5~10"), (10, 20, "PER10~20"), (20, 50, "PER20~50"), (50, 1e12, "PER50↑")):
         m["g_" + nm] = (per >= lo) & (per < hi)
     m["g_★부실묶음"] = m["g_영업적자+순손실"] | m["g_2년연속영업적자"] | m["g_자본잠식(부분)"] | m["g_자본잠식(완전)"]
+    if "_listed" in m:     # [§184] 재무 없음이 '갓 상장'(첫 보고서 전) 때문인지 — 일봉 첫 날을 상장일로 근사
+        sd = pd.to_datetime(m["sig_date"].astype(str), format="%Y%m%d", errors="coerce")
+        new = ((sd - m["_listed"]).dt.days < 365) & m["_listed"].notna()
+        m["g_재무없음·상장1년안"] = m["g_재무없음"] & new
+        m["g_재무없음·상장1년넘음"] = m["g_재무없음"] & ~new
     m["g_흑자(TTM 영업·순이익 모두+)"] = (m["ttm_op"] > 0) & (m["ttm_ni"] > 0)
     return m
 
@@ -166,7 +172,10 @@ def table(m):
     return pd.DataFrame(rows)
 
 
-ROBUST_FLAGS = ("★부실묶음", "영업적자+순손실", "2년연속영업적자", "자본잠식(부분)", "자본잠식(완전)", "TTM영업적자", "부채비율400%↑", "PBR<0.5")
+ROBUST_FLAGS = ("★부실묶음", "영업적자+순손실", "2년연속영업적자", "자본잠식(부분)", "자본잠식(완전)", "TTM영업적자", "부채비율400%↑", "PBR<0.5",
+                # [§184] 12-30 결과에서 본계좌 전략에 커 보인 것 — 점검 추가
+                "재무없음", "재무없음·상장1년안", "재무없음·상장1년넘음", "PBR0.5~1", "PER<5", "PER5~10",
+                "흑자(TTM 영업·순이익 모두+)")
 SPLIT_YEAR = "2023"       # 앞(2018~2022)에서 보고 뒤(2023~)에서 확인
 
 
@@ -176,6 +185,8 @@ def robust(m, flag):
     g = m["g_" + flag]
     y = m["sig_date"].astype(str).str[:4]
     out = {"그룹": flag, "n": int(g.sum())}
+    if "code" in m:            # [§184] 겹치는 (종목·신호일)을 1건으로 — 여러 전략이 같은 신호를 사면 n 이 부푼다
+        out["n_고유"] = int(m.loc[g, ["code", "sig_date"]].drop_duplicates().shape[0])
     for nm, sel in (("전체", slice(None)), ("앞(~2022)", y < SPLIT_YEAR), ("뒤(2023~)", y >= SPLIT_YEAR)):
         a, b = m.loc[sel][g[sel]]["net_pct"], m.loc[sel][~g[sel]]["net_pct"]
         out[f"차이_{nm}"] = round(float(a.mean() - b.mean()), 2) if len(a) >= 30 and len(b) else np.nan
@@ -217,7 +228,15 @@ def run(trades=None, fin=None, mcap=None, real=None, out_dir=None, log=print):
         mcap = px.assign(code=px["code"].astype(str).str.zfill(6), date=px["date"].astype(str))
     real = TC.real_engines() if real is None else real
     log(f"[fin] 보고서 {len(fin):,}건 · 시점 지표 {len(pit):,}건 · 매매 {len(trades):,}건")
-    m = label(attach(trades, pit, mcap))
+    m = attach(trades, pit, mcap)
+    try:                       # [§184] 상장일 근사 = 일봉 첫 날(자료 시작 30일 안에 처음 나온 종목은 '모름')
+        fd = mcap.groupby("code")["date"].min()
+        d0 = pd.to_datetime(fd, format="%Y%m%d", errors="coerce")
+        d0 = d0.where(d0 > d0.min() + pd.Timedelta(days=30))
+        m["_listed"] = m["code"].map(d0)
+    except Exception:
+        pass
+    m = label(m)
     cols = ["그룹", "n", "mean", "med", "win", "d_mean", "d_win"]
     L = [f"# 재무가 나쁜 종목을 산 매매 — 과거 시점 기준 검증 — {datetime.now():%Y-%m-%d %H:%M}", "",
          "매매 = 엔진 백테스트(비용 뺀 net_pct %). 재무 = 신호일까지 접수된 가장 최근 보고서(미래 실적 안 씀, 15개월 넘게 묵으면 '재무 없음').",
