@@ -139,12 +139,25 @@ def _port_cfg(history, port, d):
     return dict(e["portfolios"][port], _effective=e.get("effective", "")), None
 
 
-def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, port=None, legacy_timeline=None):
+def _disc_tag(g, disc, d, disc_log):
+    """[§180] 그날 신호에 매수 전 공시 점수(_disc −1/0/+1, _dcats)를 붙이고 −1 은 기록."""
+    sc = [disc.buy(c, d) for c in g["code"]]
+    g = g.assign(_disc=[x[0] for x in sc], _dcats=["·".join(x[1]) for x in sc])
+    for _, r in g[g["_disc"] < 0].iterrows():
+        disc_log.append({"date": d, "code": r["code"], "name": str(r.get("name", "")), "strategy": str(r.get("strategy", "")),
+                         "action": "안 삼(감점)", "cats": r["_dcats"]})
+    return g
+
+
+def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, port=None, legacy_timeline=None,
+             disc=None):
     """rank_col(ai_prob | score_ic) 내림차순 슬롯 채움 시뮬 → 결과 dict.
 
     min_score: 이 값 미만 신호는 슬롯이 비어도 미진입(현금 보유) — 라이브 필터 재현용(종전 규칙).
     history/port: 가상매매 설정 이력(virtual_config) — 설정이 있는 신호일은 그 설정(전략·칸·기준·면제·손절·익절)으로.
     legacy_timeline: 종전 규칙 구간의 강도 기준·면제를 '그날 모의계좌가 쓰던 값'으로(virtual_config.live_rules_timeline).
+    disc: [§180] disc_rules.Rules — 주면 공시 가상매매(설정·계산은 같고 공시 규칙만 더함: 감점 신호 안 삼, 가점 신호 맨 앞·기준 면제,
+          보유 중 감점 공시면 다음 거래일 종가 매도, 보유 중 자사주 취득이면 만기 10거래일 연장 한 번).
     """
     idx = {d: i for i, d in enumerate(cal_all)}
     cash = float(CAPITAL0)
@@ -153,9 +166,32 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
     equity = []
     skipped_full = 0
     by_date = {d: g for d, g in sig.groupby("signal_date")}
+    disc_log = []
+
+    def _close(code, p, x, d, why):
+        nonlocal cash
+        net = (x / p["entry_px"] - 1) * 100 - COST_PCT
+        proceeds = p["invest"] * (1 + net / 100)
+        cash += proceeds
+        trades.append({"code": code, "name": p["name"], "strategy": p["strategy"],
+                       "entry_date": p["entry_date"], "exit_date": d,
+                       "net_pct": round(net, 2), "pnl": int(proceeds - p["invest"]),
+                       "score": p["score"], "reason": why,
+                       **({"disc": p.get("disc", 0)} if disc is not None else {})})
+        del positions[code]
 
     for d in cal:
         cur_i = idx[d]
+        prev_d = cal_all[cur_i - 1] if cur_i > 0 else d
+        if disc is not None:          # [§180] 보유 중 감점 공시(산 날 다음 날 ~ 어제 접수) → 오늘 종가 매도
+            for code in list(positions):
+                p = positions[code]
+                hb = disc.hold_bad(code, p["entry_date"], prev_d) if d > p["entry_date"] else None
+                x = _px(closes, d, code) if hb else None
+                if hb and x:
+                    disc_log.append({"date": d, "code": code, "name": p["name"], "strategy": p["strategy"],
+                                     "action": "공시 매도", "cats": hb[1], "disc_date": hb[0]})
+                    _close(code, p, x, d, f"공시 매도({hb[1]} {hb[0][4:6]}/{hb[0][6:]})")
         # 1) 만기 청산 — 청산 예정일 도달분(청산일 종가, 없으면 재개 후 첫 종가)
         # [2026-07-12] 탐색창 exit_idx+5 고정 → 오늘까지로 확장: 6거래일 이상 거래정지
         # 종목이 어떤 재계산에서도 같은 창만 훑어 영구 미청산(슬롯 좀비 + equity 원금
@@ -177,11 +213,21 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
                         trades.append({"code": code, "name": p["name"], "strategy": p["strategy"],
                                        "entry_date": p["entry_date"], "exit_date": d,
                                        "net_pct": round(net, 2), "pnl": int(proceeds - p["invest"]),
-                                       "score": p["score"], "reason": why})
+                                       "score": p["score"], "reason": why,
+                                       **({"disc": p.get("disc", 0)} if disc is not None else {})})
                         del positions[code]
                         continue
             if cur_i < p["exit_idx"]:
                 continue
+            if disc is not None and not p.get("ext"):    # [§180] 만기날 — 보유 중 자사주 취득(어제까지)이면 10거래일 더(한 번)
+                hg = disc.hold_good(code, p["entry_date"], prev_d)
+                if hg:
+                    import disc_rules as _DR
+                    p["ext"] = hg[0]
+                    p["exit_idx"] = max(p["exit_idx"], cur_i) + _DR.EXT_DAYS
+                    disc_log.append({"date": d, "code": code, "name": p["name"], "strategy": p["strategy"],
+                                     "action": f"보유 연장 {_DR.EXT_DAYS}일", "cats": hg[1], "disc_date": hg[0]})
+                    continue
             x = None
             for j in range(p["exit_idx"], min(cur_i + 1, len(cal_all))):
                 x = _px(closes, cal_all[j], code)
@@ -196,15 +242,18 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
             trades.append({"code": code, "name": p["name"], "strategy": p["strategy"],
                            "entry_date": p["entry_date"], "exit_date": exit_d,
                            "net_pct": round(net, 2), "pnl": int(proceeds - p["invest"]),
-                           "score": p["score"], "reason": "만기"})
+                           "score": p["score"], "reason": "만기" + (" (연장 뒤)" if p.get("ext") else ""),
+                           **({"disc": p.get("disc", 0)} if disc is not None else {})})
             del positions[code]
 
         # 2) 신규 진입 — 당일 신호 rank_col 내림차순(라이브처럼 남은현금/남은빈슬롯 균등)
         g = by_date.get(d)
         pc, legacy_e = _port_cfg(history, port, d)
+        if g is not None and disc is not None:
+            g = _disc_tag(g, disc, d, disc_log)
         if g is not None and pc is not None:
             cash_box = [cash]
-            _enter_configured(g, pc, port, d, cal_all, positions, cash_box)
+            _enter_configured(g, pc, port, d, cal_all, positions, cash_box, disc_log if disc is not None else None)
             cash = cash_box[0]
             g = None
         if g is not None:
@@ -227,11 +276,13 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
                 # 무기록은 통과시키되 정렬 맨 뒤(NaN last) — 라이브의 tv순 폴백 근사.
                 th_ = g["strategy"].map(lambda x: by_.get(x, ms_))          # [§71] 그날 계좌의 전략별 기준
                 cand = g[(g[rank_col].isna()) | (g[rank_col] >= th_)
-                         | (g["strategy"].isin(ex_))]
+                         | (g["strategy"].isin(ex_)) | ((g["_disc"] > 0) if "_disc" in g else False)]
                 cand = cand.sort_values(rank_col, ascending=False, na_position="last")
             else:
                 # ai 포트는 ai_prob 자체가 비교 대상 지표라 무기록 제외(기존 유지)
                 cand = g[g[rank_col].notna()].sort_values(rank_col, ascending=False)
+            if "_disc" in cand:                          # [§180] 감점 빼고, 가점 먼저(같은 점수 안에선 종전 순서)
+                cand = cand[cand["_disc"] >= 0].sort_values("_disc", ascending=False, kind="stable")
             for _, r in cand.iterrows():
                 free = SLOTS - len(positions)
                 if free <= 0:
@@ -252,6 +303,11 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
                     "exit_idx": ei + int(r["holding_days"]) - 1,
                     "score": round(_sc, 4) if _sc is not None else None,
                 }
+                if "_disc" in r and disc is not None:
+                    positions[code]["disc"] = int(r["_disc"])
+                    if r["_disc"] > 0:
+                        disc_log.append({"date": d, "code": code, "name": str(r.get("name", "")),
+                                         "strategy": str(r.get("strategy", "")), "action": "먼저 삼(가점)", "cats": r["_dcats"]})
                 cash -= invest
 
         # 3) 일별 MTM equity
@@ -268,7 +324,8 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
         pnl_pct = round((x / p["entry_px"] - 1) * 100, 2) if x else 0.0
         pos_out.append({"code": code, "name": p["name"], "strategy": p["strategy"],
                         "entry_date": p["entry_date"], "score": p["score"],
-                        "pnl_pct": pnl_pct})
+                        "pnl_pct": pnl_pct,
+                        **({"disc": p.get("disc", 0), "ext": p.get("ext")} if disc is not None else {})})
     cur_eq = equity[-1]["equity"] if equity else CAPITAL0
     done = pd.DataFrame(trades)
 
@@ -314,10 +371,13 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
         "trades": trades[::-1],
         "by_strategy": by_strategy,
         "equity_curve": equity[-60:],
+        **({"disc_log": disc_log[::-1][:400],
+            "disc_counts": {a: sum(1 for x in disc_log if x["action"].startswith(a))
+                            for a in ("안 삼", "먼저 삼", "공시 매도", "보유 연장")}} if disc is not None else {}),
     }
 
 
-def _enter_configured(g, pc, port, d, cal_all, positions, cash_box):
+def _enter_configured(g, pc, port, d, cal_all, positions, cash_box, disc_log=None):
     """설정 항목이 있는 날의 진입 — 고른 전략만, 기준(면제 통과), 순위 높은 순, 전략별 칸 상한·전체 칸(= 전략 칸 합, [§139])."""
     import live_config as LC
     import virtual_config as VC
@@ -346,6 +406,8 @@ def _enter_configured(g, pc, port, d, cal_all, positions, cash_box):
         ok = (c["_rk"].notna() & above) | ex
     else:                   # 강도는 종전처럼 무기록 통과(정렬 맨 뒤)
         ok = c["_rk"].isna() | above | ex
+    if "_disc" in c.columns:     # [§180] 공시: 가점은 기준 면제처럼 통과, 감점은 안 삼
+        ok = (ok | (c["_disc"] > 0)) & (c["_disc"] >= 0)
     if "limitup" in c.columns:   # [§91] 전략 행에서 '상한가 마감 신호 제외'를 켰으면 그 전략의 상한가 마감일 신호는 뺀다
         skip_lu = c["strategy"].map(lambda x: bool(rows[x].get("skip_limitup"))) & c["limitup"].fillna(False).astype(bool)
         ok = ok & ~skip_lu
@@ -357,6 +419,8 @@ def _enter_configured(g, pc, port, d, cal_all, positions, cash_box):
                     for st, v in zip(c["strategy"], c["_rk"])]
         c["_rk"] = pd.to_numeric(c["_rk"], errors="coerce")
     c = c[ok].sort_values("_rk", ascending=False, na_position="last")
+    if "_disc" in c.columns:     # [§180] 가점 먼저(같은 점수 안에선 종전 순서)
+        c = c.sort_values("_disc", ascending=False, kind="stable")
     for _, r in c.iterrows():
         free = cap - len(positions)
         if free <= 0:
@@ -377,6 +441,11 @@ def _enter_configured(g, pc, port, d, cal_all, positions, cash_box):
                            "exit_idx": ei + int(row["holding"]) - 1,
                            "score": round(_sc, 4) if _sc is not None else None,
                            "stop": row.get("stop"), "take": row.get("take")}
+        if disc_log is not None and "_disc" in r:
+            positions[code]["disc"] = int(r["_disc"])
+            if r["_disc"] > 0:
+                disc_log.append({"date": d, "code": code, "name": str(r.get("name", "")), "strategy": st,
+                                 "action": "먼저 삼(가점)", "cats": r["_dcats"]})
         cash_box[0] -= invest
 
 
@@ -423,6 +492,18 @@ def main():
                                  legacy_timeline=tl),
         },
     }
+    try:     # [§180] 공시 가상매매 — 강도 가상매매와 같은 설정·같은 계산 + 공시 규칙(disc_rules). 실패해도 두 포트는 그대로
+        import disc_rules as DR
+        from datetime import datetime as _dt, timedelta as _td
+        ev = DR.load_events((_dt.strptime(START, "%Y%m%d") - _td(days=DR.LOOK + 2)).strftime("%Y%m%d"))
+        out["portfolios"]["disc"] = simulate(sig, cal_all, cal, closes, "score_ic",
+                                             min_score=_LC.account("kiwoom")["min_strength"], history=hist, port="strength",
+                                             legacy_timeline=tl, disc=DR.Rules(ev))
+        out["disc_rules"] = {"buy_bad": list(DR.BUY_BAD), "buy_good": list(DR.BUY_GOOD), "hold_bad": list(DR.HOLD_BAD),
+                             "hold_good": list(DR.HOLD_GOOD), "ext_days": DR.EXT_DAYS, "look": DR.LOOK,
+                             "n_codes": len(ev), "n_events": sum(len(v) for v in ev.values())}
+    except Exception as e:
+        print(f"[warn] 공시 가상매매 계산 실패(강도·AI 는 그대로): {type(e).__name__}: {e}")
     os.makedirs("./db", exist_ok=True)
     with open(OUT_JSON, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)

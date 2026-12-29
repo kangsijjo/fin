@@ -4302,7 +4302,7 @@ def _sweep_advice(sw, engine, place, fam):
 
 
 _PERF_PLACES = (("kiwoom", "키움 모의(종료)"), ("kis", "KIS 모의(종료)"), ("kiwoom_real", "본계좌"),
-                ("ai", "AI 가상"), ("strength", "강도 가상"),
+                ("ai", "AI 가상"), ("strength", "강도 가상"), ("disc", "공시 가상"),
                 ("replay_v2", "재현·강도 v2"), ("replay_ai", "재현·개선 AI"))
 # [2026-12-08] 재현(universe_replay, 국내 전체)은 선정 방식별로 칸을 나눈다 — 강도 v2 순 / 개선 AI 순.
 #   '계좌 설정' 재현은 규칙이 같은 방식의 칸으로(세 계좌가 다 강도 v2 면 = 재현·강도 v2). 섞여 있으면(본계좌 일부 전략만 AI 등)
@@ -4416,7 +4416,7 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
     except Exception:
         pass
     ap = get_ai_paper()
-    for pl in ("ai", "strength"):
+    for pl in ("ai", "strength", "disc"):          # [§180] 공시 가상
         P = ((ap or {}).get("portfolios") or {}).get(pl) or {}
         for t in P.get("trades") or []:
             if not inr(t.get("entry_date")):
@@ -4497,6 +4497,7 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
     if ap:
         notes.setdefault("ai", f"가상(1천만원·{ap.get('start', '')}~, 갱신 {ap.get('updated', '')})")
         notes.setdefault("strength", notes["ai"])
+        notes.setdefault("disc", notes["ai"] + " · 강도 가상 + 공시 규칙(§180)")
     try:
         import virtual_config as VC
         usage = VC.strategy_usage()
@@ -4868,6 +4869,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
   <div class="tab"         onclick="showTab('real')">&#x1F4B0; &#xBCF8;&#xACC4;&#xC88C;</div>
   <div class="tab"         onclick="showTab('flowmap')">&#x1F4CA; 수급맵</div>
   <div class="tab"         onclick="showTab('strength')">&#x1F4AA; &#xAC15;&#xB3C4;&#xB9E4;&#xB9E4;</div>
+  <div class="tab"         onclick="showTab('disc')">📢 공시매매</div>
   <div class="tab"         onclick="showTab('cutmon')">&#x1F9EA; &#xC784;&#xACC4;&#xBAA8;&#xB2C8;&#xD130;</div>
   <div class="tab"         onclick="showTab('backtest')">&#x1F4C8; &#xBC31;&#xD14C;&#xC2A4;&#xD2B8;</div>
   <div class="tab"         onclick="showTab('stratcurve')">&#x1F4C9; 전략별 곡선</div>
@@ -5186,6 +5188,37 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     </table>
   </div>
   </details>
+</div>
+
+<!-- ===== [§180] 공시매매(공시 가상매매) — 강도 가상매매와 같은 설정·계산 + 공시 규칙 ===== -->
+<div id="tab-disc" class="tab-content">
+  <div class="section">
+    <h2>📢 공시 점수 규칙 <span style="color:#8b949e;font-size:11px;font-weight:400">— 주문 없는 장부 시뮬 · 설정(전략·칸·기준·손절·익절·보유일)은 💪 강도매매 탭의 '강도 가상매매'와 같음 — 거기서 바꾸면 여기도 바뀜</span></h2>
+    <table data-nosort><thead><tr><th>언제</th><th>공시(원공시만 · 정정·자회사 제외)</th><th class="r">공시 점수</th><th>하는 일</th><th>근거</th></tr></thead><tbody>
+      <tr><td>매수 전<br><span style="color:#64748b;font-size:11px">신호일까지 7일</span></td><td>유상증자 · 결정 철회 · 전환청구권 행사</td><td class="r neg" style="font-weight:700">−1</td><td>사지 않음</td><td style="color:#94a3b8;font-size:12px">본계좌 전략 매매 평균 −0.95~−1.76% · 승률 39~45% (기준 +0.80% · 51%) — 본계좌 §167과 같음</td></tr>
+      <tr><td>매수 전</td><td>자사주 취득</td><td class="r pos" style="font-weight:700">+1</td><td>같은 날 신호 중 맨 앞 · 강도 기준 면제(칸은 그대로)</td><td style="color:#94a3b8;font-size:12px">전략 매매 평균 +5.70% · 승률 63%</td></tr>
+      <tr><td>보유 중<br><span style="color:#64748b;font-size:11px">산 다음 날~</span></td><td>전환청구권 행사 · 최대주주 변경 · 결정 철회</td><td class="r neg" style="font-weight:700">−1</td><td>다음 거래일 종가에 매도(만기 전이라도)</td><td style="color:#94a3b8;font-size:12px">공시 없던 매매로 같은 날 판 효과를 빼고도 +1.9 / +2.5 / +3.4%p (§178) — 본계좌 §179와 같음</td></tr>
+      <tr><td>보유 중</td><td>자사주 취득</td><td class="r pos" style="font-weight:700">+1</td><td>만기를 10거래일 늦춤(한 번)</td><td style="color:#94a3b8;font-size:12px">+1.2%p지만 중앙값 ≈0 — 약한 근거라 <b>여기(가상)에서만</b> 시험 · 본계좌는 기록만</td></tr>
+    </tbody></table>
+    <div style="color:#64748b;font-size:12px;margin-top:8px;line-height:1.6">왜 '강도 + n점'이 아니라 규칙인가: 공시를 강도 v2 에 더해 해마다 그 이전 해로만 학습해 봤더니 59개 전략 중 17개만 나아졌다(우연 기대 ≈ 20개 · 상위 30% 차이 −0.006%p). 공시가 있는 매매가 1~3%뿐이라 점수 순위를 거의 못 움직인다. 효과가 큰 드문 사건은 '빼기·먼저 사기·팔기·더 들기' 규칙일 때 제 효과가 난다 (§178).</div>
+  </div>
+  <div class="section">
+    <h2>공시 가상매매 실행 — 공시 vs 강도 <span id="dp-ts" style="color:#8b949e;font-size:12px;font-weight:400"></span></h2>
+    <div style="color:#8b949e;font-size:12px;margin-bottom:8px">계산은 강도 가상매매와 똑같음(시작 2,000만 · 06-30~ · 남은 현금 ÷ 남은 빈 칸 · 진입 = 신호일 종가 · 왕복 0.33% · 매일 18:31 재계산) — 공시 규칙만 더함. 두 장부의 차이 = 공시 규칙의 효과</div>
+    <div class="stats-row" id="dp-stats"><div style="color:#8b949e;font-size:13px">로딩중...</div></div>
+    <div style="color:#c9d1d9;font-size:13px;margin:12px 0 4px">보유 중</div>
+    <table style="margin-top:2px"><thead><tr>
+      <th>종목</th><th>전략</th><th class="r">진입일</th><th class="r">강도 점수</th><th class="r">공시 점수</th><th class="r">연장</th><th class="r">평가손익률</th>
+    </tr></thead>
+    <tbody id="dp-pos"><tr><td colspan="7" style="color:#8b949e;text-align:center">보유 없음</td></tr></tbody>
+    </table>
+    <div style="color:#c9d1d9;font-size:13px;margin:16px 0 4px">전략별 성과 (완료 거래) — 공시 vs 강도</div>
+    <div id="dp-bystrat" style="color:#8b949e;font-size:13px">데이터 없음</div>
+    <div style="color:#c9d1d9;font-size:13px;margin:16px 0 4px">공시가 바꾼 매매 (최근 400건)</div>
+    <div id="dp-log" style="color:#8b949e;font-size:13px">없음</div>
+    <div style="color:#c9d1d9;font-size:13px;margin:16px 0 4px">완료 매매내역 (클릭해서 펼치기)</div>
+    <div id="dp-trades" style="color:#8b949e;font-size:13px">완료 거래 없음</div>
+  </div>
 </div>
 
 <!-- ===== 임계 모니터 (Phase 1, 모니터 전용) ===== -->
@@ -5598,7 +5631,7 @@ function safe(v,fallback='-'){return (v===null||v===undefined||v==='')?fallback:
 function fmtB(n){const v=Number(n||0);if(v>=1e8)return (v/1e8).toFixed(1)+'억';if(v>=1e4)return (v/1e4).toFixed(0)+'만';return fmt(v)}
 
 function showTab(id){
-  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','real','flowmap','strength','cutmon','backtest','stratcurve','aimodel','datalogs'][i]===id));
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','cheonok','real','flowmap','strength','disc','cutmon','backtest','stratcurve','aimodel','datalogs'][i]===id));
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.toggle('active',t.id==='tab-'+id));
   if(id==='backtest' && typeof pbtInit==='function') pbtInit();   // 기간 백테스트 테스트기(2026-10-18) — 처음 열 때 1회 로드
   if(id==='backtest' && typeof uniLoad==='function') uniLoad();   // [2026-12-07] 국내 전체 확장 검증 — 열 때마다 새로
@@ -5719,7 +5752,7 @@ function _chpRender(tr, eng, place){
 //   재현은 이미 받은 재현 결과에서. 5분마다 표를 다시 그려도 펼친 줄은 다시 펼친다(_sdRestore).
 const _sdOpen={};    // 상자 id -> Set(줄 키)
 const _sdCache={};   // 전략 -> {at, trades}
-const _SD_PLACE={kiwoom:'키움 모의(종료)',kis:'KIS 모의(종료)',kiwoom_real:'본계좌',ai:'AI 가상',strength:'강도 가상',
+const _SD_PLACE={kiwoom:'키움 모의(종료)',kis:'KIS 모의(종료)',kiwoom_real:'본계좌',ai:'AI 가상',strength:'강도 가상',disc:'공시 가상',
   replay:'재현',replay_v2:'재현·강도 v2',replay_ai:'재현·개선 AI',replay_ens:'재현·v2+AI 평균',replay_acct:'재현·계좌 설정'};   // 서버 _PERF_PLACES 와 같은 이름
 const _sdEsc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function _sdCell(box, key, eng, place, inner, style){
@@ -6219,6 +6252,55 @@ function fillAiPaper(ap){
   }).join('');
   setHtml('ap-trades', trHtml||'완료 거래 없음');
   _tblReapply(['ap-trades-ai','ap-trades-strength']);
+}
+
+// [§180] 공시매매 탭 — 공시 가상매매(portfolios.disc)를 강도 가상매매(portfolios.strength)와 나란히
+function fillDiscPaper(ap){
+  const el=document.getElementById('dp-stats'); if(!el) return;
+  const P=(ap&&ap.portfolios)||{}, D=P.disc, S=P.strength;
+  if(!D){ el.innerHTML='<div style="color:#9ca3af;font-size:13px">첫 계산 대기 — 18:31 가상매매 재계산(또는 데이터+로그 탭 [가상매매 신호·재계산]) 뒤에 생깁니다</div>'; return; }
+  const ts=document.getElementById('dp-ts'); if(ts) ts.textContent='('+(ap.updated||'')+' 갱신)';
+  const card=(p,nm,c)=>p?`<div class="stat" style="min-width:250px">
+      <div class="v ${clr(p.ret_pct)}" style="display:flex;align-items:baseline;gap:8px">${fmt(p.equity)}원 <span style="font-size:14px;font-weight:600">(${pct(p.ret_pct)})</span></div>
+      <div class="l" style="margin-top:8px"><span style="color:${c}">${nm}</span><br><span style="color:#64748b;font-size:11px;text-transform:none">보유 ${p.n_pos} · 완료 ${p.n_trades}건${p.win_pct!=null?' · 승률 '+p.win_pct+'%':''}${p.avg_net!=null?' · 평균 '+pct(p.avg_net):''}</span></div></div>`:'';
+  const dc=D.disc_counts||{}, dr=ap.disc_rules||{};
+  const diff=(S&&D.ret_pct!=null&&S.ret_pct!=null)?Math.round((D.ret_pct-S.ret_pct)*100)/100:null;
+  el.innerHTML=card(D,'📢 공시(강도 + 공시 규칙)','#fbbf24')+card(S,'💪 강도(비교 — 같은 설정)','#f87171')
+    +`<div class="stat" style="min-width:160px"><div class="v ${clr(diff)}">${diff!=null?pct(diff):'-'}</div><div class="l" style="margin-top:8px">공시 − 강도(수익률 차)</div></div>`
+    +`<div class="stat" style="min-width:230px"><div class="v" style="font-size:15px">안 삼 ${fmt(dc['안 삼']||0)} · 먼저 삼 ${fmt(dc['먼저 삼']||0)}<br>공시 매도 ${fmt(dc['공시 매도']||0)} · 보유 연장 ${fmt(dc['보유 연장']||0)}</div><div class="l" style="margin-top:8px">공시 규칙이 움직인 횟수${dr.n_events!=null?' · 읽은 공시 '+fmt(dr.n_events)+'건':''}</div></div>`;
+  const ds=v=>v>0?'<span class="pos" style="font-weight:700">+1</span>':v<0?'<span class="neg" style="font-weight:700">−1</span>':'<span style="color:#64748b">0</span>';
+  const md=v=>v?String(v).slice(4,6)+'/'+String(v).slice(6,8):'';
+  const pos=(D.positions||[]);
+  setHtml('dp-pos', pos.length?pos.map(r=>`<tr><td style="font-weight:500">${r.code||''} ${r.name||''}</td><td style="color:#94a3b8;font-size:12px">${r.strategy||''}</td>
+    <td class="r" style="font-size:12px;color:#cbd5e1">${r.entry_date||''}</td><td class="r" style="font-weight:600">${r.score!=null?r.score:''}</td>
+    <td class="r" data-v="${r.disc||0}">${ds(r.disc||0)}</td><td class="r" style="font-size:12px;color:#fbbf24">${r.ext?'자사주 '+md(r.ext)+' → +10일':''}</td>
+    <td class="r ${clr(r.pnl_pct)}" style="font-weight:600">${pct(r.pnl_pct)}</td></tr>`).join('')
+    :'<tr><td colspan="7" style="color:#9ca3af;text-align:center">보유 없음</td></tr>');
+  const sumOf=s=>s.sum_net!=null?s.sum_net:(s.avg_net!=null?Math.round(s.avg_net*s.n*100)/100:null);
+  const sb={}; ((S&&S.by_strategy)||[]).forEach(x=>sb[x.strategy]=x);
+  const bs=(D.by_strategy||[]).slice().sort((a,b)=>(sumOf(b)??-1e9)-(sumOf(a)??-1e9));
+  setHtml('dp-bystrat', bs.length?`<table><thead><tr><th>전략</th><th class="r">완료</th><th class="r">승률</th><th class="r">누적(합계)</th><th class="r">평균%</th><th class="r">중앙값%</th><th class="r" title="같은 설정의 강도 가상매매">강도 완료</th><th class="r">강도 누적</th><th class="r">강도 평균%</th></tr></thead><tbody id="dp-bystrat-rows">${bs.map(s=>{const t=sb[s.strategy]||{};return `<tr>
+      ${_sdCell('dp-bystrat','disc|'+(s.strategy||''), s.strategy||'', 'disc', _sdEsc(s.strategy||''), 'color:#cbd5e1;font-weight:500')}
+      <td class="r">${s.n}</td><td class="r">${s.win_pct!=null?s.win_pct+'%':'-'}</td><td class="r ${clr(sumOf(s))}" style="font-weight:700">${pct(sumOf(s))}</td>
+      <td class="r ${clr(s.avg_net)}">${pct(s.avg_net)}</td><td class="r ${s.med_net!=null?clr(s.med_net):''}">${s.med_net!=null?pct(s.med_net):'-'}</td>
+      <td class="r" style="color:#94a3b8">${t.n!=null?t.n:'-'}</td><td class="r ${t.n!=null?clr(sumOf(t)):''}">${t.n!=null?pct(sumOf(t)):'-'}</td><td class="r ${t.avg_net!=null?clr(t.avg_net):''}">${t.avg_net!=null?pct(t.avg_net):'-'}</td></tr>`;}).join('')}</tbody></table>`:'완료 거래 없음');
+  _sdRestore('dp-bystrat');
+  const L=D.disc_log||[];
+  const ac=a=>String(a).startsWith('안 삼')||String(a).startsWith('공시 매도')?'#f87171':'#34d399';
+  setHtml('dp-log', L.length?`<table><thead><tr><th class="r">날짜</th><th>한 일</th><th>종목</th><th>전략</th><th>공시</th><th class="r">공시일</th></tr></thead><tbody id="dp-log-rows">${L.map(x=>`<tr>
+      <td class="r" style="font-size:12px">${x.date||''}</td><td style="color:${ac(x.action)};font-weight:600">${_sdEsc(x.action||'')}</td>
+      <td>${x.code||''} ${_sdEsc(x.name||'')}</td><td style="color:#94a3b8;font-size:12px">${_sdEsc(x.strategy||'')}</td>
+      <td style="font-size:12px">${_sdEsc(x.cats||'')}</td><td class="r" style="font-size:12px">${x.disc_date||''}</td></tr>`).join('')}</tbody></table>`:'아직 없음');
+  const _dpOpen=!!document.querySelector('#dp-trades details[open]');
+  const tds=D.trades||[];
+  setHtml('dp-trades', tds.length?`<details ${_dpOpen?'open':''} style="margin-bottom:8px;background:#1f2937;padding:12px 16px;border-radius:8px"><summary style="cursor:pointer;color:#e2e8f0;font-weight:600">📢 공시 — 완료 ${tds.length}건 <span style="font-weight:normal;color:#64748b;font-size:12px">(클릭)</span></summary>
+    <table class="tbl-click" style="margin-top:12px"><thead><tr><th>종목</th><th>전략</th><th class="r">진입</th><th class="r">청산</th><th class="r">강도 점수</th><th class="r">공시 점수</th><th>사유</th><th class="r">순수익%</th><th class="r">손익</th></tr></thead>
+    <tbody id="dp-trades-rows">${tds.map(t=>`<tr><td style="font-weight:500" data-v="${_lcEsc(t.name||t.code||'')}">${t.code||''} ${t.name||''}</td><td style="color:#94a3b8;font-size:12px">${t.strategy||''}</td>
+      <td class="r" style="font-size:12px;color:#cbd5e1">${t.entry_date||''}</td><td class="r" style="font-size:12px;color:#cbd5e1">${t.exit_date||''}</td>
+      <td class="r" style="font-weight:600">${t.score!=null?t.score:''}</td><td class="r" data-v="${t.disc||0}">${ds(t.disc||0)}</td>
+      <td style="font-size:12px;color:${String(t.reason||'').startsWith('공시')?'#f87171':String(t.reason||'').includes('연장')?'#fbbf24':'#94a3b8'}">${_sdEsc(t.reason||'')}</td>
+      <td class="r ${clr(t.net_pct)}" style="font-weight:600">${pct(t.net_pct)}</td><td class="r ${clr(t.pnl)}" style="font-weight:600">${fmt(t.pnl)}원</td></tr>`).join('')}</tbody></table></details>`:'완료 거래 없음');
+  _tblReapply(['dp-trades-rows','dp-log-rows','dp-bystrat-rows']);
 }
 
 // [§95] 정렬은 범용 '한 번 클릭' 정렬(SORTABLE_TBODIES 'st-rows')이 맡는다 — 종전 sortSt(첫 클릭 내림차순)와 이중이던 것을 통일
@@ -7296,6 +7378,7 @@ async function load(){
   _r(fillStrength, d.strength);
   _r(fillCutMonitor, d.cutmon);
   _r(fillAiPaper, d.ai_paper);
+  _r(fillDiscPaper, d.ai_paper);   // [§180] 공시매매 탭
   _r(fillRunButtons, d);
   _r(fillBacktest, d.bt, d.sc);
   _r(fillLab, d.lab);
@@ -7328,7 +7411,7 @@ const SORTABLE_TBODIES = [
   'sfull-rows',                     // [§95] 백테스트: 전체 전략 과거 백테스트
   'dl-files',                       // 데이터+로그: 파일 목록
 ];
-const DYN_SORT_TBODIES = ['ap-trades-ai','ap-trades-strength','pbt-res-rows','ch-perf','uni-trades-rows'];   // [§95] 나중에 그려지는 표(정렬만) · [§98] 천억이 전략별 성과
+const DYN_SORT_TBODIES = ['ap-trades-ai','ap-trades-strength','dp-trades-rows','dp-log-rows','dp-bystrat-rows','pbt-res-rows','ch-perf','uni-trades-rows'];   // [§95] 나중에 그려지는 표(정렬만) · [§98] 천억이 전략별 성과
 // [2026-12-08] 위 목록에 없는 표도 **모두** 머리글 클릭 정렬(재현 요약·전략별·AI 기록·장중 지수·매매내역 펼침 표 …).
 //   제외: 줄에 입력칸·선택칸이 있는 표(전략 순서·설정 편집 — 줄 순서가 곧 값) · <table data-nosort> · 머리글(thead) 없는 표.
 //   id 없는 표는 '가장 가까운 id 있는 상자 + 그 안의 몇 번째 표'로 이름을 붙여, 다시 그려져도 정렬을 다시 건다.

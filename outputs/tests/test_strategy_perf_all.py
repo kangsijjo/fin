@@ -82,7 +82,7 @@ def test_perf_all_period_filter_by_entry_date(dash):
     with dash.app.test_client() as c:
         j = c.get("/api/strategy_perf_all?from=20261101", environ_base=LOCAL).get_json()
     assert j["ok"] and j["from"] == "20261101" and [p["key"] for p in j["places"]] == \
-        ["kiwoom", "kis", "kiwoom_real", "ai", "strength", "replay_v2", "replay_ai"]
+        ["kiwoom", "kis", "kiwoom_real", "ai", "strength", "disc", "replay_v2", "replay_ai"]
 
 
 def test_wiring_ui():
