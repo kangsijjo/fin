@@ -63,3 +63,45 @@ def test_buyback_summary_costs():
     bs, tot = TC.buyback_summary(c)
     cost = 2 * 0.015 + 2 * 0.05 + 0.15                                   # 2025 매도 왕복 비용(%)
     assert tot["n"] == 2 and abs(tot["mean"] - ((5.0 - cost) + (-1.0 - cost)) / 2) < 1e-6
+
+
+def test_skip_cats_match_live_filter():
+    """[§174] 점검하는 유형 = 본계좌가 실제로 거르는 유형(kiwoom_trader.DISC_SKIP_CATS)."""
+    import ast
+    import re
+    src = open(os.path.join(os.path.dirname(TC.__file__), "kiwoom_trader.py"), encoding="utf-8").read()
+    live = ast.literal_eval(re.search(r"^DISC_SKIP_CATS = (\(.*?\))", src, re.M).group(1))
+    assert tuple(TC.SKIP_CATS) == tuple(live)
+
+
+def test_robust_table_split_size_unique():
+    """[§174] 앞/뒤 기간·시총 구간 안·나빴던 해·고유 건수 — 같은 (종목·신호일)을 여러 전략이 사면 n_고유는 1건으로."""
+    rng = np.random.default_rng(3)
+    n = 3000
+    tr = pd.DataFrame({"strategy": np.where(np.arange(n) % 2, "s1", "s2"),
+                       "code": [f"{i // 2:06d}" for i in range(n)],                    # 두 전략이 같은 종목·같은 날
+                       "sig_date": [f"{2018 + (i // 2) % 8}0601" for i in range(n)],
+                       "net_pct": rng.normal(0, 1, n)})
+    bad = (np.arange(n) // 2) % 5 == 0
+    tr.loc[bad, "net_pct"] -= 2.0
+    tr["cat_유상증자"] = bad
+    tr["cat_결정 철회"] = False
+    tr["cat_전환청구권 행사"] = False
+    mcap = tr[["code", "sig_date"]].drop_duplicates().rename(columns={"sig_date": "base_date"})
+    mcap["market_cap"] = rng.uniform(1, 100, len(mcap))
+    rb = TC.robust_table(tr, mcap).set_index("그룹")
+    r = rb.loc[TC.SKIP_ALL]
+    assert r["n"] == int(bad.sum()) and r["n_고유"] == int(bad.sum()) // 2
+    assert r["차이_앞(~2022)"] < -1.5 and r["차이_뒤(2023~)"] < -1.5 and r["차이_시총구간안"] < -1.5
+    assert r["나빴던해"] == "8/8"
+    assert rb.loc["유상증자", "n"] == r["n"] and rb.loc["결정 철회", "n"] == 0
+
+
+def test_run_report_has_robust_section(tmp_path, monkeypatch):
+    monkeypatch.setattr(TC, "real_engines", lambda: {"s1"})
+    TC.run(trades=_trades(), events=_events(), ev_ret=pd.DataFrame(columns=["code", "date", "base_date", "rcept_no", "category",
+                                                                            "buy15", "ex_buy15", "corp_code"]),
+           mcap=pd.DataFrame(columns=["code", "base_date", "market_cap"]), corr_map={}, out_dir=str(tmp_path), log=lambda *a: None)
+    md = (tmp_path / "report3.md").read_text(encoding="utf-8")
+    assert "## 점검 — 본계좌가 거르는 공시" in md and TC.SKIP_ALL in md
+    assert (tmp_path / "trade_check_robust_all.csv").exists() and (tmp_path / "trade_check_robust_real.csv").exists()

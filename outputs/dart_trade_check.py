@@ -10,6 +10,7 @@ A. 우리 매매 검증
   '매수 전에 알 수 있었던 공시' = 접수일이 [신호일 - LOOKBACK_DAYS(달력일), 매수일 - 1일] 안.
     (신호일 18:30 이후 공시도 다음 날 아침 매수 전엔 보이므로 포함. 매수일 당일 공시는 장중일 수 있어 제외 — 미래 정보 없음)
   비교: 유형마다 '그 공시가 있던 매매' vs '공시가 전혀 없던 매매' 평균·중앙값·승률, 전 전략 합계·본계좌 전략 합계·전략별.
+  [§174] 본계좌가 실제로 거르는 3유형(§167)은 앞/뒤 기간·시총 구간 안·해마다·고유 건수로 한 번 더 점검(trade_check_robust_*.csv).
 B. 자사주 전략 후보
   장내 자사주 취득(직접·신탁) 원공시, 규모(금액/시총) ≥ MIN_BUYBACK_PCT → 다음 거래일 시가 매수, 15거래일째 종가 매도.
   비용 = 엔진과 같은 왕복 비용(매도 연도 거래세). 연도별 건수·평균·중앙값·승률(절대 수익, 시장 대비 아님).
@@ -33,6 +34,8 @@ HOLD = 15
 BAD = ["유상증자", "전환청구권 행사", "최대주주 변경", "전환사채 발행", "신주인수권부사채 발행", "결정 철회",
        "상장폐지·관리", "매매거래정지", "투자판단 주요경영사항", "조회공시·해명"]
 GOOD = ["자사주 취득", "자사주 소각", "현금배당", "기업설명회(IR)", "공급계약 체결", "잠정실적"]
+SKIP_CATS = ("유상증자", "결정 철회", "전환청구권 행사")   # [§174] 본계좌가 실제로 거르는 유형 — kiwoom_trader.DISC_SKIP_CATS 와 같게
+SKIP_ALL = "★지금 거르는 묶음"
 
 
 def load_trades(paths=None):
@@ -181,6 +184,33 @@ def buyback_summary(c):
     return pd.DataFrame(rows + [tot]), tot
 
 
+def robust_table(tr, mcap=None):
+    """[§174] 본계좌 공시 거르기(§167)를 fin_trade_check.robust 와 같은 점검으로 다시 본다.
+    앞/뒤 기간 차이 · 시총 5분위 안 차이 · 나빴던 해 수 · 고유 (종목·신호일) 건수(여러 전략이 같은 신호를 사면 n 이 부풀기 때문)."""
+    import fin_trade_check as FT
+    m = tr[["strategy", "code", "sig_date", "net_pct"]].copy()
+    flags = []
+    for c in SKIP_CATS:
+        if "cat_" + c in tr:
+            m["g_" + c] = tr["cat_" + c].to_numpy()
+            flags.append(c)
+    if not flags:
+        return pd.DataFrame()
+    m["g_" + SKIP_ALL] = m[["g_" + c for c in flags]].any(axis=1)
+    flags = [SKIP_ALL] + flags
+    if mcap is not None and len(mcap):
+        mc = mcap.rename(columns={"base_date": "sig_date", "date": "sig_date"})[["code", "sig_date", "market_cap"]]
+        m = m.merge(mc.drop_duplicates(["code", "sig_date"]), on=["code", "sig_date"], how="left")
+    rows = []
+    for f in flags:
+        r = FT.robust(m, f)
+        g = m["g_" + f]
+        r["n_고유"] = int(m.loc[g, ["code", "sig_date"]].drop_duplicates().shape[0])
+        rows.append(r)
+    cols = ["그룹", "n", "n_고유"] + [c for c in rows[0] if c not in ("그룹", "n", "n_고유")]
+    return pd.DataFrame(rows)[cols]
+
+
 def _md_table(df, cols):
     lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for _, r in df.iterrows():
@@ -203,6 +233,14 @@ def run(trades=None, events=None, ev_ret=None, mcap=None, corr_map=None, out_dir
     reng = real_engines()
     realc = compare(tr[tr["strategy"].isin(reng)], cats) if reng else pd.DataFrame()
     ps = per_strategy(tr)
+    if mcap is None:
+        try:
+            from strategies.daily_loader import load_macro_daily
+            px = load_macro_daily()[["code", "date", "market_cap"]]
+            mcap = px.assign(code=px["code"].astype(str).str.zfill(6), base_date=px["date"].astype(str))[["code", "base_date", "market_cap"]]
+        except Exception as e:
+            log(f"[check] 시총 못 읽음 — 시총 구간 점검은 빈칸: {type(e).__name__}: {e}")
+            mcap = pd.DataFrame(columns=["code", "base_date", "market_cap"])
     allc.to_csv(os.path.join(out_dir, "trade_check_all.csv"), index=False, encoding="utf-8-sig")
     ps.to_csv(os.path.join(out_dir, "trade_check_by_strategy.csv"), index=False, encoding="utf-8-sig")
     cols = ["유형", "n", "mean", "med", "win", "d_mean", "d_med", "d_win"]
@@ -213,6 +251,18 @@ def run(trades=None, events=None, ev_ret=None, mcap=None, corr_map=None, out_dir
          "## 전 전략 합계", ""] + _md_table(allc, cols)
     if len(realc):
         L += ["", f"## 본계좌 전략만 ({', '.join(sorted(reng))})", ""] + _md_table(realc, cols)
+    # [§174] 지금 거르는 공시 — 우연·소형주 효과 점검
+    rb_parts = [("전 전략", tr)] + ([("본계좌 전략만", tr[tr["strategy"].isin(reng)])] if reng else [])
+    for title, g in rb_parts:
+        rb = robust_table(g, mcap) if len(g) else pd.DataFrame()
+        if len(rb):
+            rb.to_csv(os.path.join(out_dir, f"trade_check_robust_{'real' if title.startswith('본계좌') else 'all'}.csv"),
+                      index=False, encoding="utf-8-sig")
+            L += ["", f"## 점검 — 본계좌가 거르는 공시({', '.join(SKIP_CATS)})가 우연·소형주 효과가 아닌가 ({title})",
+                  "차이 = 그 공시가 있던 매매 평균 − 나머지 매매 평균(%p, 음수면 거르는 게 맞음). 건수 30 미만 칸은 빈칸.",
+                  "n_고유 = 겹치는 (종목·신호일)을 1건으로 센 수 — 여러 전략이 같은 종목을 같은 날 사면 n 이 부푼다.",
+                  "앞(~2022)·뒤(2023~) 둘 다 음수 · 시총 구간 안에서도 음수 · 나빴던 해가 대부분이면 진짜 효과.", ""]
+            L += _md_table(rb, list(rb.columns))
     L += ["", "## 전략별 — 나쁜 공시 묶음이 있던 매매를 빼면", ""] + _md_table(
         ps, ["전략", "매매", "공시없음_평균", "공시없음_승률", "나쁜공시_n", "나쁜공시_평균", "나쁜공시_승률", "차이_평균", "빼면_전체평균", "전체평균"])
     # B
@@ -221,10 +271,6 @@ def run(trades=None, events=None, ev_ret=None, mcap=None, corr_map=None, out_dir
         if ev_ret is None:
             ev_ret = pd.read_csv(os.path.join(out_dir, "events.csv.gz"), dtype={"code": str, "date": str, "base_date": str,
                                                                                "rcept_no": str, "corp_code": str})
-        if mcap is None:
-            from strategies.daily_loader import load_macro_daily
-            px = load_macro_daily()[["code", "date", "market_cap"]]
-            mcap = px.assign(code=px["code"].astype(str).str.zfill(6), base_date=px["date"].astype(str))[["code", "base_date", "market_cap"]]
         if corr_map is None:
             corr_map = DD.build_corr_map(DS.load_disclosures())
         cand = buyback_candidates(ev_ret, mcap, corr_map)
