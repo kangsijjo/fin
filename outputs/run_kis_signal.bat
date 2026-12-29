@@ -50,6 +50,10 @@ REM -- AI/strength virtual portfolios (ledger sim, deterministic recompute; both
 !PYEXE! -u ai_paper_trader.py >> "%LOGFILE%" 2>&1
 echo [%date% %time%] ai_paper done. ExitCode=!ERRORLEVEL! >> "%LOGFILE%"
 
+:: [2026-12-28 doc 170] buyback (treasury stock) paper book - DART check + virtual ledger, never orders
+!PYEXE! -u buyback_signal.py >> "%LOGFILE%" 2>&1
+echo [%date% %time%] buyback_signal done. ExitCode=!ERRORLEVEL! >> "%LOGFILE%"
+
 Forfiles /P "C:\fin\logs" /M kis_signal_*.log /D -30 /C "cmd /c del @file" 2>nul
 endlocal & exit /b %EC%
 
