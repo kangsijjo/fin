@@ -3459,9 +3459,10 @@ def _exit_reco():
     try:
         with open(BASE / "db" / "exit_reco.json", encoding="utf-8") as f:
             d = json.load(f)
-        return {"exit_reco": d.get("strategies") or {}, "exit_reco_updated": d.get("updated")}
+        return {"exit_reco": d.get("strategies") or {}, "exit_reco_updated": d.get("updated"),
+                "exit_reco_method": d.get("method")}                       # [§175] 방법 자체 승률(동전 던지기 대비)
     except Exception:
-        return {"exit_reco": {}, "exit_reco_updated": None}
+        return {"exit_reco": {}, "exit_reco_updated": None, "exit_reco_method": None}
 
 
 def _ai_model_engines():
@@ -7701,14 +7702,16 @@ function _lcRecoHtml(a,i,s,e){
   if(!R) return `<div style="${sty};color:#64748b">🧭 보유일·손절·익절 추천 아직 없음 — 토요일 13:00 자동 계산(데이터+로그 [전 전략 보유·손익 추천])</div>`;
   const C=R.current||{}, B=R.best||{}, ok=R.status==='권장';
   const cond=`${R.slots}칸·${R.kind==='ai'?'AI':(R.kind||'v2')}${R.th!=null?'≥'+R.th:''}·${(R.years||[])[0]||''}~`;
-  const tip=`계산 조건: ${cond} (본계좌 ${R.in_account?'지금 설정':'기본값'}) · 해마다 칸 시뮬 · 이웃 평균 최고 조합이 '그 해 이전만 보고 골랐을 때' 해마다 60% 이상 지금 설정을 이겨야 권장 · 날 단위 평균 = 그날 후보 평균의 평균(2~3칸 계좌 성적은 이것을 따름, 분석 기록 12-10) · 계산 ${R.made||''}`;
-  const head=ok?`<b style="color:#34d399">권장</b> 보유 ${B.hold}일 · 손절 ${pc(B.stop)} · 익절 ${pc(B.take)} <span style="color:#94a3b8">(연복리 ${n1(B.cagr)} · MDD ${n1(B.mdd)} · 해마다 ${_lcEsc(R.wins||'-')})</span>
+  const P=R.period||'해', M=(_lc&&_lc.exit_reco_method)||null;   // [§175] 반기 검증 · 방법 자체 승률
+  const mtx=M?`방법 자체 승률 ${M.share}% (95% ${M.lo95}~${M.hi95}%, ${M.verdict}) — 전 전략 ${M.tests}번 비교 합계, 50%면 동전 던지기`:'';
+  const tip=`계산 조건: ${cond} (본계좌 ${R.in_account?'지금 설정':'기본값'}) · ${P}별 칸 시뮬 · 이웃 평균 최고 조합이 '그 ${P} 이전만 보고 골랐을 때' ${P==='반기'?'70%':'60%'} 이상 지금 설정을 이기고(동점 뺌) · 표본 밖 합계도 낫고 · 연복리 플러스여야 권장 · ${mtx?mtx+' · ':''}날 단위 평균 = 그날 후보 평균의 평균(2~3칸 계좌 성적은 이것을 따름, 분석 기록 12-10) · 계산 ${R.made||''}`;
+  const head=ok?`<b style="color:#34d399">권장</b> 보유 ${B.hold}일 · 손절 ${pc(B.stop)} · 익절 ${pc(B.take)} <span style="color:#94a3b8">(연복리 ${n1(B.cagr)} · MDD ${n1(B.mdd)} · ${P}마다 ${_lcEsc(R.wins||'-')})</span>
       <button class="runbtn" style="padding:0 6px;font-size:11px;margin-left:4px" title="이 추천으로 보유일·손절·익절 칸을 채움(저장은 따로)" onclick="lcApplyReco('${a}',${i})">적용</button>`
-    :`<b style="color:#fbbf24">${_lcEsc(R.status||'')}</b> — ${R.why?_lcEsc(R.why):'바꿀 근거 없음'}${R.kind==='점수 없음'?' · 점수 모델 없음(기준 없이 계산)':''}${B.hold!=null?` <span style="color:#94a3b8">(탐색 최고 ${B.hold}일·${pc(B.stop)}·${pc(B.take)}, 해마다 ${_lcEsc(R.wins||'-')})</span>`:''}`;
+    :`<b style="color:#fbbf24">${_lcEsc(R.status||'')}</b> — ${R.why?_lcEsc(R.why):'바꿀 근거 없음'}${R.kind==='점수 없음'?' · 점수 모델 없음(기준 없이 계산)':''}${B.hold!=null?` <span style="color:#94a3b8">(탐색 최고 ${B.hold}일·${pc(B.stop)}·${pc(B.take)}, ${P}마다 ${_lcEsc(R.wins||'-')})</span>`:''}`;
   const warn=(C.cagr!=null&&C.cagr<0)||(C.day_avg!=null&&C.day_avg<=0);
   return `<div style="${sty};color:#cbd5e1" title="${_lcEsc(tip)}">🧭 ${head}<br>
     <span style="color:${warn?'#fca5a5':'#94a3b8'}">기준 ${C.hold}일·${pc(C.stop)}·${pc(C.take)}: 연복리 ${n1(C.cagr)} · MDD ${n1(C.mdd)} · 날 단위 ${n2(C.day_avg)}${warn?' ⚠ 과거 기대값 0 이하':''}</span>
-    <span style="color:#64748b"> · ${_lcEsc(cond)}</span></div>`;
+    <span style="color:#64748b"> · ${_lcEsc(cond)}</span>${M&&M.verdict!=='동전 던지기보다 나음'?`<br><span style="color:#64748b">ⓘ ${_lcEsc(mtx)} — 추천은 참고만</span>`:''}</div>`;
 }
 function lcApplyReco(a,i){
   const s=_lcDraft[a].strategies[i], e=_lcEng(s.engine), R=((_lc&&_lc.exit_reco)||{})[e.live||s.engine];

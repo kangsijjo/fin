@@ -244,6 +244,90 @@ def test_live_config_api_carries_exit_reco(tmp_path, monkeypatch):
     r = D._exit_reco()
     assert r["exit_reco"]["gc_for3d"]["status"] == "지금 유지" and r["exit_reco_updated"] == "2026-12-12 15:00"
     monkeypatch.setattr(D, "BASE", tmp_path / "none")
-    assert D._exit_reco() == {"exit_reco": {}, "exit_reco_updated": None}, "파일 없으면 빈 추천(화면은 '아직 없음')"
+    assert D._exit_reco() == {"exit_reco": {}, "exit_reco_updated": None, "exit_reco_method": None}, "파일 없으면 빈 추천(화면은 '아직 없음')"
     src = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
-    assert "**_exit_reco()})" in src and "${_R?_lcRecoHtml(a,i,s,e):''}" in src and "function lcApplyReco(" in src
+    assert "**_exit_reco()," in src and "${_R?_lcRecoHtml(a,i,s,e):''}" in src and "function lcApplyReco(" in src
+
+
+# ───────────── [§175] 반기 검증 · 권장 기준 강화 · 방법 자체 승률 ─────────────
+def _htab(hs, ss, ts, periods, fn):
+    return {(h, s, t): {P: fn(h, s, t, i, P) for i, P in enumerate(periods)} for h in hs for s in ss for t in ts}
+
+
+_PER = [f"{y}H{k}" for y in range(2021, 2027) for k in (1, 2)]          # 12개 → 검증 11번
+
+
+def test_period_of():
+    import real_exit_sweep as R
+    assert R.period_of("20210630") == "2021H1" and R.period_of(20210701) == "2021H2"
+
+
+def test_choose_half_year_recommends_consistent_winner():
+    import real_exit_sweep as R
+    hs, ss, ts = [5, 10, 15], [None, -20.0], [20.0, None]
+    H = _htab(hs, ss, ts, _PER, lambda h, s, t, i, P: (6.0 if h == 15 else 1.0, -5.0, 10))
+    Y = _htab(hs, ss, ts, [str(y) for y in range(2021, 2027)], lambda h, s, t, i, P: (12.0 if h == 15 else 2.0, -8.0, 20))
+    c = R.choose(Y, hs, ss, ts, (5, None, None), sorted({k for v in Y.values() for k in v}), H, _PER)
+    assert c["status"] == "권장" and c["best"][0] == 15 and c["period"] == "반기"
+    assert c["n_tests"] + c["ties"] == 11 and c["oos_pick"] > c["oos_cur"]
+    assert c["best_stats"]["cagr"] == 12.0, "성적 표시는 해별 시뮬"
+
+
+def test_choose_half_year_coin_flip_is_kept():
+    """반기마다 번갈아 이기고 지면(동전 던지기) — 점수는 최고여도 '지금 유지' + 이유."""
+    import real_exit_sweep as R
+    hs, ss, ts = [5, 10, 15], [None], [None]
+
+    def f(h, s, t, i, P):
+        if h == 5:
+            return (1.0, -5.0, 10)
+        return ((3.0 if i % 2 else -0.5) + (0.5 if h == 15 else 0), -5.0, 10)
+    H = _htab(hs, ss, ts, _PER, f)
+    Y = _htab(hs, ss, ts, ["2021"], lambda h, s, t, i, P: (5.0, -5.0, 20))
+    c = R.choose(Y, hs, ss, ts, (5, None, None), ["2021"], H, _PER)
+    assert c["status"] == "지금 유지" and "미만" in c["why"]
+
+
+def test_choose_rejects_losing_best_and_ties_excluded():
+    import real_exit_sweep as R
+    hs, ss, ts = [5, 10, 15], [None], [None]
+    H = _htab(hs, ss, ts, _PER, lambda h, s, t, i, P: (-1.0 if h == 15 else -6.0, -5.0, 10))
+    Y = _htab(hs, ss, ts, ["2021", "2022"], lambda h, s, t, i, P: (-3.0 if h == 15 else -12.0, -9.0, 20))
+    c = R.choose(Y, hs, ss, ts, (5, None, None), ["2021", "2022"], H, _PER)
+    assert c["status"] == "지금 유지" and "손실" in c["why"], "덜 나빠져도 손실 전략이면 권장 아님"
+    c2 = R.choose(Y, hs, ss, ts, (15, None, None), ["2021", "2022"], H, _PER)
+    assert c2["status"] == "지금 유지" and c2["n_tests"] == 0 and c2["ties"] == 11, "지난 최고 = 지금 설정이면 동점(비교 아님)"
+
+
+def test_run_strategy_builds_half_year_table():
+    import real_exit_sweep as R
+    hs, ss, ts = R.grid(7, None, None, holds=[5], stops=[None], takes=[None])
+    res = R.run_strategy(FakeEngine(), _df(), None, 3, lambda trs: np.full(len(trs), 5.0), (7, None, None), hs, ss, ts,
+                         log=lambda *a: None)
+    assert res["periods"] and all("H" in p for p in res["periods"])
+    k = (7, None, None)
+    assert sum(v[2] for v in res["htable"][k].values()) >= 1 and set(res["htable"]) == set(res["table"])
+
+
+def test_method_check_and_saved(tmp_path):
+    import real_exit_sweep as R
+    st = {"a": {"period": "반기", "n_wins": 30, "n_tests": 50}, "b": {"period": "반기", "n_wins": 28, "n_tests": 50},
+          "old": {"period": "해", "n_wins": 5, "n_tests": 5}}
+    m = R.method_check(st)
+    assert m["tests"] == 100 and m["share"] == 58.0 and m["verdict"] == "동전 던지기와 구별 안 됨" and m["strategies"] == 2
+    assert R.method_check({"a": {"period": "반기", "n_wins": 80, "n_tests": 100}})["verdict"] == "동전 던지기보다 나음"
+    p = str(tmp_path / "r.json")
+    R.save_reco({"x": {"period": "반기", "n_wins": 3, "n_tests": 4, "status": "지금 유지"}}, p)
+    d = json.load(open(p, encoding="utf-8"))
+    assert d["method"]["tests"] == 4 and "반기" in d["rule"]
+
+
+def test_dashboard_shows_period_and_method(tmp_path, monkeypatch):
+    import integrated_dashboard_server as D
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "exit_reco.json").write_text(json.dumps(
+        {"updated": "x", "method": {"share": 52.5}, "strategies": {}}), encoding="utf-8")
+    monkeypatch.setattr(D, "BASE", tmp_path)
+    assert D._exit_reco()["exit_reco_method"]["share"] == 52.5
+    src = open(os.path.join(OUTPUTS, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert "_lc.exit_reco_method" in src and "${P}마다" in src

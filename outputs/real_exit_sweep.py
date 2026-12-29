@@ -17,6 +17,11 @@ real_exit_sweep.py — 본계좌 전략마다 '보유일 × 손절 × 익절'을
   ⑤ 고르기 = 이웃 평균 점수(보유일·손절·익절 각각 한 칸 앞뒤) 최고 — 튀는 한 점(운) 대신 넓게 좋은 구간.
   ⑥ 해마다 검증: 해 Y 에 'Y 이전 해만 보고 고른 조합'이 Y 에서 지금 설정보다 나았나.
      권장 = 지금 설정보다 점수가 높고 · 해마다 검증 60% 이상 이김. 아니면 '지금 유지'.
+  [§175] ⑤⑥을 반기 단위로: 고르기·검증은 반기별 칸 시뮬(2021H1…) — 비교가 5번 → 11번(우연 구별력↑, 계산 시간은 거의 같음).
+     화면 성적(연복리·MDD)은 그대로 해별 시뮬. 같은 조합을 고른 기간(동점)은 비교에서 뺀다.
+     권장 = ① 지금보다 점수가 높고 ② 반기마다 검증 WIN_SHARE(70%) 이상 이김(비교 MIN_TESTS 이상)
+            ③ 표본 밖을 합친 성적도 지금보다 높고 ④ 고른 조합의 연복리가 플러스. 하나라도 아니면 '지금 유지' + 이유(why).
+     전 전략 합계 승률(method) = 이 방법 자체가 동전 던지기(50%)보다 나은지 — exit_reco.json · 화면에 같이 표시.
 한계
   과거 기준이다. 익절은 실제로는 장중 지정가(닿으면 그 값)인데 여기선 종가 판정 → 다음날 시가(보수적).
   손절은 실제와 같은 '종가 무렵 판정'에 가깝다. 전략마다 칸 단독 운용(본계좌는 다른 전략과 예수금을 나눠 씀).
@@ -53,7 +58,31 @@ FROM_YEAR = 2021
 HOLDS = [3, 5, 7, 10, 12, 15, 20, 25, 30]
 STOPS = [None, -30.0, -25.0, -20.0, -15.0, -10.0, -7.0, -5.0]     # None(손절 없음)이 가장 느슨한 쪽 끝
 TAKES = [10.0, 15.0, 20.0, 30.0, 50.0, None]                      # None(익절 없음)이 가장 느슨한 쪽 끝
-WIN_SHARE = 0.6
+WIN_SHARE = 0.7          # [§175] 반기 11번 중 8번 — 효과 없는 조합이 우연히 넘을 확률 ≈ 11% (종전 해마다 60% = 5번 중 3번 ≈ 50%)
+MIN_TESTS = 6            # [§175] 동점(지난 기간 최고 = 지금 설정) 뺀 비교가 이보다 적으면 판정 근거 부족
+PERIOD_NAME = "반기"
+
+
+def period_of(d):
+    """[§175] 진입일 → 반기 꼬리표('2021H1'·'2021H2')."""
+    d = str(d)
+    return d[:4] + ("H1" if d[4:6] <= "06" else "H2")
+
+
+def _per_year(periods):
+    return 2 if periods and "H" in str(periods[0]) else 1
+
+
+def _obj(stats, periods):
+    """setting_sweep.objective 와 같은 점수(기간 평균 수익 + 0.3 × 기간 평균 MDD) — 최소 매매 수만 기간 길이에 맞춤
+    (해 10건 → 반기 5건). 해 단위면 setting_sweep.objective 와 똑같다."""
+    import setting_sweep as SW
+    v = [stats[y] for y in periods if y in stats]
+    if not v:
+        return None
+    if np.mean([x[2] for x in v]) < SW.MIN_TRADES_YEAR / _per_year(periods):
+        return None
+    return float(np.mean([x[0] for x in v]) + SW.MDD_W * np.mean([x[1] for x in v]))
 
 
 def _ord_stops(vals):
@@ -101,9 +130,8 @@ def neighbors(hs, ss, ts):
 
 
 def smoothed(table, nb, years):
-    """{조합: 이웃 평균 점수} — 그 조합 자체가 무효(매매 부족)면 None."""
-    import setting_sweep as SW
-    o = {k: SW.objective(v, years) for k, v in table.items()}
+    """{조합: 이웃 평균 점수} — 그 조합 자체가 무효(매매 부족)면 None. years = 해 또는 반기 꼬리표."""
+    o = {k: _obj(v, years) for k, v in table.items()}
     out = {}
     for k in table:
         if o[k] is None:
@@ -121,38 +149,58 @@ def _argmax(d):
     return max(ok, key=lambda x: x[0])[1]
 
 
-def choose(table, hs, ss, ts, cur_key, years):
-    """권장 판정 + 해마다 검증."""
+def choose(table, hs, ss, ts, cur_key, years, htable=None, periods=None):
+    """권장 판정 + 기간마다 검증. [§175] htable/periods(반기)가 있으면 고르기·검증은 반기로, 성적 표시는 해별 table 로."""
     import setting_sweep as SW
+    T, P = (htable, list(periods)) if htable and periods else (table, list(years))
+    pname = PERIOD_NAME if _per_year(P) == 2 else "해"
     nb = neighbors(hs, ss, ts)
-    sm, o = smoothed(table, nb, years)
+    sm, o = smoothed(T, nb, P)
     best = _argmax(sm)
     if best is None:
-        return {"status": "판정 불가", "why": "매매가 모자란 조합뿐"}
+        return {"status": "판정 불가", "why": "매매가 모자란 조합뿐", "period": pname}
     cur_o = o.get(cur_key)
-    wins, tests, pc, cc, oos = 0, 0, 1.0, 1.0, {}
-    for i, Y in enumerate(years):
-        prev = years[:i]
-        if not prev or Y not in table.get(cur_key, {}):
+    wins, tests, ties, pc, cc, oos = 0, 0, 0, 1.0, 1.0, {}
+    for i, Y in enumerate(P):
+        prev = P[:i]
+        if not prev or Y not in T.get(cur_key, {}):
             continue
-        pk = _argmax(smoothed(table, nb, prev)[0])
-        if pk is None or Y not in table[pk]:
+        pk = _argmax(smoothed(T, nb, prev)[0])
+        if pk is None or Y not in T[pk]:
             continue
-        rp, rc = table[pk][Y][0], table[cur_key][Y][0]
-        tests += 1
-        wins += int(rp > rc)
+        rp, rc = T[pk][Y][0], T[cur_key][Y][0]
         pc *= 1 + rp / 100
         cc *= 1 + rc / 100
         oos[Y] = {"pick": list(pk), "pick_ret": round(rp, 1), "cur_ret": round(rc, 1)}
+        if pk == cur_key or abs(rp - rc) < 1e-12:    # [§175] 지난 기간 최고가 지금 설정과 같으면 비교 아님(동점)
+            ties += 1
+            continue
+        tests += 1
+        wins += int(rp > rc)
+    bstats = SW.summarize(table[best]) if best in table else SW.summarize(T[best])
     better = cur_o is None or sm[best] > cur_o + 1e-9
-    win_ok = tests > 0 and wins / tests >= WIN_SHARE
-    status = "권장" if (best != cur_key and better and win_ok) else "지금 유지"
-    return {"status": status, "best": list(best), "best_stats": SW.summarize(table[best]),
+    min_t = MIN_TESTS if pname == PERIOD_NAME else 3
+    share = wins / tests if tests else 0.0
+    if best == cur_key:
+        status, why = "지금 유지", "지금 설정이 탐색 최고 구간"
+    elif not better:
+        status, why = "지금 유지", "탐색 최고가 지금 설정보다 낫지 않음"
+    elif tests < min_t:
+        status, why = "지금 유지", f"{pname}마다 검증 비교 {tests}번(동점 {ties}) — {min_t}번 미만이라 근거 부족"
+    elif share < WIN_SHARE:
+        status, why = "지금 유지", f"{pname}마다 검증 {wins}/{tests} — {WIN_SHARE:.0%} 미만(우연과 구별 안 됨)"
+    elif pc <= cc:
+        status, why = "지금 유지", f"이긴 {pname}는 많아도 표본 밖 합계가 지금보다 낮음({(pc - 1) * 100:+.1f}% vs {(cc - 1) * 100:+.1f}%)"
+    elif (bstats.get("cagr") or 0) <= 0:
+        status, why = "지금 유지", f"탐색 최고도 손실(연복리 {bstats.get('cagr')}%) — 설정으로 못 살림"
+    else:
+        status, why = "권장", None
+    return {"status": status, "why": why, "period": pname, "best": list(best), "best_stats": bstats,
             "cur": list(cur_key), "cur_stats": SW.summarize(table[cur_key]) if cur_key in table else None,
             "obj_best": round(o[best], 2), "obj_best_smooth": round(sm[best], 2),
             "obj_cur": None if cur_o is None else round(cur_o, 2),
-            "wins": f"{wins}/{tests}", "oos_pick": round((pc - 1) * 100, 1), "oos_cur": round((cc - 1) * 100, 1),
-            "oos_years": oos}
+            "wins": f"{wins}/{tests}", "n_wins": wins, "n_tests": tests, "ties": ties,
+            "oos_pick": round((pc - 1) * 100, 1), "oos_cur": round((cc - 1) * 100, 1), "oos_years": oos}
 
 
 def best_where(table, years, pred):
@@ -168,8 +216,8 @@ def run_strategy(engine, df, th, slots, score_fn, cur, hs, ss, ts, costs=None, l
     import setting_sweep as SW
     from period_backtest import apply_exits, build_panel
     t0 = time.time()
-    table, n_by_hold, panel, scache, dayavg = {}, {}, {}, {}, {}
-    years_all = set()
+    table, htable, n_by_hold, panel, scache, dayavg = {}, {}, {}, {}, {}, {}
+    years_all, periods_all = set(), set()
     for h in hs:
         s = copy.copy(engine)
         s.holding_days = h
@@ -209,20 +257,23 @@ def run_strategy(engine, df, th, slots, score_fn, cur, hs, ss, ts, costs=None, l
             panel.update(build_panel(df, need))
         B = pd.DataFrame({"entry_date": np.array([int(t.entry_date) for t in trs], np.int32),
                           "code": [str(t.code) for t in trs], "Y": [str(t.entry_date)[:4] for t in trs],
+                          "P": [period_of(t.entry_date) for t in trs],
                           "score": np.where(np.isnan(score), -1.0, score)})
         years_all |= set(B["Y"])
+        periods_all |= set(B["P"])
         for st in ss:
             for tk in ts:
                 out = apply_exits(trs, panel, st, tk, "close") if (st is not None or tk is not None) else trs
                 D = B.assign(exit_date=np.array([int(t.exit_date) for t in out], np.int32),
                              net=np.array([float(t.net_pct) for t in out], float))
                 table[(h, st, tk)] = {Y: SW.year_sim(g, slots=slots) for Y, g in D.groupby("Y")}
+                htable[(h, st, tk)] = {P: SW.year_sim(g, slots=slots) for P, g in D.groupby("P")}   # [§175] 고르기·검증용
                 # [§118] 날 단위 평균 — 그날 후보 평균의 평균(2~3칸 계좌 성적은 신호 평균이 아니라 이것을 따른다, 분석 기록 12-10)
                 dayavg[(h, st, tk)] = float(D.groupby("entry_date")["net"].mean().mean())
         log(f"  [{engine.name}] 보유 {h:>2}일: 기준 통과 {n_by_hold[h]:,}건(하루 상위 {2 * int(slots)}개 {len(trs):,}건) · "
             f"조합 {len(ss) * len(ts)} ({time.time() - t0:.0f}s)")
     years = sorted(years_all)
-    return {"table": table, "years": years, "n_by_hold": n_by_hold, "dayavg": dayavg, "sec": round(time.time() - t0, 1)}
+    return {"table": table, "years": years, "htable": htable, "periods": sorted(periods_all), "n_by_hold": n_by_hold, "dayavg": dayavg, "sec": round(time.time() - t0, 1)}
 
 
 def summarize_engine(name, res, hs, ss, ts, cur, th, slots, kind):
@@ -234,7 +285,7 @@ def summarize_engine(name, res, hs, ss, ts, cur, th, slots, kind):
            "grid": {"holds": hs, "stops": ss, "takes": ts}, "sec": res["sec"],
            "current": {"hold": cur_key[0], "stop": cur_key[1], "take": cur_key[2],
                        "stats": SW.summarize(table[cur_key]) if cur_key in table else None}}
-    out["choice"] = choose(table, hs, ss, ts, cur_key, years)
+    out["choice"] = choose(table, hs, ss, ts, cur_key, years, res.get("htable"), res.get("periods"))
     da = res.get("dayavg") or {}
     r2 = lambda v: None if v is None else round(v, 2)   # noqa: E731
     out["current"]["day_avg"] = r2(da.get(cur_key))
@@ -283,7 +334,9 @@ def report(r, log=print):
         h, st, tk = c["best"]
         log(f"③ 결론: {c['status']} — 보유 {h}일 · 손절 {_fmt(st)} · 익절 {_fmt(tk)} "
             f"(이웃 평균 점수 {c['obj_best_smooth']}, 지금 설정 점수 {c['obj_cur']})")
-        log(f"   해마다 검증(그 해 이전만 보고 고른 조합 vs 지금 설정): {c['wins']} 이김 · 누적 {c['oos_pick']}% vs {c['oos_cur']}%")
+        pn = c.get("period", "해")
+        log(f"   {pn}마다 검증(그 {pn} 이전만 보고 고른 조합 vs 지금 설정): {c['wins']} 이김(동점 {c.get('ties', 0)} 뺌) · "
+            f"누적 {c['oos_pick']}% vs {c['oos_cur']}%" + (f" · 유지 이유: {c['why']}" if c.get("why") else ""))
         for Y, v in c["oos_years"].items():
             p = v["pick"]
             log(f"     {Y}: 고른 조합(보유 {p[0]}일·손절 {_fmt(p[1])}·익절 {_fmt(p[2])}) {v['pick_ret']:+.1f}% vs 지금 {v['cur_ret']:+.1f}%")
@@ -349,9 +402,25 @@ def reco_entry(r, row):
             "best": {"hold": best[0], "stop": best[1], "take": best[2], "cagr": bs.get("cagr"), "mdd": bs.get("mdd"),
                      "n_year": bs.get("n_year"), "day_avg": c.get("best_day_avg")},
             "wins": c.get("wins"), "oos_pick": c.get("oos_pick"), "oos_cur": c.get("oos_cur"),
+            "period": c.get("period") or "해", "n_wins": c.get("n_wins"), "n_tests": c.get("n_tests"),
             "best_hold_plain": None if not bp else {"hold": bp["key"][0], "cagr": bp["stats"].get("cagr"),
                                                      "mdd": bp["stats"].get("mdd")},
             "years": r.get("years"), "made": datetime.now().strftime("%Y-%m-%d %H:%M")}
+
+
+def method_check(strategies):
+    """[§175] 전 전략 합계 — '지난 기간 최고 조합을 고르는 방법'이 지금 설정을 이긴 비율(동점 뺌). 50% 근처면 동전 던지기.
+    반기 검증 결과만 센다(해 단위 옛 결과가 섞여 있으면 뺌)."""
+    E = [e for e in (strategies or {}).values() if e.get("period") == PERIOD_NAME and e.get("n_tests")]
+    w = sum(int(e.get("n_wins") or 0) for e in E)
+    t = sum(int(e.get("n_tests") or 0) for e in E)
+    if not t:
+        return None
+    share = w / t
+    se = (0.25 / t) ** 0.5
+    return {"wins": w, "tests": t, "share": round(share * 100, 1), "lo95": round((share - 1.96 * se) * 100, 1),
+            "hi95": round((share + 1.96 * se) * 100, 1), "strategies": len(E),
+            "verdict": "동전 던지기보다 나음" if share - 1.96 * se > 0.5 else "동전 던지기와 구별 안 됨"}
 
 
 def save_reco(entries, path=None):
@@ -366,8 +435,9 @@ def save_reco(entries, path=None):
     st = cur.get("strategies") or {}
     st.update(entries)
     cur.update({"updated": datetime.now().strftime("%Y-%m-%d %H:%M"), "account": ACCT, "from_year": FROM_YEAR,
-                "rule": "보유일×손절×익절, 해마다 칸 시뮬, 이웃 평균 최고 · 해마다 검증 60% 이상 이기면 '권장'",
-                "strategies": st})
+                "rule": (f"보유일×손절×익절, {PERIOD_NAME}별 칸 시뮬로 고르기·검증(이웃 평균 최고) · 권장 = 지금보다 점수↑ · "
+                         f"{PERIOD_NAME}마다 검증 {WIN_SHARE:.0%} 이상(비교 {MIN_TESTS}번↑) · 표본 밖 합계↑ · 연복리 플러스"),
+                "method": method_check(st), "strategies": st})
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -459,7 +529,7 @@ def main():
                 print(f"  [reco] 저장 실패: {e}")
             if args.all:
                 c = results[-1]["choice"]
-                print(f"  → {c.get('status')} {c.get('best')} · 해마다 {c.get('wins', '-')} · "
+                print(f"  → {c.get('status')} {c.get('best')} · {c.get('period', '해')}마다 {c.get('wins', '-')} · "
                       f"지금 연복리 {(results[-1]['current'].get('stats') or {}).get('cagr')}%", flush=True)
         except Exception as e:
             print(f"  [{r['engine']}] 실패: {type(e).__name__}: {str(e)[:150]}")
@@ -473,7 +543,14 @@ def main():
     else:
         ok = [x for x in results if "error" not in x]
         n_reco = sum(1 for x in ok if (x.get("choice") or {}).get("status") == "권장")
-        msg = (f"🧭 [전 전략 보유일·손절·익절 추천] {len(ok)}/{len(results)}개 갱신 · 바꿀 근거('권장') {n_reco}개 · "
+        mc = None
+        try:
+            with open(RECO_PATH, encoding="utf-8") as f:
+                mc = json.load(f).get("method")
+        except Exception:
+            pass
+        mtxt = (f" · 방법 자체 승률 {mc['share']}% (95% {mc['lo95']}~{mc['hi95']}%, {mc['verdict']})" if mc else "")
+        msg = (f"🧭 [전 전략 보유일·손절·익절 추천] {len(ok)}/{len(results)}개 갱신 · 바꿀 근거('권장') {n_reco}개{mtxt} · "
                f"{(time.time() - t0) / 60:.0f}분 — 본계좌 설정에서 전략을 고르면 보입니다")
         print("\n" + msg)
         try:
