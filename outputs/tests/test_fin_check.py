@@ -125,3 +125,13 @@ def test_robust_split_size_years():
     r = FC.robust(m, "★부실묶음")
     assert r["차이_앞(~2022)"] < -1.5 and r["차이_뒤(2023~)"] < -1.5 and r["차이_시총구간안"] < -1.5
     assert r["나빴던해"] == "8/8"
+
+
+def test_dart_account_names_with_loss_suffix(tmp_path):
+    """[§182] 실제 DART 주요계정 이름 '당기순이익(손실)'·'영업이익(손실)'도 읽는다 — 종전엔 순이익이 전부 비었다."""
+    rows = _row(2023, "11011", "20240320", op=-5, ni=-6)
+    for r in rows:
+        r["account_nm"] = {"당기순이익": "당기순이익(손실)", "영업이익": "영업이익(손실)"}.get(r["account_nm"], r["account_nm"])
+    pd.DataFrame(rows).to_csv(tmp_path / "2023_11011.csv", index=False, encoding="utf-8-sig")
+    w = FC.load_fin(str(tmp_path))
+    assert w.iloc[0]["ni"] == -6 and w.iloc[0]["op"] == -5
