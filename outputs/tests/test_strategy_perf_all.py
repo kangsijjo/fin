@@ -173,3 +173,27 @@ def test_perf_all_replay_ensemble_column(dash, tmp_path):
     r = dash.get_strategy_perf_all()
     assert {x["engine"]: x for x in r["rows"]}["gc_for3d"]["cells"]["replay_ens"]["avg_pct"] == 3.0
     assert [p["key"] for p in r["places"]][-1] == "replay_ens"
+
+
+def test_trades_carry_strength_score(dash, monkeypatch, tmp_path):
+    """[§193] 펼침 표 '강도 점수' — 계좌는 score_ic, 강도·공시 가상은 score, AI 가상은 strength + AI 확률(ai_score), 재현은 '점수'."""
+    _replay(dash, tmp_path)
+    kiwoom = {"trades": [{"strategy": "gc_for3d", "qty": 10, "buy_price": 1000, "sell_price": 1100, "buy_date": "20261001",
+                          "sell_date": "20261010", "open": False, "score_ic": 6.123},
+                         {"strategy": "gc_for3d", "qty": 10, "buy_price": 1000, "sell_price": "", "buy_date": "20261201",
+                          "sell_date": "", "open": True, "score_ic": None}], "positions": []}
+    monkeypatch.setattr(dash, "get_kiwoom_mock", lambda *a, **k: kiwoom if not k.get("acct") else {"trades": [], "positions": []})
+    monkeypatch.setattr(dash, "get_ai_paper", lambda: {"start": "20260630", "updated": "x", "portfolios": {
+        "ai": {"trades": [{"strategy": "gc_for3d", "entry_date": "20261020", "net_pct": 5.0, "pnl": 1, "score": 0.6312, "strength": 5.4}],
+               "positions": [{"strategy": "gc_for3d", "entry_date": "20261104", "pnl_pct": 3.0, "score": 0.55}]},
+        "strength": {"trades": [{"strategy": "gc_for3d", "entry_date": "20261021", "net_pct": 1.0, "pnl": 1, "score": 7.1}],
+                     "positions": []}}})
+    T = dash.get_strategy_perf_all(trades_for="gc_for3d")["trades"]
+    by = {(t["place"], t["buy_date"]): t for t in T}
+    assert by[("kiwoom", "20261001")]["score"] == 6.12 and by[("kiwoom", "20261201")]["score"] is None
+    assert by[("ai", "20261020")]["score"] == 5.4 and by[("ai", "20261020")]["ai_score"] == 0.63
+    assert by[("ai", "20261104")]["score"] is None and by[("ai", "20261104")]["ai_score"] == 0.55, "옛 결과: 강도 없음 · AI 확률만"
+    assert by[("strength", "20261021")]["score"] == 7.1 and "ai_score" not in by[("strength", "20261021")]
+    assert by[("replay_v2", "20260801")]["score"] is None
+    src = open(os.path.join(HERE, "integrated_dashboard_server.py"), encoding="utf-8").read()
+    assert ">강도 점수</th>" in src and "t.ai_score!=null" in src

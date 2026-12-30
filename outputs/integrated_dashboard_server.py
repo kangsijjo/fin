@@ -4330,6 +4330,23 @@ def _perf_out(c):
             "open_n": c["open_n"], "open_avg_pct": round(c["open_sum"] / k, 2) if k else None}
 
 
+def _num_or_none(v):
+    try:
+        x = float(v)
+        return round(x, 2) if x == x else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _paper_scores(pl, t):
+    """[§193] 가상매매 한 줄 → 펼침 표 점수. 강도·공시 가상은 score 가 곧 강도, AI 가상은 strength(강도) + ai_score(AI 확률).
+    옛 결과(strength 없음)의 AI 가상은 강도 칸이 비고 AI 확률만."""
+    st = _num_or_none(t.get("strength"))
+    if pl == "ai":
+        return {"score": st, "ai_score": _num_or_none(t.get("score"))}
+    return {"score": st if st is not None else _num_or_none(t.get("score"))}
+
+
 def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
     """[§98] 전략 × 매매처 성과 — 진입일이 [date_from, date_to] 인 매매만(빈칸 = 전체).
     [2026-12-07] 재현 2칸(universe_replay_latest.json — 3계좌 합, 가정 매매라 '합계'엔 안 넣음) ·
@@ -4370,7 +4387,7 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
             item(pl, t.get("strategy"), code=t.get("code", ""), name=t.get("name", ""), buy_date=t.get("buy_date"),
                  buy_price=t.get("buy_price"), qty=t.get("qty"), sell_date=t.get("sell_date"),
                  sell_price=t.get("sell_price"), pct=round(r["pct"], 2), pnl=int(r["net"]),
-                 status=t.get("reason") or "청산")
+                 status=t.get("reason") or "청산", score=_num_or_none(t.get("score_ic")))   # [§193] 매수 판정 점수
         if want:                                 # 보유 중인 로트(주문 로그) — 평가 %는 잔고에서
             pp = {str(p.get("code", "")).zfill(6): p.get("pnl_pct") for p in data.get("positions") or [] if p.get("code")}
             for t in data.get("trades") or []:
@@ -4379,7 +4396,7 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
                 item(pl, t.get("strategy"), code=t.get("code", ""), name=t.get("name", ""),
                      buy_date=t.get("buy_date"), buy_price=t.get("buy_price"), qty=t.get("qty"),
                      sell_date="", sell_price="", pct=pp.get(str(t.get("code", "")).zfill(6)), pnl="",
-                     status="보유중")
+                     status="보유중", score=_num_or_none(t.get("score_ic")))
         for p in data.get("positions") or []:
             if bot_only and not p.get("bot"):
                 continue
@@ -4433,7 +4450,7 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
             item(pl, t.get("strategy"), code=t.get("code", ""), name=t.get("name", ""), buy_date=t.get("entry_date"),
                  buy_price=t.get("entry_px"), qty=t.get("qty", ""), sell_date=t.get("exit_date"),
                  sell_price=t.get("exit_px"), pct=round(v, 2), pnl=int(float(t.get("pnl") or 0)),
-                 status=t.get("reason") or "청산")
+                 status=t.get("reason") or "청산", **_paper_scores(pl, t))
         for p in P.get("positions") or []:
             if (lo or hi) and not inr(p.get("entry_date")):
                 continue
@@ -4443,7 +4460,7 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
                 c["open_sum"] += float(p["pnl_pct"]); c["open_k"] += 1
             item(pl, p.get("strategy"), code=p.get("code", ""), name=p.get("name", ""), buy_date=p.get("entry_date"),
                  buy_price=p.get("entry_px", ""), qty=p.get("qty", ""), sell_date="", sell_price="",
-                 pct=p.get("pnl_pct"), pnl="", status="보유중")
+                 pct=p.get("pnl_pct"), pnl="", status="보유중", **_paper_scores(pl, p))
     # [2026-12-07] 6/30~ 계좌 규칙 재현(universe_replay) — 3계좌 합, 국내 전체
     rp = None
     try:
@@ -4479,7 +4496,7 @@ def get_strategy_perf_all(date_from="", date_to="", trades_for=""):
              buy_price=t.get("매수가"), qty=t.get("수량"), sell_date=t.get("매도일") or "",
              sell_price=t.get("매도가") if not opened else "", pct=v,
              pnl=int(float(t.get("손익(원)") or 0)), status=("보유중" if opened else t.get("청산사유") or "청산"),
-             account=t.get("계좌", ""),
+             account=t.get("계좌", ""), score=_num_or_none(t.get("점수")),
              selection=t.get("선정") or (rp or {}).get("selection") or "거래대금 순")
     if rp:
         tail = (f" · {rp.get('universe') or '국내 전체'}" + (f" · 계좌마다 최대 {rp['max_hold']}종목" if rp.get("max_hold") else "")
@@ -5197,7 +5214,7 @@ pre.logbox{background:#0b0f19;border:1px solid #1f2937;border-radius:8px;padding
     <table data-nosort><thead><tr><th>언제</th><th>공시(원공시만 · 정정·자회사 제외)</th><th class="r">공시 점수</th><th>하는 일</th><th>근거</th></tr></thead><tbody>
       <tr><td>매수 전<br><span style="color:#64748b;font-size:11px">신호일까지 7일</span></td><td>유상증자 · 결정 철회 · 전환청구권 행사</td><td class="r neg" style="font-weight:700">−1</td><td>사지 않음</td><td style="color:#94a3b8;font-size:12px">본계좌 전략 매매 평균 −0.95~−1.76% · 승률 39~45% (기준 +0.80% · 51%) — 본계좌 §167과 같음</td></tr>
       <tr><td>매수 전</td><td>자사주 취득</td><td class="r pos" style="font-weight:700">+1</td><td>같은 날 신호 중 맨 앞 · 강도 기준 면제(칸은 그대로)</td><td style="color:#94a3b8;font-size:12px">전략 매매 평균 +5.70% · 승률 63%</td></tr>
-      <tr><td>보유 중<br><span style="color:#64748b;font-size:11px">산 다음 날~</span></td><td>전환청구권 행사 · 최대주주 변경 · 결정 철회</td><td class="r neg" style="font-weight:700">−1</td><td>다음 거래일 종가에 매도(만기 전이라도)</td><td style="color:#94a3b8;font-size:12px">공시 없던 매매로 같은 날 판 효과를 빼고도 +1.9 / +2.5 / +3.4%p (§178) — 본계좌 §179와 같음</td></tr>
+      <tr><td>보유 중<br><span style="color:#64748b;font-size:11px">산 다음 날~</span></td><td>전환청구권 행사 · 결정 철회</td><td class="r neg" style="font-weight:700">−1</td><td>다음 거래일 종가에 매도(만기 전이라도)</td><td style="color:#94a3b8;font-size:12px">다음 날 종가 매도, 공시 없던 매매로 같은 날 판 효과를 빼고도 +1.3 / +2.7%p (§178) — 본계좌 §179와 같음 · 최대주주 변경은 종가 매도 기준 미달로 뺌(§181)</td></tr>
       <tr><td>보유 중</td><td>자사주 취득</td><td class="r pos" style="font-weight:700">+1</td><td>만기를 10거래일 늦춤(한 번)</td><td style="color:#94a3b8;font-size:12px">+1.2%p지만 중앙값 ≈0 — 약한 근거라 <b>여기(가상)에서만</b> 시험 · 본계좌는 기록만</td></tr>
     </tbody></table>
     <div style="color:#64748b;font-size:12px;margin-top:8px;line-height:1.6">왜 '강도 + n점'이 아니라 규칙인가: 공시를 강도 v2 에 더해 해마다 그 이전 해로만 학습해 봤더니 59개 전략 중 17개만 나아졌다(우연 기대 ≈ 20개 · 상위 30% 차이 −0.006%p). 공시가 있는 매매가 1~3%뿐이라 점수 순위를 거의 못 움직인다. 효과가 큰 드문 사건은 '빼기·먼저 사기·팔기·더 들기' 규칙일 때 제 효과가 난다 (§178).</div>
@@ -5812,11 +5829,12 @@ async function _sdShow(td){
   const D=v=>v?String(v).replace(/^(\\d{4})(\\d{2})(\\d{2}).*$/,'$1-$2-$3'):'';
   const N=v=>(v===''||v==null||isNaN(Number(v)))?'-':Number(v).toLocaleString();
   const C=v=>(v===''||v==null||isNaN(Number(v)))?'#9ca3af':(Number(v)>=0?'#10b981':'#f87171');
-  const multi=new Set(list.map(t=>t.place)).size>1, hasScore=list.some(t=>t.score!=null&&t.score!=='');
+  const multi=new Set(list.map(t=>t.place)).size>1, hasScore=list.some(t=>(t.score!=null&&t.score!=='')||t.ai_score!=null);   // [§193]
+  const SC=t=>(t.score==null||t.score===''?'-':Number(t.score).toFixed(2))+(t.ai_score!=null?` <span style="color:#a78bfa;font-size:11px">AI ${Number(t.ai_score).toFixed(2)}</span>`:'');
   const closed=list.filter(t=>t.pct!=null&&t.pct!==''&&t.status!=='보유중'&&t.status!=='보유중(평가)');
   const win=closed.length?Math.round(closed.filter(t=>Number(t.pct)>0).length/closed.length*100):null;
   const body=list.map(t=>`<tr>${multi?`<td style="white-space:nowrap">${_sdEsc((_chpPlaces||{})[t.place]||_SD_PLACE[t.place]||t.place)}${t.account?' <span style="color:#64748b">'+_sdEsc(t.account)+'</span>':''}</td>`:''}
-    <td>${_sdEsc(t.name||'')} <span style="color:#64748b">${_sdEsc(t.code||'')}</span></td>${hasScore?`<td class="r">${t.score==null||t.score===''?'-':Number(t.score).toFixed(2)}</td>`:''}
+    <td>${_sdEsc(t.name||'')} <span style="color:#64748b">${_sdEsc(t.code||'')}</span></td>${hasScore?`<td class="r" data-v="${t.score==null?'':t.score}">${SC(t)}</td>`:''}
     <td class="r">${D(t.buy_date)}</td><td class="r">${N(t.buy_price)}</td><td class="r">${N(t.qty)}</td>
     <td class="r">${D(t.sell_date)||'-'}</td><td class="r">${t.sell_price===''||t.sell_price==null?'-':N(t.sell_price)}</td>
     <td class="r" style="color:${C(t.pct)};font-weight:600" data-v="${t.pct==null?'':t.pct}">${t.pct==null||t.pct===''?'-':((Number(t.pct)>=0?'+':'')+Number(t.pct).toFixed(2)+'%')}</td>
@@ -5828,7 +5846,7 @@ async function _sdShow(td){
       ${closed.length?`<span style="color:#94a3b8">· 청산 ${closed.length}건 승률 ${win}%</span>`:''}
       <span style="color:#64748b">최근 진입 먼저 · 수익률은 매매비용 뺀 값 · 머리글 클릭 = 정렬</span>
       <button class="runbtn" style="padding:0 6px;margin-left:auto" onclick="sdClose(this)">접기</button></div>
-    <div style="max-height:360px;overflow:auto"><table style="font-size:12px;width:100%"><thead><tr>${multi?'<th>매매처</th>':''}<th>종목</th>${hasScore?'<th class="r">점수</th>':''}<th class="r">매수일</th><th class="r">매수가</th><th class="r">수량</th>
+    <div style="max-height:360px;overflow:auto"><table style="font-size:12px;width:100%"><thead><tr>${multi?'<th>매매처</th>':''}<th>종목</th>${hasScore?'<th class="r" title="매수 때 강도 점수(계좌는 매수 판정에 쓴 점수 · AI 가상은 보라색 = AI 확률, 정렬은 강도 기준)">강도 점수</th>':''}<th class="r">매수일</th><th class="r">매수가</th><th class="r">수량</th>
       <th class="r">매도일</th><th class="r">매도가</th><th class="r">수익률</th><th class="r">손익(원)</th><th>상태·사유</th></tr></thead>
       <tbody>${body||`<tr><td colspan="${nc}" style="color:#9ca3af;text-align:center">매매 없음</td></tr>`}</tbody></table></div></td>`;
 }

@@ -139,14 +139,27 @@ def _port_cfg(history, port, d):
     return dict(e["portfolios"][port], _effective=e.get("effective", "")), None
 
 
-def _disc_tag(g, disc, d, disc_log):
-    """[§180] 그날 신호에 매수 전 공시 점수(_disc −1/0/+1, _dcats)를 붙이고 −1 은 기록."""
+def _disc_tag(g, disc, d, disc_log, allowed=None):
+    """[§180] 그날 신호에 매수 전 공시 점수(_disc −1/0/+1, _dcats)를 붙이고 −1 은 기록.
+    [§181] 기록은 그날 설정에 든 전략 신호만(allowed) — 안 쓰는 전략 신호까지 '안 삼'으로 세지 않게."""
     sc = [disc.buy(c, d) for c in g["code"]]
     g = g.assign(_disc=[x[0] for x in sc], _dcats=["·".join(x[1]) for x in sc])
-    for _, r in g[g["_disc"] < 0].iterrows():
+    bad = g[g["_disc"] < 0]
+    if allowed is not None:
+        bad = bad[bad["strategy"].isin(allowed)]
+    for _, r in bad.iterrows():
         disc_log.append({"date": d, "code": r["code"], "name": str(r.get("name", "")), "strategy": str(r.get("strategy", "")),
                          "action": "안 삼(감점)", "cats": r["_dcats"]})
     return g
+
+
+def _strength_of(r):
+    """[§193] 신호 줄의 강도 점수(score_ic, 매수 판정에 쓴 값) — 없으면 None."""
+    try:
+        v = r.get("score_ic")
+        return round(float(v), 2) if v is not None and pd.notna(v) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, port=None, legacy_timeline=None,
@@ -176,7 +189,7 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
         trades.append({"code": code, "name": p["name"], "strategy": p["strategy"],
                        "entry_date": p["entry_date"], "exit_date": d,
                        "net_pct": round(net, 2), "pnl": int(proceeds - p["invest"]),
-                       "score": p["score"], "reason": why,
+                       "score": p["score"], "strength": p.get("strength"), "reason": why,
                        **({"disc": p.get("disc", 0)} if disc is not None else {})})
         del positions[code]
 
@@ -213,7 +226,7 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
                         trades.append({"code": code, "name": p["name"], "strategy": p["strategy"],
                                        "entry_date": p["entry_date"], "exit_date": d,
                                        "net_pct": round(net, 2), "pnl": int(proceeds - p["invest"]),
-                                       "score": p["score"], "reason": why,
+                                       "score": p["score"], "strength": p.get("strength"), "reason": why,
                                        **({"disc": p.get("disc", 0)} if disc is not None else {})})
                         del positions[code]
                         continue
@@ -242,7 +255,7 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
             trades.append({"code": code, "name": p["name"], "strategy": p["strategy"],
                            "entry_date": p["entry_date"], "exit_date": exit_d,
                            "net_pct": round(net, 2), "pnl": int(proceeds - p["invest"]),
-                           "score": p["score"], "reason": "만기" + (" (연장 뒤)" if p.get("ext") else ""),
+                           "score": p["score"], "strength": p.get("strength"), "reason": "만기" + (" (연장 뒤)" if p.get("ext") else ""),
                            **({"disc": p.get("disc", 0)} if disc is not None else {})})
             del positions[code]
 
@@ -250,7 +263,11 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
         g = by_date.get(d)
         pc, legacy_e = _port_cfg(history, port, d)
         if g is not None and disc is not None:
-            g = _disc_tag(g, disc, d, disc_log)
+            _allow = None
+            if pc is not None:
+                import live_config as _LCm
+                _allow = {_LCm.live_name(x["engine"]) for x in pc["strategies"]}
+            g = _disc_tag(g, disc, d, disc_log, _allow)
         if g is not None and pc is not None:
             cash_box = [cash]
             _enter_configured(g, pc, port, d, cal_all, positions, cash_box, disc_log if disc is not None else None)
@@ -302,6 +319,7 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
                     "entry_date": d, "entry_px": ep, "invest": invest,
                     "exit_idx": ei + int(r["holding_days"]) - 1,
                     "score": round(_sc, 4) if _sc is not None else None,
+                    "strength": _strength_of(r),          # [§193] 대시보드 펼침 표 '강도 점수'(AI 가상도)
                 }
                 if "_disc" in r and disc is not None:
                     positions[code]["disc"] = int(r["_disc"])
@@ -323,7 +341,7 @@ def simulate(sig, cal_all, cal, closes, rank_col, min_score=None, history=None, 
         x = _px(closes, last_d, code)
         pnl_pct = round((x / p["entry_px"] - 1) * 100, 2) if x else 0.0
         pos_out.append({"code": code, "name": p["name"], "strategy": p["strategy"],
-                        "entry_date": p["entry_date"], "score": p["score"],
+                        "entry_date": p["entry_date"], "score": p["score"], "strength": p.get("strength"),
                         "pnl_pct": pnl_pct,
                         **({"disc": p.get("disc", 0), "ext": p.get("ext")} if disc is not None else {})})
     cur_eq = equity[-1]["equity"] if equity else CAPITAL0
@@ -440,6 +458,7 @@ def _enter_configured(g, pc, port, d, cal_all, positions, cash_box, disc_log=Non
                            "entry_px": float(r["entry_price_close"]), "invest": invest,
                            "exit_idx": ei + int(row["holding"]) - 1,
                            "score": round(_sc, 4) if _sc is not None else None,
+                           "strength": round(_sc, 2) if _sc is not None else None,
                            "stop": row.get("stop"), "take": row.get("take")}
         if disc_log is not None and "_disc" in r:
             positions[code]["disc"] = int(r["_disc"])
