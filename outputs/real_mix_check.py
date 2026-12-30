@@ -36,6 +36,7 @@ OUT_DIR = os.path.join(HERE, "db", "real_mix")
 MIN_BETTER_YEARS = 4
 
 
+PLACEBO_N = 30          # [§186] 같은 수를 무작위로 뺀 계좌를 몇 번 — 풀 계좌가 몇 건 차이에 얼마나 흔들리는지(기준선)
 FIN_FILTERS = {"재무 없음 거르기": ("재무없음",), "자본잠식(부분) 거르기": ("자본잠식(부분)",),
                "재무 없음·자본잠식 거르기": ("재무없음", "자본잠식(부분)")}
 
@@ -74,7 +75,7 @@ def judge(base, drop):
     return ("빼기 검토" if ok else "유지"), f"{better}/{len(ys)}"
 
 
-def run(rows=None, slots=None, data=None, grids=None, log=print, fin=None):
+def run(rows=None, slots=None, data=None, grids=None, log=print, fin=None, placebo_n=PLACEBO_N):
     import combo_exit_sweep as CX
     t0 = time.time()
     if rows is None:
@@ -116,6 +117,22 @@ def run(rows=None, slots=None, data=None, grids=None, log=print, fin=None):
             res[k] = CX._stats(run_variant(CX, data, grids, rows, slots, names, _mask))
             res[k]["n_dropped"] = int(bad.sum())
             log(f"  {k:28s} 연복리 {res[k]['cagr']:+.1f}% · 해 평균 MDD {res[k]['mdd']:+.1f}% · 뺀 후보 {int(bad.sum()):,}/{len(bad):,}")
+            if placebo_n:          # [§186] 같은 수를 무작위로 뺀 계좌 — 이 거르기가 '아무거나 그만큼 뺀 것'보다 나은가
+                rng = np.random.default_rng(185)
+                keys_all = [(str(c), int(e)) for c, e in zip(allf[2], allf[0])]
+                cg = []
+                for _ in range(int(placebo_n)):
+                    pick = rng.choice(len(keys_all), size=int(bad.sum()), replace=False)
+                    rk = {keys_all[i] for i in pick}
+                    cg.append(CX._stats(run_variant(CX, data, grids, rows, slots, names,
+                                                    lambda codes, entries, rk=rk: np.array(
+                                                        [(str(c), int(e)) in rk for c, e in zip(codes, entries)], bool)))["cagr"])
+                cg = np.array(cg, float)
+                res[k]["placebo"] = {"n": len(cg), "mean": round(float(cg.mean()), 1), "p10": round(float(np.percentile(cg, 10)), 1),
+                                     "p90": round(float(np.percentile(cg, 90)), 1),
+                                     "rank_pct": round(float((cg < res[k]["cagr"]).mean() * 100), 0)}
+                log(f"    무작위로 같은 수 빼기 {len(cg)}번: 연복리 평균 {cg.mean():+.1f}% (10~90% {np.percentile(cg, 10):+.1f}~"
+                    f"{np.percentile(cg, 90):+.1f}%) · 이 거르기는 무작위의 {res[k]['placebo']['rank_pct']:.0f}% 위")
     except Exception as e:
         log(f"[warn] 재무 거르기 계산 실패(나머지는 그대로): {type(e).__name__}: {e}")
     base = res["지금(전부)"]
@@ -130,7 +147,7 @@ def run(rows=None, slots=None, data=None, grids=None, log=print, fin=None):
             v, b = judge(base, res[k])
             fin_v[nm] = {"verdict": "거르기 적용" if v == "빼기 검토" else "적용 안 함", "better_years": b,
                          "cagr": res[k]["cagr"], "cagr_base": base["cagr"], "mdd": res[k]["mdd"], "mdd_base": base["mdd"],
-                         "n_dropped": res[k].get("n_dropped")}
+                         "n_dropped": res[k].get("n_dropped"), "placebo": res[k].get("placebo")}
     out = {"made": datetime.now().strftime("%Y-%m-%d %H:%M"), "slots": slots, "from_year": CX.FROM_YEAR, "fin_verdicts": fin_v,
            "rows": [{k: r.get(k) for k in ("engine", "slots", "kind", "th", "hold", "stop", "take")} for r in rows],
            "variants": res, "verdicts": verdicts, "min": round((time.time() - t0) / 60, 1)}
@@ -154,6 +171,10 @@ def report(out):
         for n, v in out["fin_verdicts"].items():
             L.append(f"- **{n}**: {v['verdict']} — 연복리 {v['cagr_base']:+.1f}% → {v['cagr']:+.1f}% · MDD {v['mdd_base']:+.1f}% → "
                      f"{v['mdd']:+.1f}% · 거르는 쪽이 나은 해 {v['better_years']} · 뺀 후보 {v.get('n_dropped')}건")
+            pl = v.get("placebo")
+            if pl:
+                L.append(f"  - [§186] 같은 수를 무작위로 뺀 계좌 {pl['n']}번: 연복리 평균 {pl['mean']:+.1f}% (10~90% {pl['p10']:+.1f}~{pl['p90']:+.1f}%)"
+                         f" — 이 거르기는 무작위의 {pl['rank_pct']:.0f}% 위(50%↑면 '아무거나 뺀 것'보다 나음)")
     return "\n".join(L)
 
 

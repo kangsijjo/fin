@@ -53,13 +53,15 @@ def test_run_variants_with_fake_strategies(monkeypatch):
         c = np.array([str(x) for x in codes])
         return {"재무없음": c == "000001", "자본잠식(부분)": c == "000002"}
     monkeypatch.setattr(RM, "fin_flags", fake_flags)
-    out = RM.run(rows=rows, slots=3, log=lambda *a: None)
+    out = RM.run(rows=rows, slots=3, log=lambda *a: None, placebo_n=5)
     V = out["variants"]
     assert {"지금(전부)", "fa 빼기", "fb 빼기", "fc 빼기", "fa 만(3칸)", "fb 만(3칸)", "fc 만(3칸)"} <= set(V)
     assert set(out["fin_verdicts"]) == set(RM.FIN_FILTERS)
     nd = {k: out["fin_verdicts"][k]["n_dropped"] for k in RM.FIN_FILTERS}
     assert nd["재무 없음·자본잠식 거르기"] == nd["재무 없음 거르기"] + nd["자본잠식(부분) 거르기"] > 0
     assert V["지금 + 재무 없음 거르기"]["years"] != V["지금(전부)"]["years"], "뺀 매매만큼 계좌가 달라짐"
+    pl = out["fin_verdicts"]["재무 없음 거르기"]["placebo"]
+    assert pl["n"] == 5 and pl["p10"] <= pl["mean"] <= pl["p90"] and 0 <= pl["rank_pct"] <= 100
     assert all(v["years"] for v in V.values())
     assert set(out["verdicts"]) == {"fa", "fb", "fc"} and all(v["verdict"] in ("유지", "빼기 검토") for v in out["verdicts"].values())
     md = RM.report(out)
