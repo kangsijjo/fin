@@ -49,10 +49,29 @@ def test_run_variants_with_fake_strategies(monkeypatch):
                         (lambda trs: np.array([float(int(t.code) % 7) for t in trs])))
     rows = [{"engine": n, "live": n, "th": None, "kind": "v2", "hold": 10, "stop": None, "take": None, "slots": 1}
             for n in ("fa", "fb", "fc")]
+    def fake_flags(codes, dates, fin=None):          # [§185] 종목 000001 은 재무 없음, 000002 는 자본잠식
+        c = np.array([str(x) for x in codes])
+        return {"재무없음": c == "000001", "자본잠식(부분)": c == "000002"}
+    monkeypatch.setattr(RM, "fin_flags", fake_flags)
     out = RM.run(rows=rows, slots=3, log=lambda *a: None)
     V = out["variants"]
-    assert set(V) == {"지금(전부)", "fa 빼기", "fb 빼기", "fc 빼기", "fa 만(3칸)", "fb 만(3칸)", "fc 만(3칸)"}
+    assert {"지금(전부)", "fa 빼기", "fb 빼기", "fc 빼기", "fa 만(3칸)", "fb 만(3칸)", "fc 만(3칸)"} <= set(V)
+    assert set(out["fin_verdicts"]) == set(RM.FIN_FILTERS)
+    nd = {k: out["fin_verdicts"][k]["n_dropped"] for k in RM.FIN_FILTERS}
+    assert nd["재무 없음·자본잠식 거르기"] == nd["재무 없음 거르기"] + nd["자본잠식(부분) 거르기"] > 0
+    assert V["지금 + 재무 없음 거르기"]["years"] != V["지금(전부)"]["years"], "뺀 매매만큼 계좌가 달라짐"
     assert all(v["years"] for v in V.values())
     assert set(out["verdicts"]) == {"fa", "fb", "fc"} and all(v["verdict"] in ("유지", "빼기 검토") for v in out["verdicts"].values())
     md = RM.report(out)
-    assert "| 지금(전부) |" in md and "판정(미리 정함)" in md
+    assert "| 지금(전부) |" in md and "판정(미리 정함)" in md and "[§185] 재무 거르기" in md
+
+
+def test_fin_flags_point_in_time(tmp_path):
+    """[§185] 진입일까지 접수된 보고서로 — 접수 전엔 재무 없음, 부분잠식 보고서 접수 뒤엔 자본잠식."""
+    import fin_trade_check as FT
+    from test_fin_check import _fin
+    _fin(str(tmp_path))
+    fin = FT.load_fin(str(tmp_path))
+    fl = RM.fin_flags(["000001", "000001", "000001", "000009"], [20230101, 20240401, 20240601, 20240601], fin)
+    assert list(fl["재무없음"]) == [True, False, False, True]
+    assert list(fl["자본잠식(부분)"]) == [False, False, True, False]

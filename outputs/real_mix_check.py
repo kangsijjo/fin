@@ -12,6 +12,9 @@ real_mix_check.py — [§183] 본계좌 전략 구성 점검: 각 전략이 합�
   하루 점수 상위부터, 해마다 새로 시작). 전략별 칸 제한(3/1/1)은 풀 방식이라 따로 안 건다(종전 합친 계좌 탐색과 같음).
 판정(미리 정함, 2026-12-29): '빼면' 연복리가 오르고 · 6해 중 4해 이상에서 빼는 쪽이 낫고 · 해 평균 MDD 가 나빠지지 않으면
   → '빼기 검토'. 그 밖은 '유지'. 단 6개 해 비교라 우연이 섞일 수 있어 바로 바꾸지 않고 성적표(§177)로 지켜본다.
+[§185] 재무 거르기(지금 전부 + 재무 없음 / 자본잠식(부분) / 둘 다 안 삼): 같은 풀 계좌에서 그 매매를 빼고(빈 칸은 다른 신호가 채움) 비교.
+  재무 = 진입일까지 접수된 가장 최근 보고서(fin_trade_check 와 같은 시점 규칙 · 15개월 넘게 묵으면 '재무 없음').
+  판정(미리 정함, 2026-12-30): 거르면 연복리↑ · 6해 중 4해↑ · 해 평균 MDD 안 나빠짐 → '거르기 적용', 그 밖 '적용 안 함'.
 """
 import json
 import os
@@ -33,10 +36,32 @@ OUT_DIR = os.path.join(HERE, "db", "real_mix")
 MIN_BETTER_YEARS = 4
 
 
-def run_variant(CX, data, grids, rows, slots, keep):
-    """keep 전략만 남긴 풀 계좌 → {해: (수익%, MDD%, 매매 수)}."""
+FIN_FILTERS = {"재무 없음 거르기": ("재무없음",), "자본잠식(부분) 거르기": ("자본잠식(부분)",),
+               "재무 없음·자본잠식 거르기": ("재무없음", "자본잠식(부분)")}
+
+
+def fin_flags(codes, dates, fin=None):
+    """[§185] (종목, 진입일) → {플래그: 같은 길이 bool 배열}. 진입일까지 접수된 가장 최근 보고서 기준."""
+    import pandas as pd
+    import fin_trade_check as FT
+    keys = pd.DataFrame({"code": [str(c).zfill(6) for c in codes], "sig_date": [str(int(d)) for d in dates]})
+    u = keys.drop_duplicates().reset_index(drop=True)
+    fin = FT.load_fin() if fin is None else fin
+    m = FT.label(FT.attach(u, FT.point_in_time(fin)))
+    out = {}
+    for f in {x for v in FIN_FILTERS.values() for x in v}:
+        hit = set(map(tuple, m.loc[m["g_" + f], ["code", "sig_date"]].astype(str).to_numpy()))
+        out[f] = np.array([(c, d) in hit for c, d in zip(keys["code"], keys["sig_date"])], bool)
+    return out
+
+
+def run_variant(CX, data, grids, rows, slots, keep, drop_mask_fn=None):
+    """keep 전략만 남긴 풀 계좌 → {해: (수익%, MDD%, 매매 수)}. drop_mask_fn(code, entry) → True 면 그 매매는 안 삼."""
     sub = [r for r in rows if r["engine"] in keep]
     f = CX._fixed_arrays(data, grids, sub, None)
+    if drop_mask_fn is not None and len(f[0]):
+        k = ~drop_mask_fn(f[2], f[0])
+        f = tuple(a[k] for a in f)
     dummy = CX.HoldData([], np.array([]), {}, [None], [None])
     return CX.Pool(f, dummy, slots).run(np.array([], np.int64), np.array([], float))
 
@@ -49,7 +74,7 @@ def judge(base, drop):
     return ("빼기 검토" if ok else "유지"), f"{better}/{len(ys)}"
 
 
-def run(rows=None, slots=None, data=None, grids=None, log=print):
+def run(rows=None, slots=None, data=None, grids=None, log=print, fin=None):
     import combo_exit_sweep as CX
     t0 = time.time()
     if rows is None:
@@ -75,12 +100,38 @@ def run(rows=None, slots=None, data=None, grids=None, log=print):
     for k, keep in V.items():
         res[k] = CX._stats(run_variant(CX, data, grids, rows, slots, keep))
         log(f"  {k:28s} 연복리 {res[k]['cagr']:+.1f}% · 해 평균 MDD {res[k]['mdd']:+.1f}% · 해마다 {res[k]['years']}")
+    try:                       # [§185] 재무 거르기
+        allf = CX._fixed_arrays(data, grids, rows, None)
+        flags = fin_flags(allf[2], allf[0], fin)
+        bad_keys = {}
+        for nm, fl in FIN_FILTERS.items():
+            bad = np.zeros(len(allf[0]), bool)
+            for f in fl:
+                bad |= flags[f]
+            bad_keys[nm] = {(str(c), int(e)) for c, e, b in zip(allf[2], allf[0], bad) if b}
+
+            def _mask(codes, entries, bk=bad_keys[nm]):
+                return np.array([(str(c), int(e)) in bk for c, e in zip(codes, entries)], bool)
+            k = f"지금 + {nm}"
+            res[k] = CX._stats(run_variant(CX, data, grids, rows, slots, names, _mask))
+            res[k]["n_dropped"] = int(bad.sum())
+            log(f"  {k:28s} 연복리 {res[k]['cagr']:+.1f}% · 해 평균 MDD {res[k]['mdd']:+.1f}% · 뺀 후보 {int(bad.sum()):,}/{len(bad):,}")
+    except Exception as e:
+        log(f"[warn] 재무 거르기 계산 실패(나머지는 그대로): {type(e).__name__}: {e}")
     base = res["지금(전부)"]
     verdicts = {}
     for n in names:
         v, b = judge(base, res[f"{n} 빼기"])
         verdicts[n] = {"verdict": v, "better_years": b, "cagr_drop": res[f"{n} 빼기"]["cagr"], "cagr_base": base["cagr"]}
-    out = {"made": datetime.now().strftime("%Y-%m-%d %H:%M"), "slots": slots, "from_year": CX.FROM_YEAR,
+    fin_v = {}
+    for nm in FIN_FILTERS:
+        k = f"지금 + {nm}"
+        if k in res:
+            v, b = judge(base, res[k])
+            fin_v[nm] = {"verdict": "거르기 적용" if v == "빼기 검토" else "적용 안 함", "better_years": b,
+                         "cagr": res[k]["cagr"], "cagr_base": base["cagr"], "mdd": res[k]["mdd"], "mdd_base": base["mdd"],
+                         "n_dropped": res[k].get("n_dropped")}
+    out = {"made": datetime.now().strftime("%Y-%m-%d %H:%M"), "slots": slots, "from_year": CX.FROM_YEAR, "fin_verdicts": fin_v,
            "rows": [{k: r.get(k) for k in ("engine", "slots", "kind", "th", "hold", "stop", "take")} for r in rows],
            "variants": res, "verdicts": verdicts, "min": round((time.time() - t0) / 60, 1)}
     return out
@@ -98,6 +149,11 @@ def report(out):
     L += ["", f"판정(미리 정함): 빼면 연복리↑ · {MIN_BETTER_YEARS}/6해↑ · 해 평균 MDD 안 나빠짐 → '빼기 검토'", ""]
     for n, v in out["verdicts"].items():
         L.append(f"- **{n}**: {v['verdict']} — 빼면 연복리 {v['cagr_base']:+.1f}% → {v['cagr_drop']:+.1f}%, 빼는 쪽이 나은 해 {v['better_years']}")
+    if out.get("fin_verdicts"):
+        L += ["", "## [§185] 재무 거르기 — 판정(미리 정함): 거르면 연복리↑ · 4/6해↑ · 해 평균 MDD 안 나빠짐 → '거르기 적용'", ""]
+        for n, v in out["fin_verdicts"].items():
+            L.append(f"- **{n}**: {v['verdict']} — 연복리 {v['cagr_base']:+.1f}% → {v['cagr']:+.1f}% · MDD {v['mdd_base']:+.1f}% → "
+                     f"{v['mdd']:+.1f}% · 거르는 쪽이 나은 해 {v['better_years']} · 뺀 후보 {v.get('n_dropped')}건")
     return "\n".join(L)
 
 
