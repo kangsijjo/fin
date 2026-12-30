@@ -27,6 +27,16 @@ def _ctx(n=40, seed=0):
     c.ext_exit[6], c.ext_net[6] = c.entry[6] + 9, 4.0
     c.fin_bad = np.zeros(n, bool)
     c.fin_bad[10:12] = True
+    c.score_fin_p = rng.random(n)
+    # 가짜 규칙용 가격: 날짜 i 의 종가 = 100 + i, 진입일 시가 100
+    c._dates = np.array([str(20210101 + i) for i in range(n + 40)])
+    c._Cv = np.tile((100.0 + np.arange(n + 40))[:, None], (1, n))
+    c._cost = lambda d: 0.0
+    c._ext_days = 10
+    c._ie = np.arange(n)
+    c._ix = np.arange(n) + 3
+    c._j = np.arange(n)
+    c._o = np.full(n, 100.0)
     return c
 
 
@@ -61,7 +71,44 @@ def test_compare_paired():
     c = _ctx(80, seed=1)
     r = RL.compare(c, ["none", "disc_buy_skip"], perturb=4)
     assert r["none"]["d0"] == 0 and r["none"]["d_mean"] == 0          # 같은 장부면 차이 0 — 짝짓기 확인
-    assert set(r["disc_buy_skip"]) >= {"base0", "rule0", "d0", "d_mean", "d_pos"}
+    assert set(r["disc_buy_skip"]) >= {"base0", "rule0", "d0", "d_mean", "d_pos", "p_mean", "adj_mean", "adj0"}
+    assert r["none"]["p_mean"] == 0 and r["none"]["adj_mean"] == 0
+    a = r["disc_buy_skip"]
+    assert abs(a["adj_mean"] - (a["d_mean"] - a["p_mean"])) < 0.02
+
+
+def test_fake_arms_same_count():
+    c = _ctx()
+    rng = np.random.default_rng(3)
+    _, _, _, _, _, u = c.arm("disc_buy_skip", rng=rng)
+    assert (~u).sum() == 3
+    _, _, _, _, s, u = c.arm("disc_buy_bonus", rng=rng)
+    assert (s > 999).sum() == 1 and u.all()
+    _, x, _, n, _, _ = c.arm("disc_hold_sell", rng=rng)
+    ch = x != c.exit
+    i = int(np.flatnonzero(ch)[0])
+    k = list(c._dates).index(str(x[i]))
+    assert ch.sum() == 1 and c._ie[i] < k < c._ix[i] and abs(n[i] - k) < 1e-9   # 보유 중 어느 날 종가(100+k) − 시가 100
+    _, x, _, n, _, _ = c.arm("disc_hold_ext", rng=rng)
+    ch = np.flatnonzero(x != c.exit)
+    assert len(ch) == 2 and all(abs(n[i] - (c._Cv[c._ix[i] + 10, i] - 100)) < 1e-9 for i in ch)
+    _, _, _, _, _, u = c.arm("fin_skip", rng=rng)
+    assert (~u).sum() == 2
+    _, _, _, _, s, _ = c.arm("fin_score", rng=rng)
+    assert np.allclose(s, c.score_fin_p)
+
+
+def test_family_and_final_verdict():
+    import pandas as pd
+    assert RL.family("supply_rev_or_ma") == "supply_rev_or" and RL.family("h52w_for3d_mkt") == "h52w_for3d"
+    assert RL.family("star_high_52w_20_filt") == "star_high_52w_20" and RL.family("breakout_5d_h10") == "breakout_5d"
+    g = pd.DataFrame({"strategy": ["a", "a_mkt", "b", "c", "d"], "real": [True, False, False, False, False],
+                      "d_mean": [2.0, 2.0, 2.0, 2.0, 2.0], "p_mean": [1.0, 1.0, 1.0, 1.0, 1.0],
+                      "adj_mean": [1.0, 1.1, 0.9, 1.2, 0.8]})
+    v = RL.final_verdict(g)
+    assert v["verdict"] == "효과 있음" and v["family"]["n"] == 4 and v["real"]["a"]["adj"] == 1.0
+    g["adj_mean"] = [1.0, 1.1, -0.9, 1.2, -0.8]
+    assert RL.final_verdict(g)["verdict"] == "구별 안 됨"
 
 
 def test_verdict():

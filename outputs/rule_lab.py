@@ -22,8 +22,11 @@ rule_lab.py — [§188] 규칙 공용 검증기: 전 전략 × 규칙 × 5년(20
   fin_score      강도 v2 + 재무 지표 6개로 다시 학습한 점수로 고름                                       (§187)
   all            disc_virtual + fin_score
   청산을 바꾸는 규칙은 일봉(매수일 시가 진입 · 종가 청산)으로 다시 계산 — 엔진 수익과 0.5%p 넘게 다른 매매(손절 등)는 바꾸지 않음.
-판정(미리 정함, 2026-12-30): 전략마다 '짝지은 차이 평균'(연복리 %p) → 전략들 평균과 95% 구간(전략 간 t)
-  · 구간 아래 끝 > 0 → '효과 있음' · 위 끝 < 0 → '해로움' · 그 밖 '구별 안 됨'. 본계좌 전략은 따로 표시(전략 하나는 판정 안 함).
+가짜 규칙(§189): 규칙마다 '같은 수의 매매를 무작위로 골라 똑같이 바꾼' 장부 — 거르기는 무작위로 빼기, 앞세우기는 무작위로 앞세우기,
+  보유 중 매도는 무작위 매매를 보유 중 아무 날 다음 종가에, 연장은 무작위 매매를 10거래일, 재무 점수는 재무 지표를 같은 해 안에서 섞어 학습.
+  흔들기마다 새로 뽑음. 순효과 = 규칙 − 가짜. (그만큼 바꾸기만 해도 생기는 효과 — 후보 줄기·오름장 연장 등 — 를 뺌)
+판정(미리 정함, 2026-12-30 §189): 순효과의 전략 간 95% 구간과 묶음(쌍둥이 전략 합침) 간 95% 구간이 모두 0 위 → '효과 있음',
+  모두 0 아래 → '해로움', 그 밖 '구별 안 됨'. 본계좌 전략은 따로 표시(전략 하나는 판정 안 함).
 """
 import argparse
 import json
@@ -101,6 +104,13 @@ class Ctx:
             T = pd.concat([T, F.reset_index(drop=True)], axis=1)
         sc_b = np.full(len(T), np.nan)
         sc_a = np.full(len(T), np.nan)
+        sc_p = np.full(len(T), np.nan)
+        if need_fin_score:                                 # 가짜: 재무 지표를 같은 해 안에서 행끼리 섞음(분포는 같고 정보만 없음)
+            import fin_score_study as FS
+            Tp = T.copy()
+            prng = np.random.default_rng(SEED)
+            for _, idx in T.groupby("year").indices.items():
+                Tp.loc[T.index[idx], FS.FIN_FEATS] = T.loc[T.index[prng.permutation(idx)], FS.FIN_FEATS].to_numpy()
         for Y in sorted(T["year"].unique()):
             if Y < FROM_YEAR:
                 continue
@@ -113,10 +123,14 @@ class Ctx:
                 ma = SM.fit(tr, base + FS.FIN_FEATS)
                 if ma:
                     sc_a[te] = SM.score_frame(T[te], ma)
+                mp = SM.fit(Tp[Tp["year"] < Y], base + FS.FIN_FEATS)
+                if mp:
+                    sc_p[te] = SM.score_frame(Tp[te], mp)
         keep = (T["year"] >= FROM_YEAR).to_numpy()
         T = T[keep].reset_index(drop=True)
         self.score = sc_b[keep]
         self.score_fin = sc_a[keep] if need_fin_score else None
+        self.score_fin_p = sc_p[keep] if need_fin_score else None
         self.code = T["code"].astype(str).str.zfill(6).to_numpy(object)
         self.sig = T["date"].astype(str).to_numpy()
         self.entry = T["entry_date"].astype(int).to_numpy(np.int64)
@@ -135,6 +149,12 @@ class Ctx:
         di = {d: i for i, d in enumerate(dates)}
         col = {c: j for j, c in enumerate(O.columns)}
         Ov, Cv = O.to_numpy(float), C.to_numpy(float)
+        self._dates, self._Cv, self._cost = dates, Cv, cost_fn
+        self._ie = np.full(len(self.code), -1)
+        self._ix = np.full(len(self.code), -1)
+        self._j = np.full(len(self.code), -1)
+        self._o = np.full(len(self.code), np.nan)
+        self._ext_days = DR.EXT_DAYS
         for i in range(len(self.code)):
             j = col.get(self.code[i])
             ie, ix = di.get(str(self.entry[i])), di.get(str(self.exit[i]))
@@ -145,6 +165,7 @@ class Ctx:
                 continue
             if abs((c_out / o_in - 1) * 100 - cost_fn(dates[ix]) - self.net[i]) > PRICE_TOL:
                 continue
+            self._ie[i], self._ix[i], self._j[i], self._o[i] = ie, ix, j, o_in
             hb = R.hold_bad(self.code[i], str(self.entry[i]), dates[ix - 1] if ix > 0 else str(self.entry[i]))
             if hb:
                 k = int(np.searchsorted(dates, hb[0], side="right"))
@@ -164,26 +185,61 @@ class Ctx:
             bad = set(map(tuple, m.loc[m["g_재무없음"] | m["g_자본잠식(부분)"], ["code", "sig_date"]].astype(str).to_numpy()))
             self.fin_bad = np.array([(c, d) in bad for c, d in zip(self.code, self.sig)], bool)
 
-    def arm(self, rule):
-        """규칙 → (진입, 청산, 종목, 수익, 점수, 쓸 행 bool)."""
+    def arm(self, rule, rng=None):
+        """규칙 → (진입, 청산, 종목, 수익, 점수, 쓸 행 bool). rng 를 주면 '가짜 규칙': 같은 수의 매매를 무작위로 골라 똑같이 바꿈."""
         x, n, s = self.exit.copy(), self.net.copy(), self.score.copy()
         use = np.ones(len(self.code), bool)
         parts = {"disc_virtual": ["disc_buy_skip", "disc_buy_bonus", "disc_hold_sell", "disc_hold_ext"],
                  "all": ["disc_buy_skip", "disc_buy_bonus", "disc_hold_sell", "disc_hold_ext", "fin_score"]}.get(rule, [rule])
+        fake = rng is not None
+        N = len(self.code)
+
+        def pick(pool, cnt):
+            pool = np.flatnonzero(pool)
+            return rng.choice(pool, size=min(int(cnt), len(pool)), replace=False) if cnt and len(pool) else np.array([], int)
+
         if "fin_score" in parts and self.score_fin is not None:
-            s = self.score_fin.copy()
+            s = (self.score_fin_p if fake else self.score_fin).copy()
         if "disc_hold_ext" in parts:                        # 연장 먼저, 감점 매도가 있으면 그쪽이 이김
-            ch = self.ext_exit != self.exit
-            x[ch], n[ch] = self.ext_exit[ch], self.ext_net[ch]
+            if fake:
+                L, E = len(self._dates), self._ext_days
+                ok = (self._ix >= 0) & (self._ix + E < L)
+                for i in pick(ok, (self.ext_exit != self.exit).sum()):
+                    k, j = self._ix[i] + E, self._j[i]
+                    if self._Cv[k, j] > 0:
+                        x[i] = int(self._dates[k])
+                        n[i] = (self._Cv[k, j] / self._o[i] - 1) * 100 - self._cost(self._dates[k])
+            else:
+                ch = self.ext_exit != self.exit
+                x[ch], n[ch] = self.ext_exit[ch], self.ext_net[ch]
         if "disc_hold_sell" in parts:
-            ch = self.sell_exit != self.exit
-            x[ch], n[ch] = self.sell_exit[ch], self.sell_net[ch]
+            if fake:                                        # 보유 중 아무 날 → 그다음 거래일 종가 매도
+                ok = (self._ie >= 0) & (self._ix - self._ie >= 2)
+                for i in pick(ok, (self.sell_exit != self.exit).sum()):
+                    k, j = int(rng.integers(self._ie[i] + 1, self._ix[i])), self._j[i]
+                    if self._Cv[k, j] > 0:
+                        x[i] = int(self._dates[k])
+                        n[i] = (self._Cv[k, j] / self._o[i] - 1) * 100 - self._cost(self._dates[k])
+            else:
+                ch = self.sell_exit != self.exit
+                x[ch], n[ch] = self.sell_exit[ch], self.sell_net[ch]
         if "disc_buy_skip" in parts:
-            use &= self.buy_disc >= 0
+            if fake:
+                use[pick(np.ones(N, bool), (self.buy_disc < 0).sum())] = False
+            else:
+                use &= self.buy_disc >= 0
         if "disc_buy_bonus" in parts:
-            s = np.where(self.buy_disc > 0, np.nan_to_num(s, nan=0.0) + 1000.0, s)
+            bon = np.zeros(N, bool)
+            if fake:
+                bon[pick(use, (self.buy_disc > 0).sum())] = True
+            else:
+                bon = self.buy_disc > 0
+            s = np.where(bon, np.nan_to_num(s, nan=0.0) + 1000.0, s)
         if "fin_skip" in parts:
-            use &= ~self.fin_bad
+            if fake:
+                use[pick(use, self.fin_bad.sum())] = False
+            else:
+                use &= ~self.fin_bad
         return self.entry, x, self.code, n, s, use
 
     def counts(self):
@@ -193,30 +249,67 @@ class Ctx:
 
 
 def compare(ctx, rules, perturb, drop=DROP, seed=SEED):
-    """→ {규칙: {'d0': 흔들기 없는 차이, 'diffs': [짝지은 차이...], 'base0', 'rule0'}}."""
+    """→ {규칙: base0·rule0·d0·d_mean(규칙−지금) · p0·p_mean(가짜−지금) · adj0·adj_mean(규칙−가짜)}.
+    흔들기 k 마다 같은 후보 빼기를 지금·규칙·가짜 셋에 똑같이, 가짜의 무작위 선택은 k 마다 새로."""
     rng = np.random.default_rng(seed)
     uk = np.unique(ctx.keys)
     masks = [np.ones(len(ctx.keys), bool)]
     for _ in range(int(perturb)):
         dropk = set(rng.choice(uk, size=int(round(len(uk) * drop)), replace=False).tolist())
         masks.append(np.array([k not in dropk for k in ctx.keys], bool))
+
+    def run_arm(arm, m):
+        e, x, c, n, s, u = arm
+        k = m & u
+        return cagr(account(e[k], x[k], c[k], n[k], s[k]))
+
+    base_c = np.array([run_arm(ctx.arm("none"), m) for m in masks])
     out = {}
-    base_c = []
-    e0, x0, c0, n0, s0, u0 = ctx.arm("none")
-    for m in masks:
-        k = m & u0
-        base_c.append(cagr(account(e0[k], x0[k], c0[k], n0[k], s0[k])))
-    for r in rules:
-        e, x, c, n, s, u = ctx.arm(r)
-        rc = []
-        for m in masks:
-            k = m & u
-            rc.append(cagr(account(e[k], x[k], c[k], n[k], s[k])))
-        d = np.array(rc) - np.array(base_c)
+    for ri, r in enumerate(rules):
+        a = ctx.arm(r)
+        rc = np.array([run_arm(a, m) for m in masks])
+        pc = np.array([run_arm(ctx.arm(r, rng=np.random.default_rng([seed, ri, k])), m) for k, m in enumerate(masks)])
+        d, p = rc - base_c, pc - base_c
+        tail = slice(1, None) if len(d) > 1 else slice(0, 1)
         out[r] = {"base0": round(float(base_c[0]), 2), "rule0": round(float(rc[0]), 2), "d0": round(float(d[0]), 2),
-                  "d_mean": round(float(np.nanmean(d[1:])), 2) if len(d) > 1 else round(float(d[0]), 2),
-                  "d_pos": round(float(np.nanmean(d[1:] > 0) * 100), 0) if len(d) > 1 else None}
+                  "d_mean": round(float(np.nanmean(d[tail])), 2), "p0": round(float(p[0]), 2),
+                  "p_mean": round(float(np.nanmean(p[tail])), 2), "adj0": round(float(d[0] - p[0]), 2),
+                  "adj_mean": round(float(np.nanmean(d[tail] - p[tail])), 2),
+                  "d_pos": round(float(np.nanmean(d[tail] > 0) * 100), 0)}
     return out
+
+
+def family(name):
+    """쌍둥이 전략(_mkt·_lag2 등)은 한 묶음 — 전략 간 구간이 너무 좁아지지 않게."""
+    s = str(name)
+    while True:
+        for suf in ("_mkt", "_lag2", "_wait2", "_h10", "_tp2", "_hold20", "_ma", "_filt"):
+            if s.endswith(suf):
+                s = s[:-len(suf)]
+                break
+        else:
+            return s
+
+
+def final_verdict(g):
+    """[§189] 판정 = 가짜 대비 순효과(adj_mean). 전략별 · 묶음별 95% 구간이 모두 0 위 → 효과 있음, 모두 아래 → 해로움."""
+    if not len(g):
+        return {"verdict": "결과 없음"}
+    v = verdict_over(g["adj_mean"].tolist())
+    f = verdict_over(g.groupby(g["strategy"].map(family))["adj_mean"].mean().tolist())
+    raw = verdict_over(g["d_mean"].tolist())
+    if v.get("lo95", -1) > 0 and f.get("lo95", -1) > 0:
+        vd = "효과 있음"
+    elif v.get("hi95", 1) < 0 and f.get("hi95", 1) < 0:
+        vd = "해로움"
+    else:
+        vd = "구별 안 됨"
+    if "lo95" not in v:
+        vd = v["verdict"]
+    return {"verdict": vd, "adj": v, "family": f, "raw": raw,
+            "fake_mean": round(float(g["p_mean"].mean()), 2),
+            "real": {s: {"d": float(a), "adj": float(b)} for s, a, b in
+                     zip(g.loc[g["real"], "strategy"], g.loc[g["real"], "d_mean"], g.loc[g["real"], "adj_mean"])}}
 
 
 def verdict_over(strat_means):
@@ -277,7 +370,7 @@ def run(strategies=None, rules=None, perturb=PERTURB, tables=None, events=None, 
             for r, v in res.items():
                 rows.append({"strategy": e, "real": e in real, "rule": r, **v, **ctx.counts()})
             log(f"  ({i}/{len(tables)}) {e}: 지금 연복리 {next(iter(res.values()))['base0']:+.1f}% · "
-                + " · ".join(f"{r} {v['d_mean']:+.1f}" for r, v in res.items()) + f"  ({time.time() - t1:.0f}s)")
+                + " · ".join(f"{r} {v['d_mean']:+.1f}(가짜 {v['p_mean']:+.1f})" for r, v in res.items()) + f"  ({time.time() - t1:.0f}s)")
         except Exception as ex:
             log(f"  ({i}/{len(tables)}) {e}: 실패 {type(ex).__name__}: {str(ex)[:120]}")
     P = pd.DataFrame(rows)
@@ -285,8 +378,7 @@ def run(strategies=None, rules=None, perturb=PERTURB, tables=None, events=None, 
     summ = {}
     for r in rules:
         g = P[P["rule"] == r] if len(P) else pd.DataFrame()
-        summ[r] = verdict_over(g["d_mean"].tolist() if len(g) else [])
-        summ[r]["real"] = {s: float(x) for s, x in zip(g.loc[g["real"], "strategy"], g.loc[g["real"], "d_mean"])} if len(g) else {}
+        summ[r] = final_verdict(g)
     out = {"made": datetime.now().strftime("%Y-%m-%d %H:%M"), "from_year": FROM_YEAR, "slots": SLOTS, "perturb": perturb,
            "drop": DROP, "rules": rules, "summary": summ, "per_strategy": per, "min": round((time.time() - t0) / 60, 1)}
     with open(os.path.join(out_dir, "result.json"), "w", encoding="utf-8") as f:
@@ -301,17 +393,22 @@ def run(strategies=None, rules=None, perturb=PERTURB, tables=None, events=None, 
 def report(out, P):
     L = [f"# 규칙 공용 검증 — {out['made']} ({out['min']}분)", "",
          f"전략마다 {out['slots']}칸 계좌 · {out['from_year']}~ · 점수는 해마다 그 이전 해로 학습 · 짝지은 흔들기 {out['perturb']}번"
-         f"(매번 같은 무작위 {int(out['drop'] * 100)}% 후보를 두 장부에서 뺌). 차이 = 규칙 − 지금 연복리(%p).",
-         "판정(미리 정함): 전략들의 '짝지은 차이 평균'의 평균과 95% 구간 — 아래 끝 > 0 '효과 있음' · 위 끝 < 0 '해로움' · 그 밖 '구별 안 됨'.", "",
-         "| 규칙 | 판정 | 전략 수 | 평균 차이 | 95% 구간 | 플러스 전략 비율 | 본계좌(짝지은 평균) |", "|---|---|---|---|---|---|---|"]
+         f"(매번 같은 무작위 {int(out['drop'] * 100)}% 후보를 세 장부에서 똑같이 뺌).",
+         "규칙 차이 = 규칙 − 지금 · 가짜 차이 = '같은 수의 매매를 무작위로 골라 똑같이 바꾼' 장부 − 지금 · **순효과 = 규칙 − 가짜** (연복리 %p).",
+         "판정(미리 정함, §189): 순효과의 전략 간 95% 구간과 묶음(쌍둥이 전략 합침) 간 95% 구간이 모두 0 위 → '효과 있음' · 모두 아래 → '해로움' · 그 밖 '구별 안 됨'.",
+         "엔진 기본 청산 · 전략 단독 계좌라 '지금 연복리'는 본계좌 수익이 아님 — 규칙 간 비교용. 본계좌 적용은 실제 설정(real_mix)으로 따로 확인.", "",
+         "| 규칙 | 판정 | 규칙 차이 | 가짜 차이 | 순효과 평균 | 95% 구간(전략) | 95% 구간(묶음) | 순효과 플러스 비율 | 본계좌 순효과 |",
+         "|---|---|---|---|---|---|---|---|---|"]
     for r, s in out["summary"].items():
-        rl = " · ".join(f"{k} {v:+.1f}" for k, v in (s.get("real") or {}).items()) or "-"
-        L.append(f"| {r} | **{s.get('verdict')}** | {s.get('n')} | {s.get('mean') if s.get('mean') is not None else '-'} | "
-                 f"{s.get('lo95', '-')} ~ {s.get('hi95', '-')} | {s.get('pos_share', '-')}% | {rl} |")
+        a, f, w = s.get("adj") or {}, s.get("family") or {}, s.get("raw") or {}
+        rl = " · ".join(f"{k} {v['adj']:+.1f}" for k, v in (s.get("real") or {}).items()) or "-"
+        L.append(f"| {r} | **{s.get('verdict')}** | {w.get('mean', '-')} | {s.get('fake_mean', '-')} | {a.get('mean', '-')} | "
+                 f"{a.get('lo95', '-')} ~ {a.get('hi95', '-')} | {f.get('lo95', '-')} ~ {f.get('hi95', '-')} (n {f.get('n', '-')}) | "
+                 f"{a.get('pos_share', '-')}% | {rl} |")
     if len(P):
-        L += ["", "## 전략별 (짝지은 차이 평균 %p · 괄호 = 흔들기 없는 한 번 차이)", ""]
-        piv = P.pivot_table(index="strategy", columns="rule", values="d_mean", aggfunc="first")
-        p0 = P.pivot_table(index="strategy", columns="rule", values="d0", aggfunc="first")
+        L += ["", "## 전략별 순효과 (규칙 − 가짜, 짝지은 평균 %p · 괄호 = 규칙 − 지금)", ""]
+        piv = P.pivot_table(index="strategy", columns="rule", values="adj_mean", aggfunc="first")
+        raw = P.pivot_table(index="strategy", columns="rule", values="d_mean", aggfunc="first")
         base = P.groupby("strategy")["base0"].first()
         cols = [r for r in out["rules"] if r in piv.columns]
         L.append("| 전략 | 지금 연복리 | " + " | ".join(cols) + " |")
@@ -320,8 +417,8 @@ def report(out, P):
         for s in piv.index:
             nm = f"**{s}**" if s in realset else s
             L.append(f"| {nm} | {base.get(s, float('nan')):+.1f}% | " +
-                     " | ".join(f"{piv.at[s, c]:+.1f} ({p0.at[s, c]:+.1f})" for c in cols) + " |")
-        L += ["", "굵게 = 본계좌 전략. 규칙이 움직인 매매 수는 per_strategy.csv(buy_skip·buy_bonus·hold_sell·hold_ext·fin_bad)."]
+                     " | ".join(f"{piv.at[s, c]:+.1f} ({raw.at[s, c]:+.1f})" for c in cols) + " |")
+        L += ["", "굵게 = 본계좌 전략(전략 하나 숫자는 경로 운이 커서 판정에 안 씀). 규칙이 움직인 매매 수는 per_strategy.csv."]
     return "\n".join(L)
 
 
