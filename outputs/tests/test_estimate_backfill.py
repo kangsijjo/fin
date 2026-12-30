@@ -67,3 +67,27 @@ def test_prelim_zip_and_quota(tmp_path, monkeypatch):
     EB.run_prelim(get=lambda url, params=None, timeout=None: (calls.append(params["rcept_no"]) or _R(content=b"PK..")),
                   key="k", sleep=lambda x: None, log=lambda *a: None)
     assert calls == ["R2", "R3"]
+
+
+def test_opinion_split_gets_everything(tmp_path, monkeypatch):
+    """[§191] 한 번에 최근 cap 행만 주는 API — 꽉 차면 기간을 쪼개 전부 받음 · opinion-fix 는 잘린 종목만 다시."""
+    days = pd.date_range("2018-01-01", "2026-12-28", freq="9D").strftime("%Y%m%d").tolist()
+    calls = []
+
+    def fake(kis, code, d1, d2):
+        calls.append((d1, d2))
+        r = [{"stck_bsop_date": d, "hts_goal_prc": "1"} for d in days if d1 <= d <= d2]
+        return sorted(r, key=lambda x: x["stck_bsop_date"], reverse=True)[:7]
+    monkeypatch.setattr(EB, "fetch_opinion", fake)
+    rows = EB.fetch_opinion_split(None, "000001", "20180101", "20261228", cap=7)
+    assert sorted(r["stck_bsop_date"] for r in rows) == days
+    monkeypatch.setattr(EB, "OUT_DIR", str(tmp_path))
+    od = tmp_path / "opinion"
+    od.mkdir()
+    pd.DataFrame([{"stck_bsop_date": d} for d in days[-100:]]).to_csv(od / "000001.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame([{"stck_bsop_date": d} for d in days[:5]]).to_csv(od / "000002.csv", index=False, encoding="utf-8-sig")
+    assert EB.capped_codes(str(od)) == ["000001"]
+    monkeypatch.setattr(EB, "fetch_opinion_split", lambda kis, c, d1, d2: [{"stck_bsop_date": d} for d in days])
+    EB.run_opinion_fix(kis=object(), log=lambda *a: None)
+    assert len(pd.read_csv(od / "000001.csv")) == len(days) and len(pd.read_csv(od / "000002.csv")) == 5
+    assert json.load(open(tmp_path / "_opinion_fix_state.json"))["done"] == ["000001"]

@@ -4,6 +4,7 @@ estimate_backfill.py — '추정치' 과거 자료 받기 (조회만 · 주문 �
   python estimate_backfill.py opinion        # KIS 종목투자의견(증권사 의견·목표가) 2018~오늘, 종목별 · 이어 받기
   python estimate_backfill.py prelim         # DART 잠정실적 공시 원문(문서 zip) · 이어 받기
   python estimate_backfill.py prelim-sample  # 잠정실적 원문 30건만(형식 확인용)
+  python estimate_backfill.py opinion-fix    # [§191] 100행에서 잘린 종목만 기간을 쪼개 다시 받기
   python estimate_backfill.py status
 
 1) 투자의견·목표가 (KIS 실전 키 — .env KIS_DATA_APP_KEY/SECRET, 계좌번호 없음 → 주문 불가)
@@ -14,6 +15,9 @@ estimate_backfill.py — '추정치' 과거 자료 받기 (조회만 · 주문 �
    과거 공시 목록(db/dart_hist·db/dart)에서 '잠정실적' 원공시(정정·자회사 제외)를 골라 document.xml(zip)을 받는다
    → db/estimates/prelim/<접수번호>.zip. 금액은 공시 본문 표에만 있어서, 받은 뒤 형식을 보고 읽는 코드를 따로 만든다.
    DART 하루 한도(020)면 멈추고 이어 받는다.
+[§191] KIS 투자의견은 한 번에 최근 100행까지만 주고 다음 쪽(tr_cont)도 안 줌 → 많이 다뤄지는 종목은 최근 몇 달만 남았다
+   (삼성전자 2026-02~12 100행). 100행이 꽉 차면 기간을 반으로 쪼개 다시 묻는다(fetch_opinion_split). opinion-fix 는 이미 받은
+   파일 중 100행 이상인 종목만 다시 받아 덮어씀(진행 _opinion_fix_state.json).
 컨센서스(증권사 예상 실적)는 KIS 종목추정실적이 '지금 값'만 줘서 과거 검증이 불가능 — 여기선 받지 않는다.
 """
 import glob
@@ -33,6 +37,7 @@ OPINION_FROM = "20180101"
 KIS_GAP = 0.07
 DART_GAP = 0.12
 MAX_PAGES = 30
+OPINION_CAP = 100          # [§191] 한 번에 주는 최대 행
 
 
 def _env():
@@ -124,6 +129,28 @@ def fetch_opinion(kis, code, d1, d2):
     return rows
 
 
+def _split(d1, d2):
+    a, b = datetime.strptime(d1, "%Y%m%d"), datetime.strptime(d2, "%Y%m%d")
+    m = a + (b - a) / 2
+    return m.strftime("%Y%m%d"), (m + pd.Timedelta(days=1)).strftime("%Y%m%d")
+
+
+def fetch_opinion_split(kis, code, d1, d2, cap=OPINION_CAP, depth=0):
+    """[§191] 100행이 꽉 차면 기간을 반으로 쪼개 다시(하루짜리면 그대로). 같은 행은 한 번만."""
+    rows = fetch_opinion(kis, code, d1, d2)
+    if len(rows) < cap or d1 >= d2 or depth > 16:
+        return rows
+    m1, m2 = _split(d1, d2)
+    out = fetch_opinion_split(kis, code, d1, m1, cap, depth + 1) + fetch_opinion_split(kis, code, m2, d2, cap, depth + 1)
+    seen, uniq = set(), []
+    for r in out:
+        k = json.dumps(r, sort_keys=True, ensure_ascii=False)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(r)
+    return uniq
+
+
 def _st_path(name):
     return os.path.join(OUT_DIR, f"_{name}_state.json")
 
@@ -161,7 +188,7 @@ def run_opinion(kis=None, codes=None, today=None, log=print):
     n_rows = n_err = 0
     for i, c in enumerate(todo, 1):
         try:
-            rows = fetch_opinion(kis, c, OPINION_FROM, d2)
+            rows = fetch_opinion_split(kis, c, OPINION_FROM, d2)
         except Exception as e:
             n_err += 1
             log(f"  {c}: {str(e)[:120]}")
@@ -179,6 +206,60 @@ def run_opinion(kis=None, codes=None, today=None, log=print):
     _save_st("opinion", {"done": sorted(done)})
     log(f"[opinion] 끝 — 행 {n_rows:,} · 오류 {n_err}")
     return n_rows
+
+
+def capped_codes(od=None, cap=OPINION_CAP):
+    """[§191] 이미 받은 파일 중 cap 행 이상(잘렸을 수 있음)인 종목."""
+    od = od or os.path.join(OUT_DIR, "opinion")
+    out = []
+    for p in sorted(glob.glob(os.path.join(od, "*.csv"))):
+        try:
+            with open(p, encoding="utf-8-sig") as f:
+                n = sum(1 for _ in f) - 1
+        except Exception:
+            continue
+        if n >= cap:
+            out.append(os.path.basename(p)[:-4])
+    return out
+
+
+def run_opinion_fix(kis=None, today=None, log=print):
+    """[§191] 잘린 종목만 기간을 쪼개 다시 받아 덮어씀 · 이어 받기."""
+    _env()
+    if kis is None:
+        k, s = os.getenv("KIS_DATA_APP_KEY", "").strip(), os.getenv("KIS_DATA_APP_SECRET", "").strip()
+        if not (k and s):
+            raise RuntimeError(".env 에 KIS_DATA_APP_KEY / KIS_DATA_APP_SECRET 없음(§162 안내대로 넣기)")
+        kis = Kis(k, s)
+    d2 = (today or date.today()).strftime("%Y%m%d")
+    od = os.path.join(OUT_DIR, "opinion")
+    st = _load_st("opinion_fix")
+    done = set(st.get("done", []))
+    todo = [c for c in capped_codes(od) if c not in done]
+    log(f"[opinion-fix] 100행에서 잘렸을 수 있는 종목 {len(todo) + len(done & set(capped_codes(od))):,} 중 남은 {len(todo):,}")
+    n_err = 0
+    for i, c in enumerate(todo, 1):
+        try:
+            rows = fetch_opinion_split(kis, c, OPINION_FROM, d2)
+        except Exception as e:
+            n_err += 1
+            log(f"  {c}: {str(e)[:120]}")
+            if n_err >= 20 and n_err > i // 2:
+                log("[opinion-fix] 오류가 많아 멈춤 — 키·권한 확인")
+                break
+            continue
+        if rows:
+            df = pd.DataFrame(rows)
+            if "stck_bsop_date" in df:
+                df = df.sort_values("stck_bsop_date", ascending=False)
+            df.to_csv(os.path.join(od, f"{c}.csv"), index=False, encoding="utf-8-sig")
+        done.add(c)
+        if i % 10 == 0:
+            _save_st("opinion_fix", {"done": sorted(done)})
+            log(f"  … {i}/{len(todo)} · {c} {len(rows):,}행")
+    _save_st("opinion_fix", {"done": sorted(done)})
+    log(f"[opinion-fix] 끝 — 오류 {n_err}")
+    return len(done)
 
 
 # ───────────────────────── DART 잠정실적 원문 ─────────────────────────
@@ -247,6 +328,8 @@ def main(argv=None):
     try:
         if cmd == "opinion":
             run_opinion()
+        elif cmd == "opinion-fix":
+            run_opinion_fix()
         elif cmd == "prelim":
             run_prelim()
         elif cmd == "prelim-sample":
