@@ -53,7 +53,8 @@ def test_run_variants_with_fake_strategies(monkeypatch):
         c = np.array([str(x) for x in codes])
         return {"재무없음": c == "000001", "자본잠식(부분)": c == "000002"}
     monkeypatch.setattr(RM, "fin_flags", fake_flags)
-    out = RM.run(rows=rows, slots=3, log=lambda *a: None, placebo_n=5)
+    ev = {"000003": [(d, "자사주 취득", "x") for d in days[::5]]}          # [§190] 000003 은 자주 자사주 공시
+    out = RM.run(rows=rows, slots=3, log=lambda *a: None, placebo_n=5, events=ev)
     V = out["variants"]
     assert {"지금(전부)", "fa 빼기", "fb 빼기", "fc 빼기", "fa 만(3칸)", "fb 만(3칸)", "fc 만(3칸)"} <= set(V)
     assert set(out["fin_verdicts"]) == set(RM.FIN_FILTERS)
@@ -64,8 +65,14 @@ def test_run_variants_with_fake_strategies(monkeypatch):
     assert pl["n"] == 5 and pl["p10"] <= pl["mean"] <= pl["p90"] and 0 <= pl["rank_pct"] <= 100
     assert all(v["years"] for v in V.values())
     assert set(out["verdicts"]) == {"fa", "fb", "fc"} and all(v["verdict"] in ("유지", "빼기 검토") for v in out["verdicts"].values())
+    bv = out["bonus"]
+    assert bv["n_bonus"] > 0 and bv["verdict"] in ("채택 검토", "보류") and bv["placebo"]["n"] == 5
+    assert 0 <= bv["placebo"]["rank_pct"] <= 100
     md = RM.report(out)
-    assert "| 지금(전부) |" in md and "판정(미리 정함)" in md and "[§185] 재무 거르기" in md
+    assert "| 지금(전부) |" in md and "판정(미리 정함)" in md and "[§185] 재무 거르기" in md and "[§190] 자사주 앞세우기" in md
+    out2 = RM.run(rows=rows, slots=3, log=lambda *a: None, placebo_n=3, events=ev, bonus_only=True)
+    assert set(out2["variants"]) == {"지금(전부)"} and out2["verdicts"] == {} and out2["fin_verdicts"] == {}
+    assert out2["bonus"]["cagr"] == bv["cagr"], "같은 입력이면 같은 결과"
 
 
 def test_fin_flags_point_in_time(tmp_path):
@@ -77,3 +84,30 @@ def test_fin_flags_point_in_time(tmp_path):
     fl = RM.fin_flags(["000001", "000001", "000001", "000009"], [20230101, 20240401, 20240601, 20240601], fin)
     assert list(fl["재무없음"]) == [True, False, False, True]
     assert list(fl["자본잠식(부분)"]) == [False, False, True, False]
+
+
+def test_signal_dates_and_buyback_flags():
+    """[§190] 신호일 = 진입 전 거래일, 그날까지 7일 안 자사주 취득 → 앞세움 · 나쁜 공시가 같이 있으면 안 함 · 진입일 당일 공시는 안 봄."""
+    e = [20240102, 20240103, 20240105, 20240105]
+    assert list(RM.signal_dates(e)) == [20240101, 20240102, 20240103, 20240103]
+    ev = {"000001": [("20240102", "자사주 취득", "a")],
+          "000002": [("20240102", "자사주 취득", "a"), ("20240102", "유상증자", "b")],
+          "000003": [("20240105", "자사주 취득", "a")]}
+    f = RM.buyback_flags(["000001", "000002", "000003", "000001"], [20240103, 20240103, 20240105, 20240105], ev)
+    assert list(f) == [True, False, False, True]
+
+
+def test_bonus_moves_candidate_first():
+    """[§190] 앞세우기 = 같은 날 점수 맨 앞 → 칸이 하나면 그 종목을 산다."""
+    import combo_exit_sweep as CX
+    f = (np.array([20240102, 20240102], np.int64), np.array([20240110, 20240110], np.int64),
+         np.array(["000001", "000002"], object), np.array([10.0, -5.0]), np.array([5.0, 1.0]))
+    orig = CX._fixed_arrays
+    try:
+        CX._fixed_arrays = lambda data, grids, rows, skip, cur_pick=None: f
+        base = RM.run_variant(CX, {}, {}, [{"engine": "x"}], 1, ["x"])
+        bon = RM.run_variant(CX, {}, {}, [{"engine": "x"}], 1, ["x"],
+                             bonus_mask_fn=lambda c, e: np.array([x == "000002" for x in c]))
+    finally:
+        CX._fixed_arrays = orig
+    assert abs(base[2024][0] - 10.0) < 1e-9 and abs(bon[2024][0] + 5.0) < 1e-9
