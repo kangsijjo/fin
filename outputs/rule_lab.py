@@ -18,6 +18,11 @@ rule_lab.py — [§188] 규칙 공용 검증기: 전 전략 × 규칙 × 5년(20
   disc_hold_sell 보유 중 전환청구권 행사·결정 철회 → 다음 거래일 종가 매도                               (§179·§181)
   disc_hold_ext  보유 중 자사주 취득 → 만기 10거래일 연장(한 번)                                         (§180)
   disc_virtual   위 넷 함께(= 공시 가상매매)
+  [§199] 보유 중 '악재 공시'(매수 전 거르는 유형 = 유상증자·결정 철회·전환청구권 행사)가 나면 곧바로 매도 — 5분마다 점검해 바로 손절할 계획.
+    일봉에는 공시 시각이 없어 두 끝으로 잰다(실제는 그 사이):
+  disc_hold_now_close  공시일이 거래일이면 그날 종가(장 마감 뒤 공시면 미래를 본 셈 — 유리한 쪽 끝), 휴일이면 다음 거래일 시가
+  disc_hold_now_open   공시 다음 거래일 시가(장중 공시였다면 실제보다 늦음 — 불리한 쪽 끝)
+    공시 창 = (신호일, 만기 전날] — 본계좌 §179 와 같은 시작. 신호일과 진입일 사이(휴일) 공시면 진입일 시가에 판 셈(≈ 비용만 잃음).
   fin_skip       재무 없음 · 자본잠식(부분) → 안 삼                                                     (§185)
   fin_score      강도 v2 + 재무 지표 6개로 다시 학습한 점수로 고름                                       (§187)
   all            disc_virtual + fin_score
@@ -54,6 +59,7 @@ DROP = 0.10
 PRICE_TOL = 0.5
 SEED = 188
 RULE_NAMES = ["disc_buy_skip", "disc_buy_bonus", "disc_hold_sell", "disc_hold_ext", "disc_virtual",
+              "disc_hold_now_close", "disc_hold_now_open",
               "fin_skip", "fin_score", "all"]
 
 
@@ -144,12 +150,14 @@ class Ctx:
         # 보유 중 공시 → 바꾼 청산
         self.sell_exit, self.sell_net = self.exit.copy(), self.net.copy()
         self.ext_exit, self.ext_net = self.exit.copy(), self.net.copy()
+        self.nowc_exit, self.nowc_net = self.exit.copy(), self.net.copy()     # [§199] 악재 공시 → 곧바로(그날 종가)
+        self.nowo_exit, self.nowo_net = self.exit.copy(), self.net.copy()     # [§199] 악재 공시 → 다음 거래일 시가
         O, C, _M = panel
         dates = O.index.to_numpy().astype(str)
         di = {d: i for i, d in enumerate(dates)}
         col = {c: j for j, c in enumerate(O.columns)}
         Ov, Cv = O.to_numpy(float), C.to_numpy(float)
-        self._dates, self._Cv, self._cost = dates, Cv, cost_fn
+        self._dates, self._Cv, self._Ov, self._cost = dates, Cv, Ov, cost_fn
         self._ie = np.full(len(self.code), -1)
         self._ix = np.full(len(self.code), -1)
         self._j = np.full(len(self.code), -1)
@@ -172,6 +180,20 @@ class Ctx:
                 if k < ix and Cv[k, j] > 0:
                     self.sell_exit[i] = int(dates[k])
                     self.sell_net[i] = (Cv[k, j] / o_in - 1) * 100 - cost_fn(dates[k])
+            last = dates[ix - 1] if ix > 0 else str(self.entry[i])
+            bad = R.between(self.code[i], str(self.sig[i])[:8], last, DR.BUY_BAD)
+            if bad:
+                d = min(x[0] for x in bad)
+                k0 = int(np.searchsorted(dates, d, side="left"))
+                if k0 <= ix and k0 < len(dates):
+                    if dates[k0] == d and k0 >= ie and Cv[k0, j] > 0:            # 거래일 공시 → 그날 종가
+                        self.nowc_exit[i], self.nowc_net[i] = int(dates[k0]), (Cv[k0, j] / o_in - 1) * 100 - cost_fn(dates[k0])
+                    elif Ov[max(k0, ie), j] > 0:                                   # 휴일 공시 → 다음 거래일 시가
+                        kk = max(k0, ie)
+                        self.nowc_exit[i], self.nowc_net[i] = int(dates[kk]), (Ov[kk, j] / o_in - 1) * 100 - cost_fn(dates[kk])
+                k1 = max(int(np.searchsorted(dates, d, side="right")), ie)
+                if k1 <= ix and k1 < len(dates) and Ov[k1, j] > 0:
+                    self.nowo_exit[i], self.nowo_net[i] = int(dates[k1]), (Ov[k1, j] / o_in - 1) * 100 - cost_fn(dates[k1])
             hg = R.hold_good(self.code[i], str(self.entry[i]), dates[ix - 1] if ix > 0 else str(self.entry[i]))
             if hg and ix + DR.EXT_DAYS < len(dates) and Cv[ix + DR.EXT_DAYS, j] > 0:
                 self.ext_exit[i] = int(dates[ix + DR.EXT_DAYS])
@@ -223,6 +245,22 @@ class Ctx:
             else:
                 ch = self.sell_exit != self.exit
                 x[ch], n[ch] = self.sell_exit[ch], self.sell_net[ch]
+        for nm, ex_, nt_, px_ in (("disc_hold_now_close", self.nowc_exit, self.nowc_net, "close"),
+                                  ("disc_hold_now_open", self.nowo_exit, self.nowo_net, "open")):
+            if nm not in parts:
+                continue
+            ch = (ex_ != self.exit) | (np.abs(nt_ - self.net) > 1e-12)
+            if fake:                                        # [§199] 무작위 매매를 보유 중 아무 날 그 시각(종가/시가)에
+                ok = (self._ie >= 0) & (self._ix - self._ie >= 1)
+                for i in pick(ok, ch.sum()):
+                    lo_, hi_ = (self._ie[i], self._ix[i]) if px_ == "close" else (self._ie[i] + 1, self._ix[i] + 1)
+                    k, j = int(rng.integers(lo_, hi_)), self._j[i]
+                    P_ = self._Cv if px_ == "close" else self._Ov
+                    if k < len(self._dates) and P_[k, j] > 0:
+                        x[i] = int(self._dates[k])
+                        n[i] = (P_[k, j] / self._o[i] - 1) * 100 - self._cost(self._dates[k])
+            else:
+                x[ch], n[ch] = ex_[ch], nt_[ch]
         if "disc_buy_skip" in parts:
             if fake:
                 use[pick(np.ones(N, bool), (self.buy_disc < 0).sum())] = False
@@ -245,7 +283,7 @@ class Ctx:
     def counts(self):
         return {"trades": int(len(self.code)), "buy_skip": int((self.buy_disc < 0).sum()), "buy_bonus": int((self.buy_disc > 0).sum()),
                 "hold_sell": int((self.sell_exit != self.exit).sum()), "hold_ext": int((self.ext_exit != self.exit).sum()),
-                "fin_bad": int(self.fin_bad.sum())}
+                "fin_bad": int(self.fin_bad.sum()), "hold_now": int((self.nowo_exit != self.exit).sum())}
 
 
 def compare(ctx, rules, perturb, drop=DROP, seed=SEED):

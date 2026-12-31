@@ -31,6 +31,11 @@ def _ctx(n=40, seed=0):
     # 가짜 규칙용 가격: 날짜 i 의 종가 = 100 + i, 진입일 시가 100
     c._dates = np.array([str(20210101 + i) for i in range(n + 40)])
     c._Cv = np.tile((100.0 + np.arange(n + 40))[:, None], (1, n))
+    c._Ov = c._Cv - 0.5
+    c.nowc_exit, c.nowc_net = c.exit.copy(), c.net.copy()
+    c.nowo_exit, c.nowo_net = c.exit.copy(), c.net.copy()
+    c.nowc_exit[7], c.nowc_net[7] = c.entry[7] + 1, -2.0
+    c.nowo_exit[7], c.nowo_net[7] = c.entry[7] + 2, -3.0
     c._cost = lambda d: 0.0
     c._ext_days = 10
     c._ie = np.arange(n)
@@ -116,3 +121,19 @@ def test_verdict():
     assert RL.verdict_over([-1.0, -1.2, -0.8, -1.1])["verdict"] == "해로움"
     assert RL.verdict_over([1.0, -1.0, 0.5, -0.4])["verdict"] == "구별 안 됨"
     assert "부족" in RL.verdict_over([1.0, 2.0])["verdict"]
+
+
+def test_disc_hold_now_arms():
+    """[§199] 보유 중 악재 공시 → 곧바로(그날 종가) / 다음 거래일 시가 · 가짜는 같은 수를 보유 중 아무 날."""
+    c = _ctx()
+    _, x, _, n, _, _ = c.arm("disc_hold_now_close")
+    assert x[7] == c.entry[7] + 1 and n[7] == -2.0 and (x != c.exit).sum() == 1
+    _, x, _, n, _, _ = c.arm("disc_hold_now_open")
+    assert x[7] == c.entry[7] + 2 and n[7] == -3.0
+    _, x, _, n, _, _ = c.arm("disc_hold_now_open", rng=np.random.default_rng(1))
+    ch = np.flatnonzero(x != c.exit)
+    assert len(ch) == 1
+    i = ch[0]
+    k = list(c._dates).index(str(x[i]))
+    assert c._ie[i] < k <= c._ix[i] and abs(n[i] - (c._Ov[k, i] / 100 - 1) * 100) < 1e-9, "시가 기준"
+    assert "disc_hold_now_close" in RL.RULE_NAMES and "disc_hold_now_open" in RL.RULE_NAMES
