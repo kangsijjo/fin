@@ -69,12 +69,35 @@ def _log(*a):
 
 
 # ── 격자 ─────────────────────────────────────────────────────────────────────────
-def grid(cur_hold, cur_stop, cur_take, holds=None):
-    """격자(지금 설정값 포함 — 격자 밖이어도 넣어 비교 기준이 되게)."""
+def grid(cur_hold, cur_stop, cur_take, holds=None, stops=None, takes=None):
+    """격자(지금 설정값 포함 — 격자 밖이어도 넣어 비교 기준이 되게). [§198] stops·takes 로 격자를 바꿀 수 있음(None = 기본)."""
     hs = sorted(set(holds or HOLDS) | {int(cur_hold)})
-    ss = [None] + sorted({float(v) for v in STOPS + [cur_stop] if v is not None})
-    ts = sorted({float(v) for v in TAKES + [cur_take] if v is not None}) + [None]
+    ss = [None] + sorted({float(v) for v in list(STOPS if stops is None else stops) + [cur_stop] if v is not None})
+    ts = sorted({float(v) for v in list(TAKES if takes is None else takes) + [cur_take] if v is not None}) + [None]
     return hs, ss, ts
+
+
+def _prev_day(ds, i0, entry):
+    """진입일 바로 전 거래일(가격표 기준) = 신호일. 가격표 첫날이면 하루 전 달력일."""
+    if i0 > 0:
+        return str(ds[i0 - 1])
+    from datetime import datetime as _dt, timedelta as _td
+    return (_dt.strptime(str(entry), "%Y%m%d") - _td(days=1)).strftime("%Y%m%d")
+
+
+def disc_buy_skip(trs, panel, disc):
+    """[§198] 본계좌 §167 — 신호일까지 7일 안 거르는 공시(disc_rules.Rules.buy −1) 매매를 뺀 bool(True = 남김)."""
+    keep = np.ones(len(trs), bool)
+    if disc is None:
+        return keep
+    for k, t in enumerate(trs):
+        p = panel.get(str(t.code))
+        if p is None:
+            continue
+        i0 = int(np.searchsorted(p[0], str(t.entry_date)))
+        if disc.buy(str(t.code), _prev_day(p[0], i0, t.entry_date))[0] < 0:
+            keep[k] = False
+    return keep
 
 
 # ── 재청산(벡터화) ───────────────────────────────────────────────────────────────
@@ -82,7 +105,9 @@ class HoldData:
     """한 전략·한 보유일의 매매 + 손절·익절 판정에 필요한 가격 경로.
     period_backtest.apply_exits(mode='close') 와 같은 규칙을 조합 2만 개에 빨리 적용하려고 미리 계산해 둔다."""
 
-    def __init__(self, trs, score, panel, stops, takes):
+    def __init__(self, trs, score, panel, stops, takes, disc=None):
+        """[§198] disc(disc_rules.Rules) 를 주면 본계좌 §179 보유 중 공시 매도 — 신호일 뒤 ~ 마지막 판정일 사이 HOLD_BAD 공시가 나면
+        그다음 거래일 종가에 판다(손절·익절이 그보다 먼저 닿으면 그쪽, 같은 날이면 시가가 먼저라 손절·익절)."""
         n = len(trs)
         self.n = n
         self.entry = np.array([int(t.entry_date) for t in trs], np.int64)
@@ -124,6 +149,25 @@ class HoldData:
             NX[k, :m] = np.where(ok, (nxt / ep[k] - 1) * 100 - cost[k], np.nan)
             ND[k, :m] = np.array([int(x) for x in ds[i0 + 1:i1 + 1]], np.int64)
         self.NX, self.ND = NX, ND
+        self.disc_k = np.full(n, BIG, np.int64)      # [§198] 공시 매도일(진입일부터 칸 수) · 그날 종가 순수익 · 날짜
+        self.disc_net = np.full(n, np.nan)
+        self.disc_date = np.zeros(n, np.int64)
+        if disc is not None:
+            for k, sp in enumerate(spans):
+                if sp is None:
+                    continue
+                i0, i1 = sp
+                ds, _op, _hi, _lo, cl = panel[str(trs[k].code)]
+                last = str(ds[i1 - 1]) if i1 > i0 else str(ds[i0])
+                hb = disc.hold_bad(str(trs[k].code), _prev_day(ds, i0, trs[k].entry_date), last)
+                if not hb:
+                    continue
+                kk = int(np.searchsorted(ds, str(hb[0]), side="right"))
+                if kk > i1 or kk >= len(ds) or not cl[kk] > 0:
+                    continue
+                self.disc_k[k] = kk - i0
+                self.disc_net[k] = (float(cl[kk]) / ep[k] - 1) * 100 - cost[k]
+                self.disc_date[k] = int(ds[kk])
         self.stop_first = self._first(R, stops, lambda r, v: r <= v / 100.0)
         self.take_first = self._first(R, takes, lambda r, v: r >= v / 100.0)
 
@@ -149,8 +193,14 @@ class HoldData:
         rows = np.arange(self.n)
         nx = self.NX[rows, jj]
         hit &= ~np.isnan(nx)                  # 다음날 시가가 없으면 원래 만기대로(apply_exits 와 같음)
-        return (np.where(hit, self.ND[rows, jj], self.base_exit),
-                np.where(hit, nx, self.base_net))
+        x = np.where(hit, self.ND[rows, jj], self.base_exit)
+        v = np.where(hit, nx, self.base_net)
+        d = self.disc_k < BIG                 # [§198] 공시 매도가 손절·익절(다음날 시가)보다 먼저면 그쪽(종가)
+        if d.any():
+            use = d & (~hit | (self.disc_k - 1 < j))
+            x = np.where(use, self.disc_date, x)
+            v = np.where(use, self.disc_net, v)
+        return x, v
 
 
 # ── 합친 계좌 해별 시뮬 ──────────────────────────────────────────────────────────
@@ -203,8 +253,9 @@ def sim_year(ed, xd, cd, nt, slots):
 class Pool:
     """다른 전략(고정) + 탐색 중인 전략(보유일 h) 후보를 한 번 정렬·가지치기 → 조합마다 청산일·수익만 바꿔 해별 시뮬."""
 
-    def __init__(self, fixed, hd, slots):
-        """fixed: [(entry, exit, code, net, score)] 배열 묶음(다른 전략, 지금 설정) · hd: 탐색 전략 HoldData."""
+    def __init__(self, fixed, hd, slots, by="year"):
+        """fixed: [(entry, exit, code, net, score)] 배열 묶음(다른 전략, 지금 설정) · hd: 탐색 전략 HoldData.
+        [§198] by="half" 면 반기(예 20211 = 2021 상반기, 20212 = 하반기)마다 새로 시작."""
         self.slots = int(slots)
         fe, fx, fc, fn, fs = fixed
         e = np.concatenate([fe, hd.entry]).astype(np.int64)
@@ -221,7 +272,7 @@ class Pool:
         self.nt = np.concatenate([fn, hd.base_net])[order].copy()
         self.mine = np.where(src >= 0)[0]     # 탐색 전략 줄 위치
         self.mine_src = src[self.mine]
-        yr = e // 10000
+        yr = e // 10000 if by != "half" else (e // 10000) * 10 + np.where((e // 100) % 100 <= 6, 1, 2)
         self.years = sorted(set(yr.tolist()))
         self.yslice = {y: (int(np.searchsorted(yr, y, "left")), int(np.searchsorted(yr, y, "right"))) for y in self.years}
         self.c_list = self.c.tolist()
@@ -347,8 +398,9 @@ def custom_setup(names, slots):
 
 
 # ── 실행 ─────────────────────────────────────────────────────────────────────────
-def build_all(rows, df, ctx, holds_for, log=_log):
-    """전략 × 보유일 → HoldData (점수는 같은 진입이면 보유일이 달라도 같아 한 번만 매김)."""
+def build_all(rows, df, ctx, holds_for, log=_log, stops=None, takes=None, disc=None):
+    """전략 × 보유일 → HoldData (점수는 같은 진입이면 보유일이 달라도 같아 한 번만 매김).
+    [§198] stops·takes = 격자(None 기본) · disc(disc_rules.Rules) = 본계좌 공시 규칙(매수 전 거르기 §167 + 보유 중 매도 §179)."""
     import real_exit_sweep as RX
     import strategy_engine as SE
     from period_backtest import build_panel
@@ -356,7 +408,7 @@ def build_all(rows, df, ctx, holds_for, log=_log):
     data, grids, panel = {}, {}, {}
     for r in rows:
         eng = r["engine"]
-        hs, ss, ts = grid(r["hold"], r["stop"], r["take"], holds_for)
+        hs, ss, ts = grid(r["hold"], r["stop"], r["take"], holds_for, stops, takes)
         grids[eng] = (hs, ss, ts)
         kind = "v2" if r["kind"] == "v1" else r["kind"]
         fn = RX.make_score_fn(eng, kind, df, ctx, log=log)
@@ -384,7 +436,11 @@ def build_all(rows, df, ctx, holds_for, log=_log):
             need = {str(t.code) for t in trs} - set(panel)
             if need:
                 panel.update(build_panel(df, need))
-            data[(eng, h)] = HoldData(trs, sc, panel, ss, ts)
+            if disc is not None:
+                kp = disc_buy_skip(trs, panel, disc)
+                trs = [t for t, m in zip(trs, kp) if m]
+                sc = sc[kp]
+            data[(eng, h)] = HoldData(trs, sc, panel, ss, ts, disc)
         log(f"  [{eng}] 보유 {hs[0]}~{hs[-1]}일 {len(hs)}개 준비 · 점수 {kind} · 기준 {r['th']} ({time.time() - t0:.0f}s)")
     return data, grids
 

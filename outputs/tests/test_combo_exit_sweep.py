@@ -239,3 +239,74 @@ def test_dashboard_task_args_and_pipeline(monkeypatch):
     i = bat.index("-u combo_exit_sweep.py")
     assert bat.index("-u real_exit_sweep.py") < i < bat.index("AI pipeline DONE") and "\r\n" in bat
     assert "[WARN] combined-account fine search failed" in bat[i:i + 400], "실패해도 경고만"
+
+
+def test_dashboard_combo_reco_tooltip(tmp_path, monkeypatch):
+    """[§142] 본계좌 설정 — 전략 위 마우스: 합친 계좌 촘촘 탐색 최적 값(combo_exit_reco.json + 원본 결과)."""
+    import json as _j
+    import sys as _s
+    _s.argv = [_s.argv[0]]
+    import integrated_dashboard_server as srv
+    (tmp_path / "db").mkdir()
+    (tmp_path / "results").mkdir()
+    full = {"years": [2021, 2026], "rows": [{"engine": "gc_for3d", "cur": [15, None, None],
+            "cur_stats": {"cagr": -5.6, "mdd": -33.0, "n_year": 195.8, "years": {}},
+            "best_stats": {"cagr": 3.6, "mdd": -34.8, "n_year": 197.2, "years": {}},
+            "top": [{"key": [17, -24.0, 10.0]}, {"key": [17, -23.0, 10.0]}]}],
+            "combined": {"cur": {"cagr": -5.6, "mdd": -33}, "final": {"cagr": 21.9, "mdd": -23.6}, "wf_wins": "2/5",
+                         "wf_pick": -40.5, "wf_cur": -45.3}}
+    (tmp_path / "results" / "x.json").write_text(_j.dumps(full), encoding="utf-8")
+    (tmp_path / "db" / "combo_exit_reco.json").write_text(_j.dumps({"made": "2026-12-19 12:52", "slots": 5, "source": "x.json",
+        "rules": {"gc_for3d": {"holding": 17, "stop": -24.0, "take": 10.0, "status": "권장", "wins": "3/5", "live": "gc_for3d"}}}),
+        encoding="utf-8")
+    monkeypatch.setattr(srv, "BASE", tmp_path)
+    r = srv._combo_reco()
+    g = r["rules"]["gc_for3d"]
+    assert g["best"] == [17, -24.0, 10.0] and g["cur"] == [15, None, None] and g["best_stats"]["cagr"] == 3.6
+    assert len(g["top"]) == 2 and r["combined"]["wf_wins"] == "2/5" and r["slots"] == 5
+    (tmp_path / "db" / "combo_exit_reco.json").unlink()
+    assert srv._combo_reco() == {}, "탐색 결과 없으면 빈 값(설명 안 보임)"
+    assert "function _lcComboTip(" in srv.HTML and "_lcComboBadge(s,e)" in srv.HTML
+
+
+def test_disc_rules_in_holddata():
+    """[§198] 본계좌 공시 규칙 — 매수 전 거르기 · 보유 중 공시 → 다음 거래일 종가(손절이 먼저 닿으면 손절)."""
+    import combo_exit_sweep as CX
+    import disc_rules as DR
+    import period_backtest as P
+    days, df = _market(3, n_codes=3, n_days=60)
+    panel = P.build_panel(df)
+    px = {(r.code, r.date): (r.open, r.close) for r in df.itertuples()}
+
+    def tr(c, i0, i1):
+        ep = px[(c, days[i0])][0]
+        g = (px[(c, days[i1])][1] / ep - 1) * 100
+        return NS(code=c, entry_date=days[i0], exit_date=days[i1], entry_price=float(ep), gross_pct=g, net_pct=g - 0.33)
+    trs = [tr("000000", 10, 20), tr("000001", 10, 20), tr("000002", 30, 40)]
+    ev = {"000000": [(days[13], "전환청구권 행사", "t")],            # 보유 중 → 14번째 날 종가
+          "000002": [(days[28], "유상증자", "t")]}                   # 신호일(29) 전 7일 안 → 안 삼
+    R = DR.Rules(ev)
+    keep = CX.disc_buy_skip(trs, panel, R)
+    assert list(keep) == [True, True, False]
+    hd = CX.HoldData([t for t, k in zip(trs, keep) if k], np.zeros(2), panel, [None, -0.01], [None], disc=R)
+    x, n = hd.outcome(0, 0)
+    ep = px[("000000", days[10])][0]
+    assert x[0] == int(days[14]) and abs(n[0] - ((px[("000000", days[14])][1] / ep - 1) * 100 - 0.33)) < 1e-9
+    assert x[1] == int(days[20]), "공시 없는 매매는 그대로"
+    xs, _ = hd.outcome(1, 0)                                         # 손절 −0.01% — 거의 첫날 닿음 → 손절(다음날 시가)이 먼저
+    assert xs[0] <= int(days[14])
+    hd0 = CX.HoldData(trs, np.zeros(3), panel, [None], [None])
+    assert hd0.outcome(0, 0)[0][0] == int(days[20]), "disc 없으면 종전과 같음"
+
+
+def test_pool_half_year_periods():
+    import combo_exit_sweep as CX
+    import period_backtest as P
+    days, df = _market(4, n_days=300)
+    trs = _trades(days, df, n=120)
+    hd = CX.HoldData(trs, np.array([t.score for t in trs], float), P.build_panel(df), [None], [None])
+    empty = (np.array([], np.int64), np.array([], np.int64), np.array([], object), np.array([], float), np.array([], float))
+    pool = CX.Pool(empty, hd, 3, by="half")
+    assert all(k % 10 in (1, 2) and k // 10 in (2021, 2022) for k in pool.years)
+    out = pool.run(hd.base_exit, hd.base_net)
+    assert set(out) == set(pool.years)

@@ -111,3 +111,30 @@ def test_bonus_moves_candidate_first():
     finally:
         CX._fixed_arrays = orig
     assert abs(base[2024][0] - 10.0) < 1e-9 and abs(bon[2024][0] + 5.0) < 1e-9
+
+
+def test_candidate_check_ranks_against_all_others(monkeypatch):
+    """[§198] 후보 더하기·바꾸기 — 본계좌에 없는 모든 전략과 같은 방식으로 비교한 위치."""
+    import combo_exit_sweep as CX
+    base = {"cagr": 10.0, "mdd": -20.0, "years": {"2021": 10.0, "2022": 10.0}}
+    gain = {"cand": 9.0, "o1": -5.0, "o2": 1.0, "o3": 2.0, "o4": -1.0}
+
+    def fake_run_variant(CX_, data, grids, rows, slots, keep, *a, **k):
+        g = sum(gain.get(x, 0.0) for x in keep)
+        return {2021: (10.0 + g, -20.0, 5), 2022: (10.0 + g, -20.0, 5)}
+    monkeypatch.setattr(RM, "run_variant", fake_run_variant)
+    rows_all = [{"engine": e} for e in ("ra", "rb", "cand", "o1", "o2", "o3", "o4")]
+    data = {(e, 10): None for e in ("ra", "rb", "cand", "o1", "o2", "o3", "o4")}
+    out = RM.candidate_check(CX, data, {}, rows_all, 5, ["ra", "rb"], ["cand", "없는전략"], base, log=lambda *a: None)
+    c = out["cands"]["cand"]
+    assert out["others"] == 5 and c["add"]["rank_pct"] == 100 and c["add"]["verdict"] == "지켜볼 만함"
+    assert c["add"]["better_years"] == "2/2" and set(c["swap"]) == {"ra", "rb"} and "없는전략" not in out["cands"]
+
+
+def test_robust_candidates(tmp_path):
+    import json
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps({"rows": [{"strategy": "a", "p10": 2.0, "real": False}, {"strategy": "b", "p10": -1.0, "real": False},
+                                      {"strategy": "c", "p10": 5.0, "real": False}, {"strategy": "d", "p10": 3.0, "real": True}]}),
+                 encoding="utf-8")
+    assert RM.robust_candidates(str(p)) == ["c", "a"] and RM.robust_candidates(str(tmp_path / "none.json")) == []
